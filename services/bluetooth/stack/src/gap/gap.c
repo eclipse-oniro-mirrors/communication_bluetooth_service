@@ -722,6 +722,10 @@ static void GapFreeDeviceInfo(void *data)
             AlarmCancel(devInfo->waitEncryptAlarm);
             AlarmDelete(devInfo->waitEncryptAlarm);
         }
+        if (devInfo->secReqDelayAlarm != NULL) {
+            AlarmCancel(devInfo->secReqDelayAlarm);
+            AlarmDelete(devInfo->secReqDelayAlarm);
+        }
         MEM_MALLOC.free(devInfo);
     }
 }

@@ -138,6 +138,22 @@ int RfcommConnectChannel(const RfcommConnectReqInfo *reqInfo, uint16_t *handle)
         if (session == NULL) {
             return RFCOMM_ERR_NO_RESOURCES;
         }
+    } else if (!RfcommCheckSessionValid(session)) {
+        // The session has no channel on it, so it is a multiplexer left over from an
+        // earlier connection which was not torn down. The peer can still hold the
+        // DLC of that connection open on the multiplexer, opening the DLC on the
+        // leftover multiplexer is answered with DM instead of UA and the connection
+        // fails. Release the leftover multiplexer, the peer drops the DLC which is
+        // still open on it, and continue on a new session.
+        LOG_WARN("%{public}s Session without channel found, release it and create a new one.", __func__);
+        if (session->l2capId != 0) {
+            RfcommSendDisconnectReq(session->l2capId);
+        }
+        RfcommRemoveSession(session);
+        session = RfcommCreateSession(&(reqInfo->addr), 0, 0, true);
+        if (session == NULL) {
+            return RFCOMM_ERR_NO_RESOURCES;
+        }
     }
 
     // Server applications on the noninitiating device are reachable on DLCIs 2,4,6,…,60;

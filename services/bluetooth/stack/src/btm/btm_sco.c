@@ -275,6 +275,22 @@ static BtmScoConnection *BtmScoFindScoConnectionByScoHandle(uint16_t scoHandle, 
     return scoConnection;
 }
 
+bool BTM_GetConnectedScoHandle(const BtAddr *addr, uint16_t *scoHandle)
+{
+    if (addr == NULL || scoHandle == NULL || !IS_INITIALIZED()) {
+        return false;
+    }
+
+    MutexLock(g_scoListLock);
+    BtmScoConnection *scoConnection = BtmScoFindScoConnectionByAddress(addr, SCO_CONNECTION_STATUS_CONNECTED);
+    if (scoConnection != NULL) {
+        *scoHandle = scoConnection->scoHandle;
+    }
+    MutexUnlock(g_scoListLock);
+
+    return scoConnection != NULL;
+}
+
 int BTM_CreateScoConnection(const BtmCreateScoConnectionParam *param)
 {
     if (param == NULL) {

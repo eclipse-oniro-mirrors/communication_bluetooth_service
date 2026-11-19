@@ -17,8 +17,8 @@
 #define BTIF_PROFILES_HFP_HFP_H
 
 #include "hardware/bluetooth.h"
+#include "hardware/bt_hf_client.h"
 #include "types/raw_address.h"
 #include "bluetooth_headset_interface.h"
-
 
 #endif  // BTIF_PROFILES_HFP_HFP_H

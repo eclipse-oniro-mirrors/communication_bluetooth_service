@@ -28,3 +28,8 @@ group("btif_unittest") {
   testonly = true
   deps = [ "unittest/btif:unittest" ]
 }
+
+group("hfp_unittest") {
+  testonly = true
+  deps = [ "unittest/hfp:unittest" ]
+}

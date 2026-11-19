@@ -18,6 +18,8 @@
 #include "gap_task_internal.h"
 
 #include <securec.h>
+#include <stdint.h>
+#include <time.h>
 
 #include "allocator.h"
 #include "log.h"
@@ -42,6 +44,104 @@ static AuthenticationCallback g_authenticationCallback;
 
 static int GapAuthenticationRequested(uint16_t handle);
 static int GapSetConnectionEncryption(uint16_t handle, uint8_t encryptionEnable);
+static void GapTrySecurityCallback(RequestSecInfo *reqInfo);
+
+/* Monotonic milliseconds, used to age the bond of a device. */
+static int64_t GapMonotonicMs(void)
+{
+    struct timespec ts;
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)ts.tv_nsec / 1000000;
+}
+
+/* How long a security request of a fresh bond still has to be held back.
+ * The peer commits the link key of the bond asynchronously; a request that is
+ * driven before that makes the peer refuse the L2CAP channel of the profile.
+ * Zero when the device was not bonded on this link or the window has already
+ * passed. */
+static int64_t GapGetSecReqDelayMs(const DeviceInfo *devInfo)
+{
+    if (devInfo == NULL) {
+        return 0;
+    }
+    if (devInfo->bondCompleteTimeMs == 0) {
+        /* The device was not bonded on this link, the peer has had the time to
+         * commit its link key long ago. */
+        return 0;
+    }
+
+    int64_t elapsed = GapMonotonicMs() - devInfo->bondCompleteTimeMs;
+    if (elapsed < 0 || elapsed >= GAP_SEC_REQ_DELAY_MS) {
+        return 0;
+    }
+    return GAP_SEC_REQ_DELAY_MS - elapsed;
+}
+
+static void GapSecReqDelayTask(void *ctx)
+{
+    int64_t now = GapMonotonicMs();
+    (void)ctx;
+
+    /* Release the requests whose hold back time has passed. The release is
+     * decided by the absolute release time of the request and not by the
+     * device, so that a link that was torn down in the meantime cannot release
+     * the request of another device. */
+    ListNode *node = ListGetFirstNode(GapGetProfileSecurityBlock()->requestlist);
+    while (node != 0) {
+        RequestSecInfo *reqInfo = ListGetNodeData(node);
+        if ((reqInfo->status == GAP_SEC_REQ_STATUS_WAIT_DELAY) && (reqInfo->releaseTimeMs <= now)) {
+            reqInfo->status = GAP_SEC_REQ_STATUS_WAIT_ACTION;
+        }
+        node = ListGetNextNode(node);
+    }
+
+    GapRequestSecurityProcess();
+}
+
+static void GapSecReqDelayTimeout(void *param)
+{
+    /* The handle is only used for the log, the device info may already be
+     * released when the timer fires and must not be touched here. */
+    uint16_t handle = (uint16_t)(uintptr_t)param;
+
+    GapGeneralPointerInfo *ctx = MEM_MALLOC.alloc(sizeof(GapGeneralPointerInfo));
+    if (ctx == NULL) {
+        LOG_ERROR("%{public}s: alloc error.", __FUNCTION__);
+        return;
+    }
+    ctx->result = handle;
+    ctx->pointer = NULL;
+
+    int ret = GapRunTaskUnBlockProcess(GapSecReqDelayTask, ctx, NULL);
+    if (ret != BT_SUCCESS) {
+        LOG_ERROR("%{public}s: Task error:%{public}d.", __FUNCTION__, ret);
+    }
+}
+
+/* Hold the security requests of a fresh bond back until the peer has
+ * committed the link key. The timer always points at the same absolute
+ * moment, the remaining time is recomputed on every request, so a later
+ * request does not postpone the release. */
+static bool GapScheduleSecReqDelay(DeviceInfo *devInfo, int64_t delayMs)
+{
+    if (devInfo == NULL) {
+        return false;
+    }
+    if (devInfo->secReqDelayAlarm == NULL) {
+        devInfo->secReqDelayAlarm = AlarmCreate("gapSecReqDelay", false);
+    }
+    if (devInfo->secReqDelayAlarm == NULL) {
+        /* The timer could not be created, do not hold the request back. */
+        LOG_ERROR("%{public}s: sec req delay alarm not available.", __FUNCTION__);
+        return false;
+    }
+
+    AlarmCancel(devInfo->secReqDelayAlarm);
+    AlarmSet(devInfo->secReqDelayAlarm, delayMs, GapSecReqDelayTimeout, (void *)(uintptr_t)devInfo->handle);
+    LOG_INFO("%{public}s:" BT_ADDR_FMT " handle:0x%04x hold the security request by %{public}lld ms",
+        __FUNCTION__, BT_ADDR_FMT_OUTPUT(devInfo->addr.addr), devInfo->handle, (long long)delayMs);
+    return true;
+}
 
 static bool GapCompareServiceSecurityInfo(const GapServiceSecurityInfo *info1, const GapServiceSecurityInfo *info2)
 {
@@ -60,7 +160,10 @@ static RequestSecInfo *GapAllocReqSecInfo(
     if (reqInfo == NULL) {
         LOG_ERROR("%{public}s:malloc error.", __FUNCTION__);
     } else {
-        (void)memset_s(reqInfo, sizeof(RequestSecInfo), 0x00, sizeof(RequestSecInfo));
+        if (memset_s(reqInfo, sizeof(RequestSecInfo), 0x00, sizeof(RequestSecInfo)) != EOK) {
+            MEM_MALLOC.free(reqInfo);
+            return NULL;
+        }
         reqInfo->addr = *addr;
         reqInfo->callback = callback;
         reqInfo->info = info->info;
@@ -156,6 +259,30 @@ static void GapDoAuthorizationCallback(const void *req)
     }
 }
 
+static bool GapProcessSecReqDelay(RequestSecInfo *reqInfo, DeviceInfo *devInfo)
+{
+    /* The peer commits the link key of a fresh bond asynchronously. A
+     * profile channel that is opened in that window is refused by the peer:
+     * the encryption request of the link is answered with
+     * HCI_PIN_OR_KEY_MISSING and the peer drops the ACL (Disconnection
+     * Complete with reason 0x05), and the L2CAP connection request of the
+     * profile is not accepted on the link that is not encrypted yet. Hold
+     * the request back until the window has passed, then drive it from
+     * here.
+     *
+     * The dedicated bonding request (serviceId GAP) is not held back: it is
+     * the pairing itself and it must not be delayed. */
+    int64_t delayMs = (reqInfo->info.serviceId == GAP) ? 0 : GapGetSecReqDelayMs(devInfo);
+    if (delayMs > 0) {
+        if (GapScheduleSecReqDelay(devInfo, delayMs)) {
+            reqInfo->status = GAP_SEC_REQ_STATUS_WAIT_DELAY;
+            reqInfo->releaseTimeMs = GapMonotonicMs() + delayMs;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void GapDoSecurityAction(RequestSecInfo *reqInfo, DeviceInfo *devInfo)
 {
     int ret;
@@ -164,8 +291,7 @@ static void GapDoSecurityAction(RequestSecInfo *reqInfo, DeviceInfo *devInfo)
         if (devInfo->status == GAP_DEV_SEC_STATUS_IDLE) {
             BTM_AclAddRef(devInfo->handle);
         } else if (devInfo->alarm != NULL) {
-            // The alarm may be NULL when AlarmCreate failed in GapAllocDeviceInfo.
-            AlarmCancel(devInfo->alarm);
+            AlarmCancel(devInfo->alarm);  // AlarmCreate may fail
         }
         devInfo->status = GAP_DEV_SEC_STATUS_ACTION;
     }
@@ -205,9 +331,7 @@ static void GapDoSecurityAction(RequestSecInfo *reqInfo, DeviceInfo *devInfo)
             devInfo->actionReq = NULL;
             GapTrySecurityCallback(reqInfo);
         }
-    } else {
-        devInfo->status = GAP_DEV_SEC_STATUS_IDLE;
-    }
+    } else { devInfo->status = GAP_DEV_SEC_STATUS_IDLE; }
 }
 
 static void GapDoReleaseACLConnection(const void *dev)
@@ -283,23 +407,22 @@ void GapRequestSecurityProcess(void)
     while (requestNode != 0) {
         RequestSecInfo *reqInfo = ListGetNodeData(requestNode);
         requestNode = ListGetNextNode(requestNode);
-
         if (reqInfo->status == GAP_SEC_REQ_STATUS_FAILED) {
             GapTrySecurityCallback(reqInfo);
             continue;
         }
-
         if (reqInfo->status == GAP_SEC_REQ_STATUS_WAIT_CONNECT || reqInfo->status == GAP_SEC_REQ_STATUS_WAIT_FEATURE ||
-            reqInfo->status == GAP_SEC_REQ_STATUS_WAIT_ENCRYPT) {
+            reqInfo->status == GAP_SEC_REQ_STATUS_WAIT_ENCRYPT || reqInfo->status == GAP_SEC_REQ_STATUS_WAIT_DELAY) {
             continue;
         }
-
         DeviceInfo *devInfo =
             ListForEachData(GapGetConnectionInfoBlock()->devicelist, GapFindConnectionDeviceByAddr, &reqInfo->addr);
         if (devInfo == NULL) {
             continue;
         }
-
+        if (GapProcessSecReqDelay(reqInfo, devInfo)) {
+            continue;
+        }
         if (reqInfo->info.serviceId == GAP) {
             devInfo->inDedicatedBonding = true;
         } else {
@@ -311,14 +434,11 @@ void GapRequestSecurityProcess(void)
                 reqInfo->needEncryption = false;
             }
         }
-
         if (reqInfo->needAuthorization) {
             reqInfo->status = GAP_SEC_REQ_STATUS_ACTION;
             GapDoSecurityAction(reqInfo, devInfo);
         } else if (reqInfo->needAuthentication || reqInfo->needUnauthentication || reqInfo->needEncryption) {
-            if (devInfo->actionReq != NULL) {
-                continue;
-            } else {
+            if (devInfo->actionReq == NULL) {
                 reqInfo->status = GAP_SEC_REQ_STATUS_ACTION;
                 devInfo->actionReq = reqInfo;
                 GapDoSecurityAction(reqInfo, devInfo);
@@ -328,7 +448,6 @@ void GapRequestSecurityProcess(void)
             GapTrySecurityCallback(reqInfo);
         }
     }
-
     GapCheckConnection();
 }
 
@@ -877,12 +996,10 @@ void GapAuthenticationRetry(DeviceInfo *deviceInfo, RequestSecInfo *reqInfo, uin
 
 NO_SANITIZE("cfi") void GapOnAuthenticationComplete(const HciAuthenticationCompleteEventParam *eventParam)
 {
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
     bool inDedicatedBonding = false;
     bool isGapRequest = false;
     bool callback = true;
     BtAddr addr = {0};
-
     ConnectionInfoBlock *connectionInfoBlock = GapGetConnectionInfoBlock();
     DeviceInfo *deviceInfo = ListForEachData(
         connectionInfoBlock->devicelist, GapFindConnectionDeviceByHandle, (void *)&eventParam->connectionHandle);
@@ -914,9 +1031,7 @@ NO_SANITIZE("cfi") void GapOnAuthenticationComplete(const HciAuthenticationCompl
             deviceInfo->status = GAP_DEV_SEC_STATUS_WAIT_DISC;
         }
     }
-
     GapRequestSecurityProcess();
-
     if (g_authenticationCallback.callback.authenticationComplete) {
         if (inDedicatedBonding == true) {
             if (isGapRequest || callback) {
@@ -1199,7 +1314,7 @@ NO_SANITIZE("cfi") void GapOnUserConfirmationRequestEvent(const HciUserConfirmat
             localMitmRequired = remoteMitmRequired;
         }
     }
-     
+
     if (g_authenticationCallback.callback.userConfirmReq) {
         g_authenticationCallback.callback.userConfirmReq(
             &addr, eventParam->numericValue,localMitmRequired, remoteMitmRequired, g_authenticationCallback.context);
@@ -1704,6 +1819,16 @@ NO_SANITIZE("cfi") void GapOnSimplePairingComplete(const HciSimplePairingComplet
     BtAddr addr;
 
     GapChangeHCIAddr(&addr, &eventParam->bdAddr, BT_PUBLIC_DEVICE_ADDRESS);
+
+    /* Remember that the bond just finished on this link. The peer needs a
+     * moment to commit the link key, an encryption request that arrives before
+     * that is refused with HCI_PIN_OR_KEY_MISSING and the peer drops the ACL,
+     * see GapGetSecReqDelayMs. */
+    DeviceInfo *devInfo = ListForEachData(GapGetConnectionInfoBlock()->devicelist,
+        GapFindConnectionDeviceByAddr, (void *)&addr);
+    if (devInfo != NULL && eventParam->status == HCI_SUCCESS) {
+        devInfo->bondCompleteTimeMs = GapMonotonicMs();
+    }
 
     if (g_authenticationCallback.callback.simplePairComplete) {
         g_authenticationCallback.callback.simplePairComplete(

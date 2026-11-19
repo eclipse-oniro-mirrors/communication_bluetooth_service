@@ -45,6 +45,7 @@ def check_targets_exist(root, targets):
         "//foundation/communication/bluetooth_service/test:stack_unittest",
         "//foundation/communication/bluetooth_service/test:vendor_unittest",
         "//foundation/communication/bluetooth_service/test:btif_unittest",
+        "//foundation/communication/bluetooth_service/test:hfp_unittest",
     }
     test_build = (root / "test" / "BUILD.gn").read_text(encoding="utf-8")
     for target in targets:
@@ -79,6 +80,7 @@ def check_test_cases(root):
         root / "test" / "unittest" / "stack",
         root / "test" / "unittest" / "btif",
         root / "test" / "unittest" / "vendor",
+        root / "test" / "unittest" / "hfp",
     ]
     for directory in in_scope:
         collect_test_names(directory, names)

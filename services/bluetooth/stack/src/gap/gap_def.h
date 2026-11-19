@@ -66,6 +66,7 @@ extern "C" {
 #define GAP_DISC_ACL_WAIT_TIME 4000
 #define GAP_USE_ACL_CONNECTION_TIME 30000
 #define GAP_SEC_WAIT_ENCRYPT_TIME 2000
+#define GAP_SEC_REQ_DELAY_MS 800
 #define GAP_WAIT_EX_ADV_TERMINATED 1500
 
 #define GAP_LINK_KEY_TYPE_UNKNOWN 0xFF
@@ -139,6 +140,7 @@ enum SecurityRequestStatus {
     GAP_SEC_REQ_STATUS_WAIT_CONNECT,
     GAP_SEC_REQ_STATUS_WAIT_FEATURE,
     GAP_SEC_REQ_STATUS_WAIT_ENCRYPT,
+    GAP_SEC_REQ_STATUS_WAIT_DELAY,
     GAP_SEC_REQ_STATUS_WAIT_ACTION,
     GAP_SEC_REQ_STATUS_ACTION,
     GAP_SEC_REQ_STATUS_SUCCESS,
@@ -224,6 +226,7 @@ typedef struct {
     uint8_t hciStatus;
     uint8_t retryCount;
     Alarm *waitRetryalarm;
+    int64_t releaseTimeMs;
 } RequestSecInfo;
 
 typedef struct {
@@ -243,6 +246,8 @@ typedef struct {
     RequestSecInfo *actionReq;
     Alarm *aclAlarm;
     Alarm *waitEncryptAlarm;
+    Alarm *secReqDelayAlarm;
+    int64_t bondCompleteTimeMs;
 } DeviceInfo;
 
 typedef struct {

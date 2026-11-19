@@ -30,6 +30,7 @@ public:
     static const void *GetSocket();
     static const void *GetHearingAid();
     static const void *GetHfpAg();
+    static const void *GetHfpHf();
     static const void *GetVendor();
 };
 

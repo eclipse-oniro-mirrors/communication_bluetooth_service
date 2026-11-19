@@ -58,7 +58,8 @@ wallet 调用方识别
 "test": [
   "//foundation/communication/bluetooth_service/test:stack_unittest",
   "//foundation/communication/bluetooth_service/test:vendor_unittest",
-  "//foundation/communication/bluetooth_service/test:btif_unittest"
+  "//foundation/communication/bluetooth_service/test:btif_unittest",
+  "//foundation/communication/bluetooth_service/test:hfp_unittest"
 ]
 ```
 
