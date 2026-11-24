@@ -1476,6 +1476,14 @@ static void L2capProcessConfigurationReq(uint16_t aclHandle, L2capSignalHeader *
         return;
     }
 
+    /// dcid(2) + flag(2) is the minimum body of Configuration Request
+    if (signal->length < L2CAP_SIZE_4) {
+        LOG_ERROR("L2capProcessConfigurationReq: invalid signal length %{public}d.", (int)signal->length);
+        L2capSendCommandReject(
+            aclHandle, L2CAP_SIGNALING_CHANNEL, signal->identifier, L2CAP_COMMAND_NOT_UNDERSTOOD, NULL);
+        return;
+    }
+
     cid = L2capLe16ToCpu(data + 0);
     flag = L2capLe16ToCpu(data + L2CAP_OFFSET_2);
 
@@ -1547,6 +1555,14 @@ static void L2capProcessConfigurationRsp(uint16_t aclHandle, L2capSignalHeader *
     }
 
     L2capDestroyPendingRequest(conn->pendingList, signal->identifier);
+
+    /// cid(2) + flag(2) + result(2) is the minimum body of Configuration Response
+    if (signal->length < L2CAP_SIZE_6) {
+        LOG_ERROR("L2capProcessConfigurationRsp: invalid signal length %{public}d.", (int)signal->length);
+        L2capSendCommandReject(
+            aclHandle, L2CAP_SIGNALING_CHANNEL, signal->identifier, L2CAP_COMMAND_NOT_UNDERSTOOD, NULL);
+        return;
+    }
 
     cid = L2capLe16ToCpu(data + 0);
     flag = L2capLe16ToCpu(data + L2CAP_OFFSET_2);
@@ -1861,7 +1877,7 @@ static void L2capProcessInformationRsp(uint16_t aclHandle, const L2capSignalHead
     infoType = L2capLe16ToCpu(data + 0);
     result = L2capLe16ToCpu(data + L2CAP_OFFSET_2);
     if (infoType == L2CAP_INFORMATION_TYPE_EXTENDED_FEATURE) {
-        if (result == 0) {
+        if (result == 0 && signal->length >= L2CAP_SIZE_8) {
             (void)memcpy_s(conn->info.extendedFeature, L2CAP_SIZE_4, data + L2CAP_OFFSET_4, L2CAP_SIZE_4);
         }
 
@@ -1871,7 +1887,7 @@ static void L2capProcessInformationRsp(uint16_t aclHandle, const L2capSignalHead
             conn->info.state = L2CAP_INFO_STATE_DONE;
         }
     } else {  // L2CAP_INFORMATION_TYPE_FIXED_CHANNEL
-        if (result == 0) {
+        if (result == 0 && signal->length >= L2CAP_SIZE_12) {
             (void)memcpy_s(conn->info.fixedChannel, L2CAP_SIZE_8, data + L2CAP_OFFSET_4, L2CAP_SIZE_8);
         }
 
@@ -1948,7 +1964,7 @@ static void L2capProcessCommandReject(uint16_t aclHandle, const L2capSignalHeade
     }
 
     reason = L2capLe16ToCpu(data + 0);
-    if (reason == L2CAP_INVALID_CID_IN_REQUEST) {
+    if (reason == L2CAP_INVALID_CID_IN_REQUEST && signal->length >= L2CAP_SIZE_6) {
         L2capPsm *psm = NULL;
         uint16_t lcid;
 
@@ -1980,8 +1996,46 @@ static void L2capProcessCommandReject(uint16_t aclHandle, const L2capSignalHeade
     return;
 }
 
+static int L2capCheckSignalMinLength(uint16_t aclHandle, const L2capSignalHeader *signal)
+{
+    uint16_t minLength;
+
+    // Configuration Request/Response already validate signal->length in their own handlers;
+    // Echo Request/Response carry variable-length payload and need no minimum check.
+    switch (signal->code) {
+        case L2CAP_COMMAND_REJECT:
+        case L2CAP_INFORMATION_REQUEST:
+            minLength = L2CAP_SIZE_2;
+            break;
+        case L2CAP_CONNECTION_REQUEST:
+        case L2CAP_DISCONNECTION_REQUEST:
+        case L2CAP_DISCONNECTION_RESPONSE:
+        case L2CAP_INFORMATION_RESPONSE:
+            minLength = L2CAP_SIZE_4;
+            break;
+        case L2CAP_CONNECTION_RESPONSE:
+            minLength = L2CAP_SIZE_8;
+            break;
+        default:
+            return BT_SUCCESS;
+    }
+
+    if (signal->length < minLength) {
+        LOG_ERROR("L2capSignal: invalid signal length %{public}d, code 0x%02X.", (int)signal->length, signal->code);
+        L2capSendCommandReject(
+            aclHandle, L2CAP_SIGNALING_CHANNEL, signal->identifier, L2CAP_COMMAND_NOT_UNDERSTOOD, NULL);
+        return BT_BAD_PARAM;
+    }
+
+    return BT_SUCCESS;
+}
+
 static void L2capSignal(uint16_t aclHandle, L2capSignalHeader *signal, uint8_t *data)
 {
+    if (L2capCheckSignalMinLength(aclHandle, signal) != BT_SUCCESS) {
+        return;
+    }
+
     switch (signal->code) {
         case L2CAP_COMMAND_REJECT:
             L2capProcessCommandReject(aclHandle, signal, data);
