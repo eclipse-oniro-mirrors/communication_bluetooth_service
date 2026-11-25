@@ -18,10 +18,16 @@
 
 #include "avdtp_int.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Stream Manager function declarations */
 extern void AvdtControlBlockInit(void);
 extern void AvdtTransChDealloc(uint16_t lcid);
 extern void AvdtTransChDeallocAll(void);
+extern void AvdtTransChDeallocByStreamHandle(uint16_t handle);
+extern void AvdtTransChDeallocByPtr(AvdtTransChannel *transCh);
 extern void AvdtSigDealloc(void);
 extern void AvdtFreeSigHandle(uint16_t handle);
 extern void AvdtFreeStreamHandle(uint16_t handle);
@@ -43,9 +49,14 @@ extern AvdtTransChannel *AvdtTransChTabAllocate(uint8_t type, AvdtSigCtrl *sigCt
 extern AvdtTransChannel *AvdtGetTransChTabByLcid(uint16_t lcid);
 extern AvdtTransChannel *AvdtGetTransChTabByAddr(const BtAddr *bdAddr, uint8_t type);
 extern AvdtTransChannel *AvdtGetTransChTabByHandle(uint8_t type, uint16_t handle);
+
+extern uint16_t AvdtGetSigLcidByAddr(const BtAddr *bdAddr);
+
+extern uint8_t AvdtIsSigAceptor(const BtAddr *bdAddr);
 extern void AvdtCtrlEvtCallback(
     AvdtSigCtrl *sigCtrl, uint16_t handle, const BtAddr *bdAddr, uint8_t event, const AvdtCtrlData *data, uint8_t role);
 extern uint16_t AvdtCreateSEP(const BtAddr *bdAddr);
+
 extern uint16_t AvdtCheckSepExited(uint16_t codecIndex);
 extern uint16_t AvdtSepAlloc(AvdtStreamConfig *avdtStreamConfig);
 extern AvdtStreamConfig *AvdtGetSepConfigByCodecIndex(uint16_t codecIndex);
@@ -56,4 +67,9 @@ extern void AvdtRegister(const AvdtRegisterParam *reg);
 extern uint16_t AvdtRegisterLocalSEP(AvdtStreamConfig *avdtStreamConfig, uint8_t number);
 extern void AvdtIsEdr2MbMode(const BtAddr *bdAddr);
 extern void AvdtIsEdr3MbMode(const BtAddr *bdAddr);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif /* AVDTP_CTRL_H */

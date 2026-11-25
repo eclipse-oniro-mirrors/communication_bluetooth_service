@@ -116,7 +116,7 @@ typedef struct {
 typedef struct {
     uint16_t handle;
     uint8_t transLabel;
-    AvdtCatetory category;
+    AvdtCategory category;
     Event *event;
     uint16_t ret;
 } AvdtSetConfigRspTskParam;
@@ -202,7 +202,7 @@ typedef struct {
 typedef struct {
     uint16_t handle;
     uint8_t transLabel;
-    AvdtCatetory category;
+    AvdtCategory category;
     Event *event;
     uint16_t ret;
 } AvdtReconfigRspTskParam;
@@ -268,7 +268,7 @@ extern uint16_t AvdtDelayReq(uint16_t handle, uint8_t *transLabel, uint16_t dela
 extern uint16_t AvdtDelayRsp(uint16_t handle, uint8_t transLabel, uint8_t errCode);
 extern uint16_t AvdtOpenReq(uint16_t handle, uint8_t *transLabel);
 extern uint16_t AvdtSetConfigReq(uint16_t handle, uint8_t seid, AvdtSepConfig *sepConfig, uint8_t *transLabel);
-extern uint16_t AvdtSetConfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory category);
+extern uint16_t AvdtSetConfigRsp(uint16_t handle, uint8_t transLabel, AvdtCategory category);
 extern uint16_t AvdtGetConfigReq(uint16_t handle, uint8_t *transLabel);
 extern uint16_t AvdtStartReq(const uint16_t *handles, uint8_t numHandles, uint8_t *transLabel);
 extern uint16_t AvdtStartRsp(uint16_t firstHandle, uint8_t transLabel, uint16_t firstFailHandle, uint8_t errCode);
@@ -279,7 +279,7 @@ extern uint16_t AvdtCloseRsp(uint16_t handle, uint8_t transLabel, uint8_t errCod
 extern uint16_t AvdtAbortReq(uint16_t handle, uint8_t *transLabel);
 extern uint16_t AvdtAbortRsp(uint16_t handle, uint8_t transLabel, uint8_t errCode);
 extern uint16_t AvdtReconfigReq(uint16_t handle, AvdtSepConfig *cfg, uint8_t *transLabel);
-extern uint16_t AvdtReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory category);
+extern uint16_t AvdtReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCategory category);
 extern uint16_t AvdtWriteReq(uint16_t handle, Packet *pkt, uint32_t timeStamp, uint8_t payloadType, uint16_t marker);
 extern uint16_t AvdtConnectReq(const BtAddr *bdAddr, uint8_t role);
 extern uint16_t AvdtDisconnectReq(const BtAddr *bdAddr);

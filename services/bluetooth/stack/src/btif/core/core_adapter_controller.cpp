@@ -34,6 +34,7 @@
 #include "btif/core/core_pairing_manager.h"
 #include "btif/core/core_sdp_discovery.h"
 #include "btif/core/core_util.h"
+#include "profile/avrcp/avrcp_tg_service.h"
 #include "btm.h"
 #include "btstack.h"
 #include "gap_comm.h"
@@ -330,6 +331,7 @@ const BtmAclCallbacks kAclCallbacks = {
     nullptr,
     nullptr,
 };
+
 }  // namespace
 
 bool RegisterAclCallback()
@@ -432,7 +434,6 @@ bool ApplyScanMode(bt_scan_mode_t mode)
     ::CoreAdapterController::GetInstance().GetState().scanMode = mode;
     return true;
 }
-
 }  // namespace
 
 BtAddr CoreUtil::ToBtAddr(const RawAddress &address)
@@ -1034,8 +1035,7 @@ static void CoreBootstrapInteropDatabaseAdd(uint16_t feature, const RawAddress *
 
 static bluetooth::avrcp::ServiceInterface *CoreBootstrapGetAvrcpService()
 {
-    HILOGW("%{public}s: AVRCP service not available", __FUNCTION__);
-    return nullptr;
+    return &bluetooth::avrcp::tg::AvrcpTgService::GetInstance();
 }
 
 static std::string CoreBootstrapObfuscateAddress(const RawAddress &address)

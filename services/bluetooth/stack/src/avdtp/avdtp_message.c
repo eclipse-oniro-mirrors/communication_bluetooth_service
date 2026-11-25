@@ -13,8 +13,11 @@
  * limitations under the License.
  */
 
+#include <time.h>
+
 #include "avdtp_message.h"
 #include "avdtp_ctrl.h"
+#include "avdtp_impl.h"
 #include "l2cap_if.h"
 #include "log.h"
 #include "securec.h"
@@ -44,10 +47,14 @@ void AvdtSendSig(AvdtSigCtrl *sigCtrl)
         LOG_ERROR("[AVDT]%{public}s: AvdtGetTransChTabByHandle(%hu) Failedl", __func__, sigCtrl->handle);
         return;
     }
-    LOG_DEBUG("[AVDT]%{public}s: packetLen(%hu) peermtu(%hu) lcid (%hu)",
+
+    LOG_DEBUG("[AVDT]%{public}s: packetLen(%{public}hu) peermtu(%{public}hu) lcid(%{public}hu)",
         __func__, Len, transTbl->peerMtu, transTbl->lcid);
     if (Len <= transTbl->peerMtu) {
-        if (L2CIF_SendData(transTbl->lcid, sigCtrl->currentMsg, NULL)) {
+        int16_t sendRet = L2CIF_SendData(transTbl->lcid, sigCtrl->currentMsg, NULL);
+        LOG_DEBUG("[AVDT]%{public}s: L2CIF_SendData ret(%{public}d) lcid(%{public}hu)",
+            __func__, (int)sendRet, transTbl->lcid);
+        if (sendRet) {
             LOG_WARN("[AVDT]%{public}s: L2CIF_SendData() failed", __func__);
         }
     } else {
@@ -172,8 +179,123 @@ uint16_t AvdtSendFragContinueEnd(
  * @return       void
  *
  */
+
+#define AVDT_SIG_REPAIR_INTERVAL_MS 1000
+
+static uint64_t AvdtGetMonotonicMs(void)
+{
+    struct timespec ts = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static void AvdtRepairSigChannel(AvdtSigCtrl *sigCtrl, const char *where)
+{
+    if (sigCtrl == NULL) {
+        return;
+    }
+
+    uint64_t nowMs = AvdtGetMonotonicMs();
+    if (nowMs != 0 && sigCtrl->lastRepairMs != 0 &&
+        (nowMs - sigCtrl->lastRepairMs) < AVDT_SIG_REPAIR_INTERVAL_MS) {
+        LOG_DEBUG("[AvdtSigDiag] sig channel repair throttled at %{public}s", where);
+        return;
+    }
+
+    AvdtTransChannel *transTbl = AvdtGetTransChTabByHandle(AVDT_CH_TYPE_SIG, sigCtrl->handle);
+    if (transTbl == NULL) {
+        transTbl = AvdtGetTransChTabByAddr(&sigCtrl->peerAddress, AVDT_CH_TYPE_SIG);
+    }
+    if (transTbl == NULL) {
+        transTbl = AvdtTransChTabAllocate(AVDT_CH_TYPE_SIG, sigCtrl, NULL);
+    }
+    if (transTbl == NULL) {
+        LOG_ERROR("[AvdtSigDiag] sig channel reconnect: allocate failed at %{public}s", where);
+        return;
+    }
+    sigCtrl->lastRepairMs = nowMs;
+    uint8_t prevState = transTbl->state;
+    transTbl->state = AVDT_TRANS_ST_CONNECTION;
+    transTbl->sigHandle = sigCtrl->handle;
+    int ret = L2CIF_ConnectReq(&sigCtrl->peerAddress, AVDT_PSM, AVDT_PSM, NULL, AvdtSignalConnectReqCallback);
+    if (ret != BT_SUCCESS) {
+        if (transTbl->lcid == 0) {
+            AvdtTransChDeallocByPtr(transTbl);
+        } else {
+            transTbl->state = prevState;
+        }
+        LOG_ERROR("[AvdtSigDiag] sig channel reconnect failed ret(%{public}d) at %{public}s", ret, where);
+        return;
+    }
+    LOG_WARN("[AvdtSigDiag] sig channel reconnect REQ (ret=%{public}d) at %{public}s", ret, where);
+}
+
+static uint16_t AvdtResolveSigLcid(AvdtSigCtrl *sigCtrl, const char *where)
+{
+    if (sigCtrl == NULL) {
+        return 0;
+    }
+
+    const char *foundBy = "none";
+    AvdtTransChannel *transByAddr = AvdtGetTransChTabByAddr(&sigCtrl->peerAddress, AVDT_CH_TYPE_SIG);
+    AvdtTransChannel *transByHandle = AvdtGetTransChTabByHandle(AVDT_CH_TYPE_SIG, sigCtrl->handle);
+    AvdtTransChannel *trans = (transByAddr != NULL) ? transByAddr : transByHandle;
+    if (trans != NULL) {
+        foundBy = (transByAddr != NULL) ? "addr" : "sigHandle";
+    }
+    if (transByAddr != NULL && transByHandle != NULL && transByAddr != transByHandle &&
+        transByAddr->lcid != transByHandle->lcid) {
+        LOG_ERROR("[AvdtSigDiag] sig lcid CONFLICT addr=%{public}u handle=%{public}u at %{public}s",
+            transByAddr->lcid, transByHandle->lcid, where);
+        if (transByAddr->state == AVDT_TRANS_ST_IDLE && transByHandle->state != AVDT_TRANS_ST_IDLE) {
+            trans = transByHandle;
+            foundBy = "sigHandle";
+        }
+    }
+    if (trans != NULL && trans->state == AVDT_TRANS_ST_IDLE) {
+        /* A dead entry never owns the sync; keep sigCtrl->lcid untouched. */
+        LOG_WARN("[AvdtSigDiag] sig lcid table entry idle, skip sync at %{public}s", where);
+        trans = NULL;
+    }
+    uint16_t expectLcid = (trans != NULL) ? trans->lcid : 0;
+    if (expectLcid != 0 && sigCtrl->lcid != expectLcid) {
+        LOG_WARN("[AvdtSigDiag] sig lcid SYNC old=%{public}u new=%{public}u at %{public}s (by %{public}s)",
+            sigCtrl->lcid, expectLcid, where, foundBy);
+        sigCtrl->lcid = expectLcid;
+    }
+    return (expectLcid != 0) ? expectLcid : sigCtrl->lcid;
+}
+
+void AvdtEnsureSigChannel(AvdtSigCtrl *sigCtrl, const char *where)
+{
+    if (sigCtrl == NULL) {
+        return;
+    }
+    if (sigCtrl->lcid != 0) {
+        return;
+    }
+    AvdtTransChannel *transTbl = AvdtGetTransChTabByAddr(&sigCtrl->peerAddress, AVDT_CH_TYPE_SIG);
+    if (transTbl == NULL) {
+        transTbl = AvdtGetTransChTabByHandle(AVDT_CH_TYPE_SIG, sigCtrl->handle);
+    }
+    if (transTbl != NULL && (transTbl->lcid != 0 || transTbl->state == AVDT_TRANS_ST_CONNECTION)) {
+        return;
+    }
+    LOG_ERROR("[AvdtSigDiag] sig lcid MISSING(no SIG trans channel) at %{public}s sigHandle=%{public}u",
+        where, sigCtrl->handle);
+    AvdtRepairSigChannel(sigCtrl, where);
+}
+
 void AvdtMsgSendCmd(AvdtSigCtrl *sigCtrl, AvdtStreamCtrl *streamCtrl, uint8_t sigId, const AvdtMsg *avdtMsgData)
 {
+    AvdtEnsureSigChannel(sigCtrl, "SendCmd");
+    {
+        uint16_t sigLcid = AvdtResolveSigLcid(sigCtrl, "SendCmd");
+        LOG_DEBUG("[AvdtSigDiag] sendCmd sig=%{public}u lcid=%{public}u ia=%{public}u",
+            sigId, sigLcid, (sigCtrl != NULL) ? sigCtrl->ia : 0);
+    }
     LOG_DEBUG("[AVDT]%{public}s:signal(0x%x)", __func__, sigId);
     switch (sigId) {
         case AVDT_SIG_DISCOVER:
@@ -215,6 +337,11 @@ void AvdtMsgSendCmd(AvdtSigCtrl *sigCtrl, AvdtStreamCtrl *streamCtrl, uint8_t si
  */
 void AvdtMsgSendRsp(AvdtSigCtrl *sigCtrl, AvdtStreamCtrl *streamCtrl, uint8_t sigId, const AvdtMsg *avdtMsgData)
 {
+    {
+        uint16_t sigLcid = AvdtResolveSigLcid(sigCtrl, "SendRsp");
+        LOG_DEBUG("[AvdtSigDiag] sendRsp sig=%{public}u lcid=%{public}u ia=%{public}u",
+            sigId, sigLcid, (sigCtrl != NULL) ? sigCtrl->ia : 0);
+    }
     LOG_DEBUG("[AVDT]%{public}s:signal(0x%x)", __func__, sigId);
     switch (sigId) {
         case AVDT_SIG_DISCOVER:
@@ -384,7 +511,8 @@ void AvdtBuildDiscoverRsp(AvdtSigCtrl *sigCtrl, uint8_t sigId, const AvdtMsg *av
         return;
     }
     LOG_DEBUG("[AVDT]%{public}s: signal(0x%x),sepnumber(%hhu)", __func__, sigId, avdtMsgData->discoverRsp.numSeps);
-    Packet *pkt = PacketMalloc(AVDT_BUFFER_SINGLE, 0, AVDT_BUFFER_SINGLE * avdtMsgData->discoverRsp.numSeps);
+    Packet *pkt = PacketMalloc(AVDT_BUFFER_SINGLE, 0, AVDT_BUFFER_SINGLE *avdtMsgData->discoverRsp.numSeps);
+
     Buffer *msgHeader = PacketHead(pkt);
     uint8_t *p = BufferPtr(msgHeader);
     AvdtBuildSingleHeader(p, sigCtrl->rcvLabel, AVDT_PKT_TYPE_SINGLE, AVDT_MSG_TYPE_RSP);
@@ -790,6 +918,16 @@ uint16_t AvdtBuildCapability(const Packet *pkt, const AvdtSepConfig *cfg, uint8_
     return Offset;
 }
 
+static void AvdtResetRxMsg(AvdtSigCtrl *sigCtrl)
+{
+    if (sigCtrl->rxMsg != NULL) {
+        PacketFree(sigCtrl->rxMsg);
+        sigCtrl->rxMsg = NULL;
+    }
+    sigCtrl->rcvLabel = 0;
+    sigCtrl->numbPakcket = 0;
+}
+
 /**
  *
  * @brief        AvdtParseMsg
@@ -823,13 +961,15 @@ void AvdtParseMsg(AvdtSigCtrl *sigCtrl, Packet *pkt)
                 AvdtAssembleMsg(sigCtrl, messageType, pktType, pkt);
             } else {
                 /* Trace Error */
-                PacketFree(sigCtrl->rxMsg);
-                sigCtrl->rxMsg = NULL;
-                sigCtrl->rcvLabel = 0;
-                sigCtrl->numbPakcket = 0;
+                AvdtResetRxMsg(sigCtrl);
             }
-            if (pktType == AVDT_PKT_TYPE_END && sigCtrl->numbPakcket == 0) {
-                AvdtParseMsgAssembled(sigCtrl, sigCtrl->rxMsg);
+            if (pktType == AVDT_PKT_TYPE_END) {
+                if (sigCtrl->numbPakcket == 0 && sigCtrl->rxMsg != NULL) {
+                    AvdtParseMsgAssembled(sigCtrl, sigCtrl->rxMsg);
+                } else {
+                    LOG_WARN("[AVDT]%{public}s: fragmented message incomplete, drop", __func__);
+                }
+                AvdtResetRxMsg(sigCtrl);
             }
         }
     }
@@ -1387,6 +1527,7 @@ void AvdtParseSignalRsp(AvdtSigCtrl *sigCtrl, uint8_t sigId, const Packet *pkt)
     LOG_DEBUG("[AVDT]%{public}s:sendLabel(%hhu) ReceiveLabel(%hhu),sigId(%hhu)",
         __func__, sigCtrl->label, sigCtrl->rcvLabel, sigId);
     bool isSigType = false;
+    uint8_t parseRet = AVDT_SUCCESS;
     uint8_t stEvent = AvdtGetEventBySigidCfm(sigId);
     AvdtEventData data = {0};
     switch (sigId) {
@@ -1396,11 +1537,11 @@ void AvdtParseSignalRsp(AvdtSigCtrl *sigCtrl, uint8_t sigId, const Packet *pkt)
             break;
         case AVDT_SIG_GET_ALLCAP:
         case AVDT_SIG_GETCAP:
-            AvdtParseGetCapRsp(&data.ctrlData, pkt);
+            parseRet = AvdtParseGetCapRsp(&data.ctrlData, pkt);
             isSigType = true;
             break;
         case AVDT_SIG_GETCONFIG:
-            AvdtParseGetConfigRsp(&data.ctrlData, pkt);
+            parseRet = AvdtParseGetConfigRsp(&data.ctrlData, pkt);
             break;
         case AVDT_SIG_OPEN:
         case AVDT_SIG_CLOSE:
@@ -1414,6 +1555,23 @@ void AvdtParseSignalRsp(AvdtSigCtrl *sigCtrl, uint8_t sigId, const Packet *pkt)
         default:
             LOG_ERROR("[AVDT]%{public}s:The Bad signal id(0x%x)", __func__, sigId);
             return;
+    }
+    if (parseRet != AVDT_SUCCESS) {
+        LOG_ERROR("[AVDT]%{public}s: parse category failed for sigId(0x%x), notify cfm err", __func__, sigId);
+        /* Stream-level confirmations (e.g. GETCONFIG) must also be dispatched on parse
+         * failure, otherwise the pending transaction is dropped and never completed. */
+        AvdtEventData errData = {0};
+        if (isSigType) {
+            AvdtSigProcEvent(sigCtrl, stEvent, &errData);
+        } else {
+            AvdtStreamCtrl *streamCtrl = AvdtGetStreamCtrlByHandle(sigCtrl->streamHandle);
+            if (streamCtrl != NULL) {
+                AvdtStreamProcEvent(streamCtrl, stEvent, &errData);
+            } else {
+                LOG_ERROR("[AVDT]%{public}s:AvdtGetStreamCtrlByHandle(%hu) Failed!", __func__, sigCtrl->streamHandle);
+            }
+        }
+        return;
     }
     if (isSigType) {
         AvdtSigProcEvent(sigCtrl, stEvent, &data);
@@ -1511,11 +1669,10 @@ void AvdtSignalGeneralRej(AvdtSigCtrl *sigCtrl, uint8_t sigId, uint8_t label)
  * @return       void
  *
  */
-void AvdtParseGetCapRsp(AvdtCtrlData *data, const Packet *pkt)
+uint8_t AvdtParseGetCapRsp(AvdtCtrlData *data, const Packet *pkt)
 {
     LOG_DEBUG("[AVDT]%{public}s:", __func__);
-    AvdtParseCategory(data, pkt);
-    return;
+    return AvdtParseCategory(data, pkt);
 }
 
 /**
@@ -1527,11 +1684,10 @@ void AvdtParseGetCapRsp(AvdtCtrlData *data, const Packet *pkt)
  * @return       void
  *
  */
-void AvdtParseGetConfigRsp(AvdtCtrlData *data, const Packet *pkt)
+uint8_t AvdtParseGetConfigRsp(AvdtCtrlData *data, const Packet *pkt)
 {
     LOG_DEBUG("[AVDT]%{public}s:", __func__);
-    AvdtParseCategory(data, pkt);
-    return;
+    return AvdtParseCategory(data, pkt);
 }
 
 /**
@@ -1543,11 +1699,11 @@ void AvdtParseGetConfigRsp(AvdtCtrlData *data, const Packet *pkt)
  * @return       void
  *
  */
-void AvdtParseCategory(AvdtCtrlData *data, const Packet *pkt)
+uint8_t AvdtParseCategory(AvdtCtrlData *data, const Packet *pkt)
 {
     LOG_DEBUG("[AVDT]%{public}s:", __func__);
     if (data == NULL) {
-        return;
+        return AVDT_ERR_INVALID_CAPABILITIES;
     }
     uint16_t TotalSize = PacketSize(pkt);
     uint16_t Len = TotalSize;
@@ -1556,7 +1712,12 @@ void AvdtParseCategory(AvdtCtrlData *data, const Packet *pkt)
     uint8_t tmp;
     uint8_t count;
     do {
-        PacketPayloadRead(pkt, &context, Offset, AVDT_1BYTE);
+        if (Len < AVDT_1BYTE || Offset >= TotalSize) {
+            break;
+        }
+        if (PacketPayloadRead(pkt, &context, Offset, AVDT_1BYTE) != AVDT_1BYTE) {
+            break;
+        }
         Offset++;
         Len--;
         /* parse */
@@ -1580,11 +1741,16 @@ void AvdtParseCategory(AvdtCtrlData *data, const Packet *pkt)
                 break;
             }
         }
+        if (count > Len) {
+            LOG_ERROR("[AVDT]%{public}s: category(0x%x) length(%{public}d) exceeds remaining(%{public}d), reject",
+                __func__, context, count, Len);
+            return AVDT_ERR_INVALID_CAPABILITIES;
+        }
         Offset += count;
         Len -= count;
     } while (Len > 0 && TotalSize > Offset);
     LOG_DEBUG("[AVDT]%{public}s:data->getconfigCfm.cfg.pscMask is (0x%x)", __func__, data->getconfigCfm.cfg.pscMask);
-    return;
+    return AVDT_SUCCESS;
 }
 
 /**
@@ -1618,7 +1784,9 @@ void AvdtParseDiscoverRsp(AvdtSigCtrl *sigCtrl, AvdtCtrlData *data, const Packet
                 "the extra SEPs are dropped", __func__, AVDT_NUM_SEPS);
             break;
         }
-        (void)memset_s(&data->discoverCfm.seps[index], sizeof(AvdtSepInfo), 0, sizeof(AvdtSepInfo));
+        if (memset_s(&data->discoverCfm.seps[index], sizeof(AvdtSepInfo), 0, sizeof(AvdtSepInfo)) != EOK) {
+            LOG_ERROR("[AVDT] memset_s failed");
+        }
         PacketPayloadRead(pkt, &context, Offset, AVDT_1BYTE);
         Offset++;
         Len--;
@@ -1693,6 +1861,13 @@ uint16_t AvdtParseDelayValue(uint8_t maxSB, uint8_t lowSB)
  * @return       0:sccusse /other errcode
  *
  */
+static uint8_t AvdtCheckTransCategory(AvdtSepConfig *reqCfg, const Packet *pkt, uint16_t offset, uint8_t *count)
+{
+    uint8_t tmp = 0;
+    *count = AvdtParseCategoryTrans(reqCfg, pkt, offset, &tmp);
+    return (tmp != 0) ? AVDT_ERR_BAD_MEDIA_TRANSPORT_FORMAT : AVDT_SUCCESS;
+}
+
 void AvdtParseSetconfig(uint16_t streamHandle, const Packet *pkt, uint16_t off, uint8_t *errCode, uint8_t *errParam)
 {
     LOG_DEBUG("[AVDT]%{public}s:", __func__);
@@ -1707,33 +1882,42 @@ void AvdtParseSetconfig(uint16_t streamHandle, const Packet *pkt, uint16_t off, 
         LOG_ERROR("[AVDT]%{public}s:AvdtGetStreamCtrlByHandle Failed", __func__);
         return;
     }
+    uint8_t catErr = AVDT_SUCCESS;
     do {
-        PacketPayloadRead(pkt, &data, Offset, AVDT_1BYTE);
+        if (Len < AVDT_1BYTE || Offset >= TotalSize) {
+            break;
+        }
+        if (PacketPayloadRead(pkt, &data, Offset, AVDT_1BYTE) != AVDT_1BYTE) {
+            break;
+        }
         Offset++;
         Len--;
         switch (data) {
-            case AVDT_PSC_TRANS: {
-                count = AvdtParseCategoryTrans(&streamCtrl->reqCfg, pkt, Offset, &tmp);
-                if (tmp != 0) {
-                    *errCode = AVDT_ERR_BAD_MEDIA_TRANSPORT_FORMAT;
-                    *errParam = AVDT_PSC_TRANS;
-                    return;
-                }
+            case AVDT_PSC_TRANS:
+                catErr = AvdtCheckTransCategory(&streamCtrl->reqCfg, pkt, Offset, &count);
                 break;
-            }
-            case AVDT_PSC_CODEC: {
+            case AVDT_PSC_CODEC:
                 count = AvdtParseCategoryCodec(&streamCtrl->reqCfg, pkt, Offset);
                 break;
-            }
-            case AVDT_PSC_DELAY_RPT: {
+            case AVDT_PSC_DELAY_RPT:
                 count = AvdtParseCategoryDelay(&streamCtrl->reqCfg, pkt, Offset, &tmp);
                 break;
-            }
             default:
                 LOG_ERROR("[AVDT]%{public}s: The category(0x%x) is not surport now!", __func__, data);
-                *errCode = AVDT_ERR_INVALID_CAPABILITIES;
-                *errParam = data;
-                return;
+                catErr = AVDT_ERR_INVALID_CAPABILITIES;
+                break;
+        }
+        if (catErr != AVDT_SUCCESS) {
+            *errCode = catErr;
+            *errParam = data;
+            return;
+        }
+        if (count > Len) {
+            LOG_ERROR("[AVDT]%{public}s: category(0x%x) length(%{public}d) exceeds remaining(%{public}d), reject",
+                __func__, data, count, Len);
+            *errCode = AVDT_ERR_INVALID_CAPABILITIES;
+            *errParam = data;
+            return;
         }
         Offset += count;
         Len -= count;
@@ -1846,36 +2030,45 @@ void AvdtParseReconfig(uint16_t streamHandle, const Packet *pkt, uint16_t off, u
     uint16_t Len = TotalSize;
     uint16_t Offset = off;
     uint8_t data = 0;
-    uint8_t tmp;
     uint8_t count;
     AvdtStreamCtrl *streamCtrl = AvdtGetStreamCtrlByHandle(streamHandle);
     if (streamCtrl == NULL) {
         LOG_ERROR("[AVDT]%{public}s:AvdtGetStreamCtrlByHandle Failed", __func__);
         return;
     }
+    uint8_t catErr = AVDT_SUCCESS;
     do {
-        PacketPayloadRead(pkt, &data, Offset, AVDT_1BYTE);
+        if (Len < AVDT_1BYTE || Offset >= TotalSize) {
+            break;
+        }
+        if (PacketPayloadRead(pkt, &data, Offset, AVDT_1BYTE) != AVDT_1BYTE) {
+            break;
+        }
         Offset++;
         Len--;
         switch (data) {
-            case AVDT_PSC_TRANS: {
-                count = AvdtParseCategoryTrans(&streamCtrl->reqCfg, pkt, Offset, &tmp);
-                if (tmp != 0) {
-                    *errCode = AVDT_ERR_BAD_MEDIA_TRANSPORT_FORMAT;
-                    *errParam = AVDT_PSC_TRANS;
-                    return;
-                }
+            case AVDT_PSC_TRANS:
+                catErr = AvdtCheckTransCategory(&streamCtrl->reqCfg, pkt, Offset, &count);
                 break;
-            }
-            case AVDT_PSC_CODEC: {
+            case AVDT_PSC_CODEC:
                 count = AvdtParseCategoryCodec(&streamCtrl->reqCfg, pkt, Offset);
                 break;
-            }
             default:
                 LOG_ERROR("[AVDT]%{public}s: The category(0x%x) is not surport now!", __func__, data);
-                *errCode = AVDT_ERR_INVALID_CAPABILITIES;
-                *errParam = data;
-                return;
+                catErr = AVDT_ERR_INVALID_CAPABILITIES;
+                break;
+        }
+        if (catErr != AVDT_SUCCESS) {
+            *errCode = catErr;
+            *errParam = data;
+            return;
+        }
+        if (count > Len) {
+            LOG_ERROR("[AVDT]%{public}s: category(0x%x) length(%{public}d) exceeds remaining(%{public}d), reject",
+                __func__, data, count, Len);
+            *errCode = AVDT_ERR_INVALID_CAPABILITIES;
+            *errParam = data;
+            return;
         }
         Offset += count;
         Len -= count;
@@ -1890,7 +2083,7 @@ void AvdtParseReconfig(uint16_t streamHandle, const Packet *pkt, uint16_t off, u
  *
  * @details      Check packet length is valid for ind command.
  *
- * @return       valid：0 / invalid: other
+ * @return       valid: 0 / invalid: other
  *
  */
 uint8_t AvdtIndPktLenCheck(AvdtSigCtrl *sigCtrl, uint8_t sigId, const Packet *pkt)
@@ -1940,7 +2133,7 @@ uint8_t AvdtIndPktLenCheck(AvdtSigCtrl *sigCtrl, uint8_t sigId, const Packet *pk
  *
  * @details      Check se id is valid for ind command.
  *
- * @return       valid：id / invalid: AVDT_SEID_INVLID
+ * @return       valid: id / invalid: AVDT_SEID_INVLID
  *
  */
 uint8_t AvdtIndSeidCheck(AvdtSigCtrl *sigCtrl, uint8_t sigId, uint8_t data)
@@ -1986,7 +2179,7 @@ uint8_t AvdtIndSeidCheck(AvdtSigCtrl *sigCtrl, uint8_t sigId, uint8_t data)
  *
  * @details      Make reject message for received signal.
  *
- * @return       valid：id / invalid: AVDT_SEID_INVLID
+ * @return       void; the reject payload is written into the msg out-param.
  *
  */
 void AvdtMakeRejMsg(uint8_t sigId, uint8_t errCode, uint8_t errParam, AvdtMsg *msg)
@@ -2033,7 +2226,7 @@ void AvdtMakeRejMsg(uint8_t sigId, uint8_t errCode, uint8_t errParam, AvdtMsg *m
  *
  * @details      Service capabilities valid check.
  *
- * @return       valid：0 / invalid: other
+ * @return       valid: 0 / invalid: other
  *
  */
 uint8_t AvdtServiceCapCheck(AvdtSigCtrl *sigCtrl, uint8_t sigId, uint8_t data)
@@ -2045,8 +2238,8 @@ uint8_t AvdtServiceCapCheck(AvdtSigCtrl *sigCtrl, uint8_t sigId, uint8_t data)
         err = AVDT_ERR_BAD_SERV_CATEGORY;
     } else if (sigId == AVDT_SIG_RECONFIG && data != AVDT_PSC_CODEC) {
         err = AVDT_ERR_INVALID_CAPABILITIES;
-    } else if ((data != AVDT_PSC_TRANS) && (data != AVDT_PSC_CODEC) && (data != AVDT_PSC_DELAY_RPT)
-        && (data != AVDT_PSC_PROTECT)) {
+    } else if ((data != AVDT_PSC_TRANS) && (data != AVDT_PSC_CODEC) && (data != AVDT_PSC_DELAY_RPT) &&
+        (data != AVDT_PSC_PROTECT)) {
         err = AVDT_ERR_INVALID_CAPABILITIES;
     }
     if (err != 0) {

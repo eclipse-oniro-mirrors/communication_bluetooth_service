@@ -128,6 +128,23 @@ void BTSTACK_API L2CIF_DisconnectionRsp(uint16_t lcid, uint8_t id, void (*cb)(ui
 void BTSTACK_API L2CIF_LocalBusy(uint16_t lcid, uint8_t isBusy, void (*cb)(uint16_t lcid, int result));
 
 /**
+ * @brief Mark a channel as flushable or non flushable.
+ *
+ * @param lcid local channel id
+ * @param isFlushable flag to indicate the flushable state, 0 -- non flushable, 1 -- flushable
+ * @param cb callback invoked with the result of the request
+ * @return Returns <b>BT_SUCCESS</b> if the request is accepted, otherwise the operation fails.
+ */
+int BTSTACK_API L2CIF_SetChannelFlushable(uint16_t lcid, uint8_t isFlushable, void (*cb)(uint16_t lcid, int result));
+
+/**
+ * @brief Flush the packets already queued on a flushable channel.
+ *
+ * @param lcid local channel id
+ */
+void BTSTACK_API L2CIF_FlushChannel(uint16_t lcid);
+
+/**
  * @brief Send l2cap data packet
  *
  * @param lcid local channel id

@@ -1,3 +1,18 @@
+<!--
+Copyright (c) 2026 Huawei Device Co., Ltd.
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
 # bluetooth_service 测试清单
 
 bluetooth_service 仅负责：
@@ -74,3 +89,7 @@ wallet 调用方识别
   --build-target foundation/communication/bluetooth_service/test:vendor_unittest \
   --build-target foundation/communication/bluetooth_service/test:btif_unittest
 ```
+
+> 本地分支补充：`stack_btm_acl_get_role_test.cpp`（BTM_GetRole 角色查询）与
+> `stack_l2cap_flushable_test.cpp`（L2CAP 自动可冲刷通道，A2DP 媒体链路）为
+> 单机活栈用例，已加入 `btfw_stack_device_test`（需真实控制器，无需对端设备）。

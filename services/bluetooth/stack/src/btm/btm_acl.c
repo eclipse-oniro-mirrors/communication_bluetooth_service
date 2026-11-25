@@ -835,7 +835,9 @@ static int BtmAclCreateConnection(const BtAddr *addr)
         .clockOffset = clockOffset,
         .allowRoleSwitch = BTM_IsControllerSupportRoleSwitch() ? HCI_ALLOW_ROLE_SWITCH : HCI_NOT_ALLOW_ROLE_SWITCH,
     };
-    (void)memcpy_s(param.bdAddr.raw, BT_ADDRESS_SIZE, addr->addr, BT_ADDRESS_SIZE);
+    if (memcpy_s(param.bdAddr.raw, BT_ADDRESS_SIZE, addr->addr, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     return HCI_CreateConnection(&param);
 }
@@ -869,6 +871,7 @@ int BTM_AclConnect(const BtAddr *addr)
                 connection->transport = TRANSPORT_BREDR_STACK;
                 connection->isInitiator = true;
                 connection->state = CONNECTING;
+                connection->role = HCI_ROLE_MASTER;
 
                 ListAddLast(g_aclList, connection);
             } else {
@@ -893,19 +896,20 @@ static void BtmAclTimeoutTask(void *context)
     MutexLock(g_aclListLock);
     ListNode *node = ListGetFirstNode(g_aclList);
     while (node != NULL) {
-        if (connection == ListGetNodeData(node)) {
-            if (connection->refCount == 0) {
-                connection->state = DISCONNECTING;
-
-                HciDisconnectParam disconnectParam = {
-                    .connectionHandle = connection->connectionHandle,
-                    .reason = HCI_REMOTE_USER_TERMINATED_CONNECTION,
-                };
-                HCI_Disconnect(&disconnectParam);
-            }
-            break;
+        if (connection != ListGetNodeData(node)) {
+            node = ListGetNextNode(node);
+            continue;
         }
-        node = ListGetNextNode(node);
+        if (connection->refCount == 0) {
+            connection->state = DISCONNECTING;
+
+            HciDisconnectParam disconnectParam = {
+                .connectionHandle = connection->connectionHandle,
+                .reason = HCI_REMOTE_USER_TERMINATED_CONNECTION,
+            };
+            HCI_Disconnect(&disconnectParam);
+        }
+        break;
     }
     MutexUnlock(g_aclListLock);
 }
@@ -1008,7 +1012,9 @@ NO_SANITIZE("cfi") static void BtmOnConnectionComplete(const HciConnectionComple
 
     BtAddr addr = {0};
     addr.type = BT_PUBLIC_DEVICE_ADDRESS;
-    (void)memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->bdAddr.raw, BT_ADDRESS_SIZE);
+    if (memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->bdAddr.raw, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     uint8_t cod[COD_SIZE] = {0, 0, 0};
 
@@ -1019,7 +1025,9 @@ NO_SANITIZE("cfi") static void BtmOnConnectionComplete(const HciConnectionComple
             connection->connectionHandle = eventParam->connectionHandle;
             connection->state = CONNECTED;
 
-            (void)memcpy_s(cod, COD_SIZE, connection->remoteCod, COD_SIZE);
+            if (memcpy_s(cod, COD_SIZE, connection->remoteCod, COD_SIZE) != EOK) {
+                LOG_ERROR("[BTM] memcpy_s failed");
+            }
 
             AlarmSet(connection->timeoutTimer,
                 connection->isInitiator ? ACL_TIMEOUT : ACL_PASSIVE_TIMEOUT,
@@ -1051,7 +1059,9 @@ static void BtmOnConnectionIndication(const HciConnectionIndicationEventParam *e
         .addr = {0},
         .type = BT_PUBLIC_DEVICE_ADDRESS,
     };
-    (void)memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->bdAddr.raw, BT_ADDRESS_SIZE);
+    if (memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->bdAddr.raw, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     MutexLock(g_aclListLock);
     if (ListGetSize(g_aclList) >= BTM_MAX_ACL) {
@@ -1083,7 +1093,9 @@ static void BtmOnConnectionIndication(const HciConnectionIndicationEventParam *e
     connection->state = CONNECTING;
     connection->isInitiator = false;
 
-    (void)memcpy_s(connection->remoteCod, COD_SIZE, eventParam->classOfDevice, COD_SIZE);
+    if (memcpy_s(connection->remoteCod, COD_SIZE, eventParam->classOfDevice, COD_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     uint8_t role = HCI_ROLE_SLAVE;
     if (ListGetSize(g_aclList) > 0) {
@@ -1091,6 +1103,7 @@ static void BtmOnConnectionIndication(const HciConnectionIndicationEventParam *e
             role = HCI_ROLE_MASTER;
         }
     }
+    connection->role = role;
 
     ListAddLast(g_aclList, connection);
 
@@ -2008,7 +2021,9 @@ static int BtmLeExtendedCreateConnectionV2(const BtAddr *addr, uint8_t advertisi
         .initiatingPhys = initiatingPhys,
         .sets = sets,
     };
-    (void)memcpy_s(param.peerAddress.raw, sizeof(HciBdAddr), addr->addr, BT_ADDRESS_SIZE);
+    if (memcpy_s(param.peerAddress.raw, sizeof(HciBdAddr), addr->addr, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     int result = HCI_LeExtendedCreateConnectionV2(&param);
 
@@ -2167,7 +2182,10 @@ static void BtmUpdateLeConnectionOnConnectComplete(
             connection->connectionHandle = eventParam->connectionHandle;
             connection->state = CONNECTED;
 
-            (void)memcpy_s(connection->lePeerAddr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE);
+            if (memcpy_s(connection->lePeerAddr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw,
+                BT_ADDRESS_SIZE) != EOK) {
+                LOG_ERROR("[BTM] memcpy_s failed");
+            }
             connection->lePeerAddr.type = peerAddrType;
         } else {
             connection = AllocAclConnection();
@@ -2190,7 +2208,10 @@ static void BtmUpdateLeConnectionOnConnectComplete(
                 BTM_GetLocalAddr(&connection->leLocalAddr);
             }
 
-            (void)memcpy_s(connection->lePeerAddr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE);
+            if (memcpy_s(connection->lePeerAddr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw,
+                BT_ADDRESS_SIZE) != EOK) {
+                LOG_ERROR("[BTM] memcpy_s failed");
+            }
             connection->lePeerAddr.type = peerAddrType;
 
             ListAddLast(g_aclList, connection);
@@ -2395,7 +2416,9 @@ static void BtmUpdateUpdateWhiteListOnLeConnectionComplete(
         .type = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC) ? BT_PUBLIC_DEVICE_ADDRESS
                                                                            : BT_RANDOM_DEVICE_ADDRESS,
     };
-    (void)memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE);
+    if (memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     /* 7885 W2: bond lookups before g_autoConnectLock - Add/Set/RemoveLePaired
      * Device hold g_lePairedDevicesLock across BtmStop/StartAutoConnection, so
@@ -2619,7 +2642,9 @@ static void BtmOnLeConnectionComplete(const HciLeConnectionCompleteEventParam *e
         .addr = {0},
         .type = peerAddrType,
     };
-    (void)memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE);
+    if (memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     if (!IsZeroAddress(addr.addr)) {
         BtmConvertAddressForConnectionComplete(&addr);
@@ -2723,17 +2748,21 @@ static void BtmUpdateLeConnectionOnEnhancedConnectComplete(
     connection->state = CONNECTED;
 
     if (!IsZeroAddress(eventParam->localResolvablePrivateAddress.raw)) {
-        (void)memcpy_s(connection->leLocalAddr.addr,
+        if (memcpy_s(connection->leLocalAddr.addr,
             BT_ADDRESS_SIZE,
             eventParam->localResolvablePrivateAddress.raw,
-            BT_ADDRESS_SIZE);
+            BT_ADDRESS_SIZE) != EOK) {
+            LOG_ERROR("[BTM] memcpy_s failed");
+        }
         connection->leLocalAddr.type = BT_RANDOM_DEVICE_ADDRESS;
     }
     if (!IsZeroAddress(eventParam->peerResolvablePrivateAddress.raw)) {
-        (void)memcpy_s(connection->lePeerAddr.addr,
+        if (memcpy_s(connection->lePeerAddr.addr,
             BT_ADDRESS_SIZE,
             eventParam->peerResolvablePrivateAddress.raw,
-            BT_ADDRESS_SIZE);
+            BT_ADDRESS_SIZE) != EOK) {
+            LOG_ERROR("[BTM] memcpy_s failed");
+        }
         connection->lePeerAddr.type = BT_RANDOM_DEVICE_ADDRESS;
     }
 }
@@ -2753,10 +2782,12 @@ static void BtmAllocLeConnectionOnEnhancedConnectComplete(
     connection->isInitiator = false;
 
     if (!IsZeroAddress(eventParam->localResolvablePrivateAddress.raw)) {
-        (void)memcpy_s(connection->leLocalAddr.addr,
+        if (memcpy_s(connection->leLocalAddr.addr,
             BT_ADDRESS_SIZE,
             eventParam->localResolvablePrivateAddress.raw,
-            BT_ADDRESS_SIZE);
+            BT_ADDRESS_SIZE) != EOK) {
+            LOG_ERROR("[BTM] memcpy_s failed");
+        }
         connection->leLocalAddr.type = BT_RANDOM_DEVICE_ADDRESS;
     } else {
         if (BTM_GetOwnAddressType() == OWN_ADDRESS_TYPE_RANDOM) {
@@ -2769,13 +2800,18 @@ static void BtmAllocLeConnectionOnEnhancedConnectComplete(
     }
 
     if (!IsZeroAddress(eventParam->peerResolvablePrivateAddress.raw)) {
-        (void)memcpy_s(connection->lePeerAddr.addr,
+        if (memcpy_s(connection->lePeerAddr.addr,
             BT_ADDRESS_SIZE,
             eventParam->peerResolvablePrivateAddress.raw,
-            BT_ADDRESS_SIZE);
+            BT_ADDRESS_SIZE) != EOK) {
+            LOG_ERROR("[BTM] memcpy_s failed");
+        }
         connection->lePeerAddr.type = BT_RANDOM_DEVICE_ADDRESS;
     } else {
-        (void)memcpy_s(connection->lePeerAddr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE);
+        if (memcpy_s(connection->lePeerAddr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw,
+            BT_ADDRESS_SIZE) != EOK) {
+            LOG_ERROR("[BTM] memcpy_s failed");
+        }
         connection->lePeerAddr.type = peerAddrType;
     }
 
@@ -2820,7 +2856,9 @@ static void BtmUpdateWhiteListOnLeEnhancedConnectionComplete(
         .type = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC) ? BT_PUBLIC_DEVICE_ADDRESS
                                                                            : BT_RANDOM_DEVICE_ADDRESS,
     };
-    (void)memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE);
+    if (memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     /* 7885 W2: bond lookups before g_autoConnectLock - Add/Set/RemoveLePaired
      * Device hold g_lePairedDevicesLock across BtmStop/StartAutoConnection, so
@@ -2958,7 +2996,9 @@ static void BtmOnLeEnhancedConnectionComplete(const HciLeEnhancedConnectionCompl
         .addr = {0},
         .type = peerAddrType,
     };
-    (void)memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE);
+    if (memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     if (!IsZeroAddress(addr.addr)) {
         BtmConvertAddressForConnectionComplete(&addr);
@@ -3635,7 +3675,9 @@ int BTM_AclCancelConnect(const BtAddr *addr)
                     .raw = {0},
                 },
         };
-        (void)memcpy_s(param.bdAddr.raw, BT_ADDRESS_SIZE, addr->addr, BT_ADDRESS_SIZE);
+        if (memcpy_s(param.bdAddr.raw, BT_ADDRESS_SIZE, addr->addr, BT_ADDRESS_SIZE) != EOK) {
+            LOG_ERROR("[BTM] memcpy_s failed");
+        }
         result = HCI_CreateConnectionCancel(&param);
     } else {
         result = BT_BAD_STATUS;
@@ -3934,7 +3976,16 @@ void BtmOnRoleChange(const HciRoleChangeEventParam *eventParam)
         .addr = {0},
         .type = BT_PUBLIC_DEVICE_ADDRESS,
     };
-    (void)memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->bdAddr.raw, BT_ADDRESS_SIZE);
+    if (memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->bdAddr.raw, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
+
+    MutexLock(g_aclListLock);
+    BtmAclConnection *connection = BtmAclFindConnectionByAddr(&addr);
+    if (connection != NULL && eventParam->status == HCI_SUCCESS) {
+        connection->role = eventParam->newRole;
+    }
+    MutexUnlock(g_aclListLock);
 
     MutexLock(g_aclCallbackListLock);
     ListNode *node = ListGetFirstNode(g_aclCallbackList);
@@ -3947,6 +3998,28 @@ void BtmOnRoleChange(const HciRoleChangeEventParam *eventParam)
         node = ListGetNextNode(node);
     }
     MutexUnlock(g_aclCallbackListLock);
+}
+
+int BTM_GetRole(const BtAddr *addr, uint8_t *role)
+{
+    if (!IS_INITIALIZED()) {
+        return BT_BAD_STATUS;
+    }
+
+    if (addr == NULL || role == NULL) {
+        return BT_BAD_PARAM;
+    }
+
+    MutexLock(g_aclListLock);
+    BtmAclConnection *connection = BtmAclFindConnectionByAddr(addr);
+    if (connection == NULL) {
+        MutexUnlock(g_aclListLock);
+        return BT_BAD_STATUS;
+    }
+    *role = connection->role;
+    MutexUnlock(g_aclListLock);
+
+    return BT_SUCCESS;
 }
 
 int BTM_SwitchRole(const BtAddr *addr, uint8_t role)
@@ -3974,7 +4047,9 @@ int BTM_SwitchRole(const BtAddr *addr, uint8_t role)
             },
         .role = role,
     };
-    (void)memcpy_s(param.bdAddr.raw, BT_ADDRESS_SIZE, addr->addr, BT_ADDRESS_SIZE);
+    if (memcpy_s(param.bdAddr.raw, BT_ADDRESS_SIZE, addr->addr, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("[BTM] memcpy_s failed");
+    }
 
     result = HCI_SwitchRole(&param);
 

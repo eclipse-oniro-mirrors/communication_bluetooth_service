@@ -21,7 +21,7 @@
 
 #include "module.h"
 
-#include "semaphore.h"
+#include "platform/include/semaphore.h"
 
 #include "btm/btm_thread.h"
 #include "l2cap.h"
@@ -64,7 +64,9 @@ int L2CIF_RegisterService(uint16_t lpsm, const L2capService *svc, void *context,
     }
 
     ctx->lpsm = lpsm;
-    (void)memcpy_s(&(ctx->service), sizeof(L2capService), svc, sizeof(L2capService));
+    if (memcpy_s(&(ctx->service), sizeof(L2capService), svc, sizeof(L2capService)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
     ctx->context = context;
     ctx->cb = cb;
 
@@ -149,14 +151,16 @@ int L2CIF_ConnectReq(const BtAddr *addr, uint16_t lpsm, uint16_t rpsm, void *con
         return BT_NO_MEMORY;
     }
 
-    (void)memcpy_s(&(ctx->addr), sizeof(BtAddr), addr, sizeof(BtAddr));
+    if (memcpy_s(&(ctx->addr), sizeof(BtAddr), addr, sizeof(BtAddr)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
     ctx->lpsm = lpsm;
     ctx->rpsm = rpsm;
     ctx->context = context;
     ctx->cb = cb;
 
-    L2capAsynchronousProcess(L2cifConnectReq, L2capFree, ctx);
-    return BT_SUCCESS;
+    int ret = L2capAsynchronousProcess(L2cifConnectReq, L2capFree, ctx);
+    return (ret == BT_SUCCESS) ? BT_SUCCESS : ret;
 }
 
 typedef struct {
@@ -240,7 +244,9 @@ int L2CIF_ConfigReq(uint16_t lcid, const L2capConfigInfo *cfg, void (*cb)(uint16
     }
 
     ctx->lcid = lcid;
-    (void)memcpy_s(&(ctx->cfg), sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo));
+    if (memcpy_s(&(ctx->cfg), sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
     ctx->cb = cb;
 
     L2capAsynchronousProcess(L2cifConfigReq, L2capFree, ctx);
@@ -287,7 +293,9 @@ int L2CIF_ConfigRsp(
 
     ctx->lcid = lcid;
     ctx->id = id;
-    (void)memcpy_s(&(ctx->cfg), sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo));
+    if (memcpy_s(&(ctx->cfg), sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
     ctx->result = result;
     ctx->cb = cb;
 
@@ -415,6 +423,76 @@ void L2CIF_LocalBusy(uint16_t lcid, uint8_t isBusy, void (*cb)(uint16_t lcid, in
 
 typedef struct {
     uint16_t lcid;
+    uint8_t isFlushable;
+    void (*cb)(uint16_t lcid, int result);
+} L2cifSetChannelFlushableContext;
+
+static void L2cifSetChannelFlushable(const void *context)
+{
+    L2cifSetChannelFlushableContext *ctx = NULL;
+    int result;
+
+    ctx = (L2cifSetChannelFlushableContext *)context;
+
+    result = L2CAP_SetChannelFlushable(ctx->lcid, ctx->isFlushable);
+    if (ctx->cb != NULL) {
+        ctx->cb(ctx->lcid, result);
+    }
+
+    L2capFree(ctx);
+    return;
+}
+
+int L2CIF_SetChannelFlushable(uint16_t lcid, uint8_t isFlushable, void (*cb)(uint16_t lcid, int result))
+{
+    L2cifSetChannelFlushableContext *ctx = NULL;
+
+    ctx = L2capAlloc(sizeof(L2cifSetChannelFlushableContext));
+    if (ctx == NULL) {
+        LOG_WARN("malloc failed");
+        return BT_NO_MEMORY;
+    }
+
+    ctx->lcid = lcid;
+    ctx->isFlushable = isFlushable;
+    ctx->cb = cb;
+
+    int ret = L2capAsynchronousProcess(L2cifSetChannelFlushable, L2capFree, ctx);
+    return (ret == BT_SUCCESS) ? BT_SUCCESS : ret;
+}
+
+typedef struct {
+    uint16_t lcid;
+} L2cifFlushChannelContext;
+
+static void L2cifFlushChannel(const void *context)
+{
+    L2cifFlushChannelContext *ctx = NULL;
+
+    ctx = (L2cifFlushChannelContext *)context;
+
+    (void)L2CAP_FlushChannel(ctx->lcid);
+    L2capFree(ctx);
+    return;
+}
+
+void L2CIF_FlushChannel(uint16_t lcid)
+{
+    L2cifFlushChannelContext *ctx = NULL;
+
+    ctx = L2capAlloc(sizeof(L2cifFlushChannelContext));
+    if (ctx == NULL) {
+        LOG_WARN("malloc failed");
+        return;
+    }
+
+    ctx->lcid = lcid;
+    L2capAsynchronousProcess(L2cifFlushChannel, L2capFree, ctx);
+    return;
+}
+
+typedef struct {
+    uint16_t lcid;
     Packet *pkt;
     void (*cb)(uint16_t lcid, int result);
 } L2cifSendDataContext;
@@ -497,7 +575,9 @@ int L2CIF_RegisterEcho(const L2capEcho *echoCallback, void *context)
         return BT_NO_MEMORY;
     }
 
-    (void)memcpy_s(&(ctx->echoCallback), sizeof(L2capEcho), echoCallback, sizeof(L2capEcho));
+    if (memcpy_s(&(ctx->echoCallback), sizeof(L2capEcho), echoCallback, sizeof(L2capEcho)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
     ctx->context = context;
 
     L2capAsynchronousProcess(L2cifRegisterEcho, L2capFree, ctx);
@@ -572,9 +652,14 @@ void L2CIF_EchoReq(
         ctx->data = L2capAlloc(dataLen);
         if (ctx->data == NULL) {
             LOG_WARN("malloc failed");
+            L2cifEchoReqContextDestroy(ctx);
             return;
         }
-        (void)memcpy_s(ctx->data, dataLen, data, dataLen);
+        if (memcpy_s(ctx->data, dataLen, data, dataLen) != EOK) {
+            LOG_ERROR("[L2CAP] memcpy_s failed");
+            L2cifEchoReqContextDestroy(ctx);
+            return;
+        }
         ctx->dataLen = dataLen;
     }
 
@@ -643,7 +728,9 @@ void L2CIF_EchoRsp(
             return;
         }
 
-        (void)memcpy_s(ctx->data, dataLen, data, dataLen);
+        if (memcpy_s(ctx->data, dataLen, data, dataLen) != EOK) {
+            LOG_ERROR("[L2CAP] memcpy_s failed");
+        }
         ctx->dataLen = dataLen;
     }
 

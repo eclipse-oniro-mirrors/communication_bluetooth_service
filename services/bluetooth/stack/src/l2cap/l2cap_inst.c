@@ -249,6 +249,8 @@ L2capChannel *L2capNewChannel(L2capConnection *conn, uint16_t lpsm, uint16_t rps
     chan->state = L2CAP_CHANNEL_IDLE;
     chan->cfgState = 0;
 
+    chan->isFlushable = false;
+
     chan->part.options = NULL;
     chan->part.length = 0;
 
@@ -396,7 +398,9 @@ L2capConnection *L2capNewConnection(const BtAddr *addr, uint16_t aclHandle)
         return NULL;
     }
 
-    (void)memcpy_s(&(conn->addr), sizeof(BtAddr), addr, sizeof(BtAddr));
+    if (memcpy_s(&(conn->addr), sizeof(BtAddr), addr, sizeof(BtAddr)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
     conn->aclHandle = aclHandle;
     conn->state = L2CAP_CONNECTION_IDLE;
     conn->info.state = L2CAP_INFO_STATE_NONE;

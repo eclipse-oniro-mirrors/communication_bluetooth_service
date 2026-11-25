@@ -229,6 +229,8 @@ int HCI_WriteVoiceSetting(const HciWriteVoiceSettingParam *param);
 int HCI_HostBufferSize(const HciHostBufferSizeCmdParam *param);
 
 // BLUETOOTH SPECIFICATION Version 5.0 | Vol 2, Part E
+int HCI_EnhancedFlush(const HciEnhancedFlushParam *param);
+
 // 7.3.41 Read Link Supervision Timeout Command
 int HCI_ReadLinkSupervisionTimeout(const HciReadLinkSupervisionTimeoutParam *param);
 
@@ -518,7 +520,6 @@ int HCI_LeExtendedCreateConnection(const HciLeExtendedCreateConnectionParam *par
 // 7.8.77 LE Set Privacy Mode Command
 int HCI_LeSetPrivacyMode(const HciLeSetPrivacyModeParam *param);
 
-
 #define NON_FLUSHABLE_PACKET 0
 #define FLUSHABLE_PACKET 1
 int HCI_SendAclData(uint16_t handle, uint8_t flushable, Packet *packet);
@@ -724,7 +725,6 @@ int HCI_LeSetPeriodicAdvertisingParametersV2(
 // 7.8.78-7.8.92 LE Controller command senders (Direction Finding / PAST / test v3).
 // The header has its own extern "C" guard.
 #include "hci_le_controller_5_1.h"
-
 
 // Event/ACL/failure callback registration types.
 // The header has its own extern "C" guard.

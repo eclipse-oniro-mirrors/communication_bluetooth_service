@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2021 Huawei Device Co., Ltd.
+ * Copyright (c) 2026 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -24,10 +24,10 @@
 #define AVDT_TRANS_ST_IDLE 0         /* Init status,no connection */
 #define AVDT_TRANS_ST_ACP 1          /* Acceptor: waiting for connection */
 #define AVDT_TRANS_ST_INT 2          /* Init connection */
-#define AVDT_TRANS_ST_CONNECTION 3   /* Initator: waiting for connection confirm */
+#define AVDT_TRANS_ST_CONNECTION 3   /* Initiator: waiting for connection confirm */
 #define AVDT_TRANS_ST_CFG 4          /* Waiting for configure confirm */
 #define AVDT_TRANS_ST_COMPLETE 5     /* L2cap channel opened ok */
-#define AVDT_TRANS_ST_SECURITY_INT 6 /* Initator: waiting for security confirm */
+#define AVDT_TRANS_ST_SECURITY_INT 6 /* Initiator: waiting for security confirm */
 #define AVDT_TRANS_ST_SECURITY_ACP 7 /* Acceptor:waiting for security confirm */
 
 /**
@@ -38,7 +38,7 @@
 /**
  * Media packet header
  */
-#define AVDT_MEDIA_OCTET1 0x80      /* First octect */
+#define AVDT_MEDIA_OCTET1 0x80      /* First octet */
 #define AVDT_BUFFER_MEDIA_HEADER 12 /* Header size */
 
 /**
@@ -54,7 +54,7 @@
 #define AVDT_CFG_END 3
 
 /**
- * Stream link number. It's only surport audio stream now.
+ * Stream link number. It only supports audio stream now.
  */
 #define AVDT_NUM_STREAM_LINKS 6
 
@@ -218,7 +218,6 @@ enum {
     AVDT_DISCONNECT_IND, /* 18 */
     AVDT_DISCONNECT_CFM, /* 19 */
     AVDT_SND_MSG,        /* 20 */
-    AVDT_SIG_ACTION_NUM
 };
 
 #define AVDT_SSM_IGNORE (AVDT_STREAM_ACTION_NUM + 10)
@@ -375,14 +374,16 @@ typedef struct {
     Packet *pkt;           /* Packet waiting to be sent */
     uint16_t codecIndex;   /* index of local sep */
     uint16_t mediaSeq;     /* Media packet sequence number */
+    uint8_t markerSent;    /* RTP marker already set for current stream */
     uint8_t role;          /* Initiator/acceptor role in current procedure */
     uint8_t state;         /* State machine state */
     uint8_t peerSeid;      /* SEID of peer stream */
     uint8_t currEvt;       /* current event; set only by the state machine */
     uint8_t sigHandle;     /* Avdtpccb entry */
     uint16_t handle;       /* Unique handle for this AvdtpScb entry */
-    bool isAllocated;      /* True if the SCB is isAllocated */
+    bool isAllocated;      /* SCB slot allocated in streamCtrl table */
     bool isUsed;           /* True if used by peer */
+    uint64_t lastStartReqMs;
 } AvdtStreamCtrl;
 
 /**
@@ -409,6 +410,7 @@ typedef struct {
     bool isFailReport;
     AvdtStreamCtrl streamCtrl[AVDT_NUM_SEPS];
     uint8_t edr;
+    uint64_t lastRepairMs; /* last SIG channel repair attempt, monotonic ms */
 } AvdtSigCtrl;
 
 typedef struct {
@@ -460,12 +462,7 @@ typedef struct {
 } AvdtCB;
 
 /**
- * Global data
+ * Debug helper to print the payload of a packet.
  */
-
-/**
- * L2CAP callback registration structure
- */
-
 extern void AvdtPktDataPrint(const Packet *pkt);
 #endif /* AVDTP_INT_H */

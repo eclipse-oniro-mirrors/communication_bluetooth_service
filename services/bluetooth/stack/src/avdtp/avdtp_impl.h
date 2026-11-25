@@ -133,4 +133,6 @@ void AvdtStreamSendDataTsk(void *context);
 void AvdtStreamSendData(uint16_t lcid, int result);
 AvdtSepConfig AvdtGetSepConfig(AvdtSigCtrl *sigCtrl, uint16_t handle);
 AvdtSepConfig AvdtGetConfig(AvdtSigCtrl *sigCtrl, uint16_t handle);
+void AvdtSsrcReleaseByStreamHandle(uint16_t streamHandle);
+void AvdtSsrcTableReset(void);
 #endif /* AVDTP_IMPL_H */

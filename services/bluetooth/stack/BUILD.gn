@@ -254,6 +254,56 @@ StackProfileHidSrc = [
   "src/btif/profiles/hid/hid_host/hid_host_uhid.cpp",
 ]
 
+# Dispatcher and Timer are unified on the implementations in
+# src/btif/profiles/util (dispatcher.cpp, timer.cpp): compiling the profile/util
+# copies as well would define utility::Dispatcher/utility::Timer twice in this
+# library. The profile layer reaches the unified headers through include_dirs.
+StackProfileUtilSrc = [
+  "src/profile/util/state_machine.cpp",
+]
+
+StackProfileGavdpSrc = [
+  "src/profile/gavdp/a2dp_avdtp.cpp",
+  "src/profile/gavdp/a2dp_profile.cpp",
+  "src/profile/gavdp/a2dp_profile_peer.cpp",
+  "src/profile/gavdp/a2dp_sdp.cpp",
+  "src/profile/gavdp/a2dp_source.cpp",
+  "src/profile/gavdp/a2dp_sink.cpp",
+  "src/profile/gavdp/a2dp_stack_env.cpp",
+  "src/profile/gavdp/a2dp_stack_interface.cpp",
+  "src/profile/gavdp/a2dp_state_machine.cpp",
+  "src/profile/gavdp/codec/a2dp_aac_param_ctrl.cpp",
+  "src/profile/gavdp/codec/a2dp_codec_config.cpp",
+  "src/profile/gavdp/codec/a2dp_codec_constant.cpp",
+  "src/profile/gavdp/codec/a2dp_codec_factory.cpp",
+  "src/profile/gavdp/codec/a2dp_sbc_param_ctrl.cpp",
+
+  "src/profile/gavdp/codec/sbclib/src/sbc_encoder.cpp",
+  "src/profile/gavdp/codec/sbclib/src/sbc_frame.cpp",
+  "src/profile/gavdp/codec/sbclib/src/sbc_decoder.cpp",
+
+  "src/profile/gavdp/codec/ffmpeg_aac_decoder.cpp",
+  "src/profile/gavdp/codec/ffmpeg_aac_dec_bridge.c",
+
+]
+
+StackAudioHalIfSrc = [
+  "src/audio_hal_interface/a2dp_audio_callback_impl.cpp",
+  "src/audio_hal_interface/a2dp_audio_hdi_client.cpp",
+  "src/audio_hal_interface/a2dp_aac_encoder.cpp",
+  "src/audio_hal_interface/ffmpeg_aac_enc_bridge.c",
+  "src/audio_hal_interface/a2dp_audio_hal_port.cpp",
+]
+
+StackProfileAvrcpSrc = [
+  "src/profile/avrcp/avrcp_channel.cpp",
+  "src/profile/avrcp/avrcp_ct_service.cpp",
+  "src/profile/avrcp/avrcp_tg_service.cpp",
+  "src/profile/avrcp/avrcp_tg_packet.cpp",
+  "src/profile/avrcp/avrcp_tg_sdp.cpp",
+  "src/profile/avrcp/avrcp_tg_bip.cpp",
+]
+
 StackBtifSrc = [
   "src/btif/entry/btif_entry.cpp",
   "src/btif/entry/btif_callbacks.cpp",
@@ -273,10 +323,19 @@ StackBtifSrc = [
   "src/btif/profiles/gatt/gatt_common.cpp",
   "src/btif/profiles/gatt/gatt_client.cpp",
   "src/btif/profiles/gatt/gatt_server.cpp",
+
+  "src/btif/profiles/a2dp/av_common.cpp",
+  "src/btif/profiles/a2dp/av_source.cpp",
+  "src/btif/profiles/a2dp/av_sink.cpp",
   "src/btif/profiles/a2dp/a2dp_source.cpp",
   "src/btif/profiles/a2dp/a2dp_sink.cpp",
+
+  "src/btif/profiles/a2dp/a2dp_audio_render.cpp",
+  "src/btif/profiles/a2dp/a2dp_audio_hal_port_impl.cpp",
+
   "src/btif/profiles/avrcp/avrcp_tg.cpp",
   "src/btif/profiles/avrcp/avrcp_ct.cpp",
+  "src/btif/profiles/avrcp/avrcp.cpp",
   "src/btif/profiles/hid/hid_host.cpp",
   "src/btif/profiles/hid/hid_device.cpp",
   "src/btif/core/core_ble_scan_policy.cpp",
@@ -344,16 +403,24 @@ config("btstack_config") {
     "include",
     "platform",
     "platform/include",
-    "src/btif/profiles/hfp/hfp_ag",
-    "src/btif/profiles/hfp/hfp_hf",
     "$PART_DIR/common",
     "src/btif/profiles/hfp/util",
+    "src/btif/profiles/hfp/hfp_ag",
+    "src/btif/profiles/hfp/hfp_hf",
     # Shared profile infrastructure (dispatcher/queue/timer/message/log)
     "src/btif/profiles/util",
     # HID BR/EDR profile (ported open stack profile layer), sibling of hfp
     "src/btif/profiles/hid",
     "src/btif/profiles/hid/hid_host",
     "src/btif/profiles/hid/hid_device",
+    "src/profile",
+    "src/profile/gavdp",
+    "src/profile/gavdp/codec",
+    "src/profile/gavdp/codec/sbclib",
+    "src/profile/gavdp/codec/sbclib/include",
+    "src/profile/util",
+    "src/profile/avrcp",
+    "src/audio_hal_interface",
   ]
 
   cflags = [
@@ -395,7 +462,9 @@ ohos_shared_library("btstack") {
   sources = PlatformSrc + StackAttSrc + StackGattSrc + StackAvctpSrc + StackAvdtpSrc +
             StackBtmSrc + StackGapSrc + StackHciSrc + StackL2capSrc +
             StackRfcommSrc + StackSdpSrc + StackSmpSrc + StackIsoSrc + StackCsSrc +
-            StackProfileHidSrc + StackBtifSrc
+            StackProfileHidSrc +
+            StackBtifSrc + StackProfileUtilSrc + StackProfileGavdpSrc +
+            StackProfileAvrcpSrc + StackAudioHalIfSrc
 
   # These entry points are only referenced by dlsym() at runtime. Keep them
   # reachable so --gc-sections cannot drop the exported vtable/tables.
@@ -408,6 +477,8 @@ ohos_shared_library("btstack") {
     "-Wl,-u,btif_get_address_type",
     "-Wl,-u,btif_storage_get_remote_addr_type",
     "-Wl,-u,btif_sock_cleanup",
+
+    "-Wl,-u,A2dpAudioRenderSetInstance",
   ]
 
   deps = []
@@ -419,6 +490,14 @@ ohos_shared_library("btstack") {
     "hilog:libhilog",
     "bounds_checking_function:libsec_shared",
     "openssl:libcrypto_shared",
+
+    "c_utils:utils",
+    "drivers_interface_bluetooth:libbluetooth_a2dp_proxy_2.0",
+    "ffmpeg:libohosffmpeg",
+    "hdf_core:libhdi",
+    "hdf_core:libhdi_base",
+    "hdf_core:libpub_utils",
+    "ipc:ipc_core",
   ]
 
   subsystem_name = "communication"

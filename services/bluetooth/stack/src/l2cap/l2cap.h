@@ -128,6 +128,21 @@ int L2CAP_DisconnectionRsp(uint16_t lcid, uint8_t id);
  */
 int L2CAP_LocalBusy(uint16_t lcid, uint8_t isBusy);
 
+int L2CAP_SetChannelFlushable(uint16_t lcid, uint8_t isFlushable);
+
+/**
+ * @brief Flush automatically-flushable L2CAP data on the ACL link that carries this channel
+ *
+ * @note The underlying HCI Enhanced Flush operates on the ACL Connection_Handle and has no lcid
+ *       field, so it flushes ALL automatically-flushable L2CAP packets on the same ACL handle,
+ *       including in-flight data of other flushable channels. Callers must ensure no other
+ *       auto-flushable data is expected to survive on the same ACL handle.
+ *
+ * @param lcid local channel id (used only to locate the ACL handle)
+ * @return Returns <b>BT_SUCCESS</b> if the operation is successful, otherwise the operation fails.
+ */
+int L2CAP_FlushChannel(uint16_t lcid);
+
 /**
  * @brief Send l2cap data packet
  *
