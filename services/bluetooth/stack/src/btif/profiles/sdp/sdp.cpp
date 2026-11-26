@@ -189,22 +189,274 @@ bt_status_t BtifSdpSdpSearch(RawAddress *bdAddr, const bluetooth::Uuid &uuid)
     return BT_STATUS_SUCCESS;
 }
 
+bool ClassIdForType(bluetooth_sdp_types type, uint16_t &uuid16)
+{
+    switch (type) {
+        case SDP_TYPE_OPP_SERVER:
+            uuid16 = 0x1105;    // Object Push
+            return true;
+        case SDP_TYPE_MAP_MAS:
+            uuid16 = 0x1132;    // Message Access Server
+            return true;
+        case SDP_TYPE_MAP_MNS:
+            uuid16 = 0x1133;    // Message Notification Server
+            return true;
+        case SDP_TYPE_PBAP_PSE:
+            uuid16 = 0x112F;    // Phonebook Access - PSE
+            return true;
+        case SDP_TYPE_PBAP_PCE:
+            uuid16 = 0x112E;    // Phonebook Access - PCE
+            return true;
+        default:
+            return false;
+    }
+}
+
+int AddClassAndName(uint32_t handle, const bluetooth_sdp_hdr_overlay &hdr)
+{
+    BtUuid classId = {};
+    uint16_t typeUuid16 = 0;
+    if (hdr.uuid.IsEmpty() && ClassIdForType(hdr.type, typeUuid16)) {
+        classId.type = BT_UUID_16;
+        classId.uuid16 = typeUuid16;
+    } else {
+        if (hdr.uuid.IsEmpty()) {
+            HILOGW("%{public}s: hdr.uuid is empty for record type %{public}d",
+                __FUNCTION__, static_cast<int>(hdr.type));
+        }
+        classId = ToBtUuid(hdr.uuid);
+    }
+    int ret = SDP_AddServiceClassIdList(handle, &classId, 1);
+    if (ret != BT_SUCCESS) {
+        return ret;
+    }
+    if (hdr.service_name != nullptr && hdr.service_name_length > 0) {
+        ret = SDP_AddServiceName(handle, SDP_ATTRIBUTE_PRIMARY_LANGUAGE_BASE, hdr.service_name,
+            static_cast<uint16_t>(hdr.service_name_length));
+    }
+    return ret;
+}
+
+int AddRfcommProtocol(uint32_t handle, int32_t channel, int32_t l2capPsm, bool includeObex)
+{
+    // GOEP profiles (PBAP/MAP/OPP): L2CAP -> RFCOMM(scn) -> OBEX
+    SdpProtocolDescriptor protocol[3] = {};
+    uint16_t count = 0;
+    protocol[count].protocolUuid.type = BT_UUID_16;
+    protocol[count].protocolUuid.uuid16 = UUID_PROTOCOL_L2CAP;
+    if (l2capPsm > 0) {
+        protocol[count].parameterNumber = 1;
+        protocol[count].parameter[0].type = SDP_TYPE_UINT_16;
+        protocol[count].parameter[0].value = static_cast<uint32_t>(l2capPsm);
+    } else {
+        protocol[count].parameterNumber = 0;
+    }
+    count++;
+    if (channel >= 0) {
+        protocol[count].protocolUuid.type = BT_UUID_16;
+        protocol[count].protocolUuid.uuid16 = UUID_PROTOCOL_RFCOMM;
+        protocol[count].parameterNumber = 1;
+        protocol[count].parameter[0].type = SDP_TYPE_UINT_8;
+        protocol[count].parameter[0].value = static_cast<uint32_t>(channel);
+        count++;
+    }
+    if (includeObex) {
+        protocol[count].protocolUuid.type = BT_UUID_16;
+        protocol[count].protocolUuid.uuid16 = UUID_PROTOCOL_OBEX;
+        protocol[count].parameterNumber = 0;
+        count++;
+    }
+    return SDP_AddProtocolDescriptorList(handle, protocol, count);
+}
+
+int AddBrowseRoot(uint32_t handle)
+{
+    BtUuid browse = {};
+    browse.type = BT_UUID_16;
+    browse.uuid16 = SDP_PUBLIC_BROWSE_GROUP_ROOT_UUID;
+    return SDP_AddBrowseGroupList(handle, &browse, 1);
+}
+
+int AddOppFormats(uint32_t handle, const bluetooth_sdp_ops_record &ops)
+{
+    const uint8_t defaultFormats[] = {
+        0x08, 0x01,    // vCard 2.1
+        0x08, 0x02,    // vCard 3.0
+        0x08, 0x03,    // vCal 1.0
+        0x08, 0x04,    // iCal 2.0
+        0x08, 0xFF,    // any type of object
+    };
+    const uint8_t *list = ops.supported_formats_list;
+    uint16_t listLen = static_cast<uint16_t>(ops.supported_formats_list_len);
+    if (listLen == 0) {
+        list = defaultFormats;
+        listLen = sizeof(defaultFormats);
+    }
+    if (listLen > SDP_OPP_SUPPORTED_FORMATS_MAX_LENGTH) {
+        HILOGE("%{public}s: supported_formats_list_len %{public}u out of range", __FUNCTION__, listLen);
+        return BT_STATUS_PARM_INVALID;
+    }
+    return SDP_AddSequenceAttribute(handle, 0x0303, list, listLen);
+}
+
+int AddProfileDescriptor(uint32_t handle, const bluetooth_sdp_record *record, int32_t profileVersion)
+{
+    const bluetooth_sdp_hdr_overlay &hdr = record->hdr;
+    if (profileVersion <= 0) {
+        return BT_SUCCESS;
+    }
+    SdpProfileDescriptor profile = {};
+    if (hdr.type == SDP_TYPE_PBAP_PSE || hdr.type == SDP_TYPE_PBAP_PCE) {
+        profile.profileUuid.type = BT_UUID_16;
+        profile.profileUuid.uuid16 = 0x1130;
+    } else if (hdr.uuid.IsEmpty()) {
+        uint16_t typeUuid16 = 0;
+        if (!ClassIdForType(hdr.type, typeUuid16)) {
+            HILOGW("%{public}s: no class id for record type %{public}d", __FUNCTION__,
+                static_cast<int>(hdr.type));
+            return BT_SUCCESS;
+        }
+        profile.profileUuid.type = BT_UUID_16;
+        profile.profileUuid.uuid16 = typeUuid16;
+    } else {
+        profile.profileUuid = ToBtUuid(hdr.uuid);
+    }
+    profile.versionNumber = static_cast<uint16_t>(profileVersion);
+    return SDP_AddBluetoothProfileDescriptorList(handle, &profile, 1);
+}
+
+int AddProfileSpecificAttributes(uint32_t handle, const bluetooth_sdp_record *record)
+{
+    switch (record->hdr.type) {
+        case SDP_TYPE_MAP_MAS: {
+            uint8_t masId = static_cast<uint8_t>(record->mas.mas_instance_id);
+            uint8_t msgTypes = static_cast<uint8_t>(record->mas.supported_message_types);
+            uint32_t features = record->mas.supported_features;
+            (void)SDP_AddAttribute(handle, 0x0315, SDP_TYPE_UINT_8, &masId, sizeof(masId));
+            (void)SDP_AddAttribute(handle, 0x0316, SDP_TYPE_UINT_8, &msgTypes, sizeof(msgTypes));
+            (void)SDP_AddAttribute(handle, 0x0317, SDP_TYPE_UINT_32, &features, sizeof(features));
+            return BT_SUCCESS;
+        }
+        case SDP_TYPE_MAP_MNS: {
+            uint32_t features = record->mns.supported_features;
+            (void)SDP_AddAttribute(handle, 0x0317, SDP_TYPE_UINT_32, &features, sizeof(features));
+            return BT_SUCCESS;
+        }
+        case SDP_TYPE_PBAP_PSE: {
+            uint8_t repos = static_cast<uint8_t>(record->pse.supported_repositories);
+            uint32_t features = record->pse.supported_features;
+            (void)SDP_AddAttribute(handle, 0x0314, SDP_TYPE_UINT_8, &repos, sizeof(repos));
+            (void)SDP_AddAttribute(handle, 0x0317, SDP_TYPE_UINT_32, &features, sizeof(features));
+            return BT_SUCCESS;
+        }
+        case SDP_TYPE_OPP_SERVER:
+            return AddOppFormats(handle, record->ops);
+        default:
+            return BT_SUCCESS;
+    }
+}
+
+bt_status_t RegisterRecord(uint32_t handle, int *recordHandle)
+{
+    int ret = SDP_RegisterServiceRecord(handle);
+    if (ret != BT_SUCCESS) {
+        HILOGE("%{public}s: register service record failed %{public}d", __FUNCTION__, ret);
+        (void)SDP_DestroyServiceRecord(handle);
+        return BT_STATUS_FAIL;
+    }
+    *recordHandle = static_cast<int>(handle);
+    return BT_STATUS_SUCCESS;
+}
+
+bt_status_t AddPceRecord(uint32_t handle, bluetooth_sdp_record *record, const bluetooth_sdp_hdr_overlay &hdr,
+    int *recordHandle)
+{
+    if (AddProfileDescriptor(handle, record, hdr.profile_version) != BT_SUCCESS) {
+        (void)SDP_DestroyServiceRecord(handle);
+        return BT_STATUS_FAIL;
+    }
+    if (AddBrowseRoot(handle) != BT_SUCCESS) {
+        (void)SDP_DestroyServiceRecord(handle);
+        return BT_STATUS_FAIL;
+    }
+    return RegisterRecord(handle, recordHandle);
+}
+
+bt_status_t CreateSdpRecord(bluetooth_sdp_record *record, int *recordHandle)
+{
+    if (record == nullptr || recordHandle == nullptr) {
+        return BT_STATUS_PARM_INVALID;
+    }
+    uint32_t handle = SDP_CreateServiceRecord();
+    if (handle == 0) {
+        HILOGE("%{public}s: create service record failed", __FUNCTION__);
+        return BT_STATUS_FAIL;
+    }
+
+    const bluetooth_sdp_hdr_overlay &hdr = record->hdr;
+    if (AddClassAndName(handle, hdr) != BT_SUCCESS) {
+        (void)SDP_DestroyServiceRecord(handle);
+        return BT_STATUS_FAIL;
+    }
+    if (hdr.type == SDP_TYPE_PBAP_PCE) {
+        return AddPceRecord(handle, record, hdr, recordHandle);
+    }
+
+    const bool includeObex = (hdr.type == SDP_TYPE_PBAP_PSE || hdr.type == SDP_TYPE_MAP_MAS ||
+        hdr.type == SDP_TYPE_MAP_MNS || hdr.type == SDP_TYPE_OPP_SERVER);
+    if (AddRfcommProtocol(handle, hdr.rfcomm_channel_number, hdr.l2cap_psm, includeObex) != BT_SUCCESS) {
+        (void)SDP_DestroyServiceRecord(handle);
+        return BT_STATUS_FAIL;
+    }
+    (void)AddProfileDescriptor(handle, record, hdr.profile_version);
+    (void)AddBrowseRoot(handle);
+    if (AddProfileSpecificAttributes(handle, record) != BT_SUCCESS) {
+        (void)SDP_DestroyServiceRecord(handle);
+        return BT_STATUS_FAIL;
+    }
+    if (RegisterRecord(handle, recordHandle) != BT_STATUS_SUCCESS) {
+        return BT_STATUS_FAIL;
+    }
+    HILOGI("%{public}s: record created type=%{public}d handle=%{public}u",
+        __FUNCTION__, static_cast<int>(hdr.type), handle);
+    return BT_STATUS_SUCCESS;
+}
+
+bt_status_t RemoveSdpRecord(int sdpHandle)
+{
+    if (sdpHandle <= 0) {
+        return BT_STATUS_PARM_INVALID;
+    }
+    uint32_t handle = static_cast<uint32_t>(sdpHandle);
+    (void)SDP_DeregisterServiceRecord(handle);
+    int ret = SDP_DestroyServiceRecord(handle);
+    return (ret == BT_SUCCESS) ? BT_STATUS_SUCCESS : BT_STATUS_FAIL;
+}
+
 bt_status_t BtifSdpCreateSdpRecord(bluetooth_sdp_record *record, int *recordHandle)
 {
-    (void)record;
-    (void)recordHandle;
-    HILOGW("%{public}s: SDP record creation not implemented", __FUNCTION__);
-    return BT_STATUS_UNSUPPORTED;
+    return CreateSdpRecord(record, recordHandle);
 }
 
 bt_status_t BtifSdpRemoveSdpRecord(int sdpHandle)
 {
-    (void)sdpHandle;
-    HILOGW("%{public}s: SDP record removal not implemented", __FUNCTION__);
-    return BT_STATUS_UNSUPPORTED;
+    return RemoveSdpRecord(sdpHandle);
 }
 
 } // namespace
+
+namespace bluetooth {
+namespace btif {
+namespace sdp {
+
+bool GetClassIdForType(bluetooth_sdp_types type, uint16_t &uuid16)
+{
+    return ClassIdForType(type, uuid16);
+}
+
+}  // namespace sdp
+}  // namespace btif
+}  // namespace bluetooth
 
 const void *ProfileInterfaces::GetSdp()
 {

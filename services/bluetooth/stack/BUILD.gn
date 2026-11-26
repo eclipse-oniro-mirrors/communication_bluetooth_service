@@ -261,6 +261,8 @@ StackBtifSrc = [
   "src/btif/profiles/pan/pan.cpp",
   "src/btif/profiles/sdp/sdp.cpp",
   "src/btif/profiles/socket/socket.cpp",
+  "src/btif/profiles/socket/socket_fd_util.cpp",
+  "src/btif/profiles/socket/socket_l2cap.cpp",
   "src/btif/profiles/hearing_aid/hearing_aid.cpp",
   "src/btif/profiles/hfp/hfp_ag.cpp",
   "src/btif/profiles/vendor/vendor.cpp",

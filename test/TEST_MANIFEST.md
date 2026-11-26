@@ -51,6 +51,9 @@ wallet 调用方识别
 | --- | --- | ---: | --- | --- |
 | btif | `//foundation/communication/bluetooth_service/test/unittest/btif:btif_unit_test` | 47 | `core_ble_scan_policy_test.cpp`, `btif_task_scheduler_test.cpp`, `core_callback_registry_test.cpp`, `core_device_store_test.cpp`, `core_discovery_state_machine_test.cpp`, `core_pairing_manager_test.cpp`, `core_sdp_discovery_test.cpp`, `core_util_test.cpp`, `hci_tx_gate_test.cpp` | `tests/unittest/bluetooth_service/bluetooth_service` |
 | btif 生命周期 | `//foundation/communication/bluetooth_service/test/unittest/btif:btif_task_scheduler_lifecycle_test` | 3 | `btif_task_scheduler_lifecycle_test.cpp` | 同上 |
+| btif socket fd 工具 | `//foundation/communication/bluetooth_service/test/unittest/btif:btif_socket_fd_util_test` | 11 | `btif_socket_fd_util_test.cpp` | 同上 |
+| btif socket 接口 | `//foundation/communication/bluetooth_service/test/unittest/btif:btif_socket_test` | 7 | `btif_socket_test.cpp` | 同上 |
+| btif SDP 记录 | `//foundation/communication/bluetooth_service/test/unittest/btif:btif_sdp_test` | 6 | `btif_sdp_test.cpp` | 同上 |
 
 ## Bundle 入口
 

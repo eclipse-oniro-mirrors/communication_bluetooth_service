@@ -22,12 +22,19 @@
 #include "btif/entry/btif_dispatch.h"
 #include "btif/profiles/ble/ble.h"
 #include "btif/profiles/gatt/gatt.h"
+#include "btif/profiles/socket/socket.h"
 #include "btif_dm.h"
 #include "log.h"
 
 using bluetooth::btif::CoreRuntime;
 
-/* Stable C ABI symbols resolved by the service layer via dlsym. */
+/*
+ * GATT 接口的 C 符号导出。
+ * 框架按名字 dlsym (stack_interface/src/stack_stub.cpp 的
+ * "get_gatt_client_interface" / "get_gatt_server_interface")，而本仓的实现是
+ * C++ 名字 BtifGetGattClientInterface/BtifGetGattServerInterface，符号会被 mangle，
+ * 故必须在此以 extern "C" 重新导出，否则绑定失败。
+ */
 extern "C" __attribute__((visibility("default"))) btgatt_client_interface_t btgattClientInterface = {};
 extern "C" __attribute__((visibility("default"))) btgatt_server_interface_t btgattServerInterface = {};
 
@@ -102,13 +109,6 @@ extern "C" __attribute__((visibility("default"))) BleScannerInterface *get_ble_s
     return BtifGetBleScannerInstance();
 }
 
-/*
- * GATT 接口表的 C 符号导出。
- * 框架侧按名字 dlsym（stack_interface/src/stack_stub.cpp 的
- * "get_gatt_client_interface" / "get_gatt_server_interface"），而本仓的实现是
- * C++ 名字 BtifGetGattClientInterface/BtifGetGattServerInterface，符号会被 mangle，
- * 故必须在此以 extern "C" 重新导出，否则绑定失败。
- */
 extern "C" __attribute__((visibility("default"))) const btgatt_client_interface_t *get_gatt_client_interface(void)
 {
     return BtifGetGattClientInterface();
@@ -143,8 +143,8 @@ extern "C" __attribute__((visibility("default"))) bt_status_t btif_storage_get_r
     return BT_STATUS_FAIL;
 }
 
-// Keep the C ABI symbol name; the service resolves it by name.
+// Keep the C ABI symbol name; the service layer resolves it by name via dlsym.
 extern "C" __attribute__((visibility("default"))) void btif_sock_cleanup(void)
 {
-    HILOGW("%{public}s: stub called, no socket resources to clean", __FUNCTION__);
+    bluetooth::btif::sock::CleanupSockets();
 }

@@ -76,9 +76,64 @@ ohos_unittest("btif_task_scheduler_lifecycle_test") {
   ]
 }
 
+ohos_unittest("btif_socket_fd_util_test") {
+  module_out_path = module_output_path
+
+  sources = [ "btif_socket_fd_util_test.cpp" ]
+
+  configs = [ ":btif_test_config" ]
+
+  deps = [ "$STACK_DIR:btstack" ]
+
+  external_deps = [
+    "bluetooth:stack_interface",
+    "bounds_checking_function:libsec_shared",
+    "googletest:gtest",
+    "googletest:gtest_main",
+    "hilog:libhilog",
+  ]
+}
+
+ohos_unittest("btif_socket_test") {
+  module_out_path = module_output_path
+
+  sources = [ "btif_socket_test.cpp" ]
+
+  configs = [ ":btif_test_config" ]
+
+  deps = [ "$STACK_DIR:btstack" ]
+
+  external_deps = [
+    "bluetooth:stack_interface",
+    "googletest:gtest",
+    "googletest:gtest_main",
+    "hilog:libhilog",
+  ]
+}
+
+ohos_unittest("btif_sdp_test") {
+  module_out_path = module_output_path
+
+  sources = [ "btif_sdp_test.cpp" ]
+
+  configs = [ ":btif_test_config" ]
+
+  deps = [ "$STACK_DIR:btstack" ]
+
+  external_deps = [
+    "bluetooth:stack_interface",
+    "googletest:gtest",
+    "googletest:gtest_main",
+    "hilog:libhilog",
+  ]
+}
+
 group("unittest") {
   testonly = true
   deps = [
+    ":btif_sdp_test",
+    ":btif_socket_fd_util_test",
+    ":btif_socket_test",
     ":btif_task_scheduler_lifecycle_test",
     ":btif_unit_test",
   ]

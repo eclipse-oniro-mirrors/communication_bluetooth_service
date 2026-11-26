@@ -229,6 +229,14 @@ int HCI_WriteVoiceSetting(const HciWriteVoiceSettingParam *param);
 int HCI_HostBufferSize(const HciHostBufferSizeCmdParam *param);
 
 // BLUETOOTH SPECIFICATION Version 5.0 | Vol 2, Part E
+// 7.3.41 Read Link Supervision Timeout Command
+int HCI_ReadLinkSupervisionTimeout(const HciReadLinkSupervisionTimeoutParam *param);
+
+// BLUETOOTH SPECIFICATION Version 5.0 | Vol 2, Part E
+// 7.3.42 Write Link Supervision Timeout Command
+int HCI_WriteLinkSupervisionTimeout(const HciWriteLinkSupervisionTimeoutParam *param);
+
+// BLUETOOTH SPECIFICATION Version 5.0 | Vol 2, Part E
 // 7.3.45 Write Current IAC LAP Command
 int HCI_WriteCurrentIacLap(const HciWriteCurrentIacLapParam *param);
 
