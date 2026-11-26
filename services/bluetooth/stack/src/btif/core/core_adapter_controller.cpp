@@ -261,6 +261,7 @@ void OnBrAclDisconnectionComplete(uint8_t status, uint16_t connectionHandle, uin
     }
     if (found) {
         HILOGI("ACL BR disconnected handle=0x%{public}04x reason=0x%{public}02x", connectionHandle, reason);
+        CorePairingManager::ClearPeerIoCapabilityForAddress(address);
         NotifyAclState(
             status == HCI_SUCCESS ? BT_STATUS_SUCCESS : BT_STATUS_FAIL, address, BT_ACL_STATE_DISCONNECTED, reason,
             BT_TRANSPORT_BR_EDR);
@@ -393,11 +394,11 @@ bool ApplyScanMode(bt_scan_mode_t mode)
     GapConnectableModeInfo connectable = {};
 
     discover.type = GAP_INQUIRY_SCAN_TYPE_GENERAL;
-    discover.scanInterval = GAP_SCAN_INTERVAL_RANGE_MAX;
-    discover.scanWindow = GAP_SCAN_INTERVAL_RANGE_MAX / bluetooth::btif::kScanDutyDenominator;
+    discover.scanInterval = GAP_INQUIRY_SCAN_INTERVAL_DEFAULT;
+    discover.scanWindow = GAP_INQUIRY_SCAN_WINDOW_DEFAULT;
     connectable.type = GAP_PAGE_SCAN_TYPE_GENERAL;
-    connectable.scanInterval = GAP_SCAN_INTERVAL_RANGE_MAX;
-    connectable.scanWindow = GAP_SCAN_INTERVAL_RANGE_MAX / bluetooth::btif::kScanDutyDenominator;
+    connectable.scanInterval = GAP_PAGE_SCAN_INTERVAL_DEFAULT;
+    connectable.scanWindow = GAP_PAGE_SCAN_WINDOW_DEFAULT;
 
     switch (mode) {
         case BT_SCAN_MODE_NONE:

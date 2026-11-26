@@ -13,14 +13,19 @@
  * limitations under the License.
  */
 
-#ifndef CORE_SEARCH_H
-#define CORE_SEARCH_H
+#ifndef BTIF_CORE_CORE_DISCOVERY_MANAGER_H
+#define BTIF_CORE_CORE_DISCOVERY_MANAGER_H
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 
+#include "btif/core/core_br_scanner.h"
 #include "hardware/bluetooth.h"
 
 class CoreDiscoveryManager final {
@@ -42,9 +47,58 @@ public:
     static void RequestRemoteName(const RawAddress &address);
 
 private:
+    int StartInternal();
+    int CancelInternal();
+    bool RegisterCallbackInternal();
+    void UnregisterCallbackInternal();
+    void StopInternal();
+    void SetPairingModeInternal(bool enabled);
+    void EnablePairingMode();
+    void DisablePairingMode();
+    bool IsPairingModeInternal();
+    static void OnPairingTimeout(void *parameter);
+    void HandlePairingTimeout();
+    bool DeferPairingReplay();
+
+    struct DeviceFoundEvent {
+        RawAddress address;
+        bt_bdname_t name = {};
+        size_t nameLength = 0;
+        uint32_t classOfDevice = 0;
+        int8_t rssi = 0;
+        bool hasClassOfDevice = false;
+        bool hasRssi = false;
+        bt_device_type_t deviceType = BT_DEVICE_DEVTYPE_BREDR;
+    };
+
+    void HandleInquiryResult(
+        const BtAddr &address,
+        uint32_t classOfDevice,
+        int8_t rssi,
+        bool hasRssi,
+        const uint8_t *name,
+        size_t nameLength);
+    void HandleRemoteName(uint8_t status, const BtAddr *address, const uint8_t *name);
+    void HandleInquiryComplete(bool cancelled);
+
+    void RequestRemoteNameNow(const BtAddr *address);
+    void QueueRemoteNameFound(const RawAddress &address, const uint8_t *name, size_t nameLength);
+    bool ReportRemoteName(const RawAddress &address, const uint8_t *name, size_t nameLength);
+
+    void QueueDeviceFound(const DeviceFoundEvent &event);
+    static void DispatchDeviceFound(std::shared_ptr<DeviceFoundEvent> event);
+
+    void NotifyDiscoveryStarted();
+    void NotifyDiscoveryStopped();
+
+    static bool PostDelegateTask(std::function<void()> task);
+    static void LogName(const char *source, const uint8_t *name, size_t length);
+
+private:
     CoreDiscoveryManager(const CoreDiscoveryManager &) = delete;
     CoreDiscoveryManager &operator=(const CoreDiscoveryManager &) = delete;
     std::unique_ptr<State> state_;
+    CoreBrScanner scanner_;
 };
 
-#endif // CORE_SEARCH_H
+#endif // BTIF_CORE_CORE_DISCOVERY_MANAGER_H

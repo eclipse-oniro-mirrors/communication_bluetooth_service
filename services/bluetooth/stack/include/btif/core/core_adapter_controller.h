@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef CORE_BOOTSTRAP_H
-#define CORE_BOOTSTRAP_H
+#ifndef BTIF_CORE_CORE_ADAPTER_CONTROLLER_H
+#define BTIF_CORE_CORE_ADAPTER_CONTROLLER_H
 
 #include <memory>
 
@@ -43,4 +43,4 @@ private:
     std::unique_ptr<State> state_;
 };
 
-#endif // CORE_BOOTSTRAP_H
+#endif // BTIF_CORE_CORE_ADAPTER_CONTROLLER_H

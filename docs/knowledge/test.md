@@ -1,54 +1,107 @@
 # 单元测试
 
-## 一、测试域与注册位置
+## 一、当前测试目标
 
-| 域 | 目录 | 说明 |
-| --- | --- | --- |
-| 单元测试 | `test/unittest/<模块>/` | 各功能域单测（a2dp / avrcp / ble / gatt / gatt_c / hfp / hid / host / map / opp / pan / pbap / spp / stack），目录内 `group("unittest")` 聚合 |
-| 模块测试 | `test/moduletest/` | `btsvr_module_test`（server 层模块测试，`hosttest/host_srv_module_test.cpp`） |
-| Fuzz | `test/fuzztest/host/` | `SetLocalNameFuzzTest`、`PairDeviceFuzzTest`、`SetBluetoothScanModeFuzzTest`、`CancelPairedDeviceFuzzTest` |
-| 示例应用 | `test/example/` | `bluetoothtest`（API 自测应用，见 `APITEST_UT.md`）；`BluetoothSocketTest` 不参与 CI 编译 |
+| 目标 | 目录 | 用例数 | 说明 |
+| --- | --- | ---: | --- |
+| `test:stack_unittest` | `test/unittest/stack` | 45 | 协议栈纯逻辑，默认 TDD |
+| `test:vendor_unittest` | `test/unittest/vendor` | 5 | vendor interface |
+| `test:btif_unittest` | `test/unittest/btif` | 49 | BTIF 设备管理/扫描/配对等（聚合目标） |
 
-发布测试在 `bundle.json` 的 `component.build.test` 注册（spp/host/ble/hid/pan/gatt_c/stack 的 `:unittest`、`fuzztest/host:fuzztest`、`example/bluetoothtest:bluetoothtest`）。
+`bundle.json` 只注册以上三个测试目标。
 
-## 二、新增用例模板
+`test:btif_unittest` 是聚合目标，共 49 例：其中 `btif_unit_test` 单目标 46 例，`btif_task_scheduler_lifecycle_test` 3 例。
 
-在对应模块目录 `BUILD.gn` 新增 `ohos_unittest` 目标，并注册到本目录 `group("unittest")`：
+stack 测试已按依赖拆分：
 
-```gn
-ohos_unittest("btfw_<模块>_unit_test") {
-    module_out_path = "bluetooth_service/bluetooth_service"
-    sources = [ "<模块>_test.cpp" ]
-    configs = [ ":module_private_config" ]   # 测试日志宏 BTFW_LOG_TAG/BTFW_LOG_DOMAIN、mock/include
-    external_deps = [
-        "bluetooth:btframework",   # 经 bluetooth 仓框架接口访问服务能力
-        "c_utils:utils",
-        "hilog:libhilog",
-        "ipc:ipc_core",
-        "googletest:gmock_main",
-        "googletest:gtest_main",
-    ]
-}
+```text
+btfw_stack_unit_test
+  纯逻辑，默认 TDD
+  stack_gap_le_5_1_event_parse_test.cpp
+  stack_iso_data_plane_test.cpp
+  stack_smp_tool_test.cpp
 
-group("unittest") {
-    testonly = true
-    deps = [ ":btfw_<模块>_unit_test" ]
-}
+btfw_stack_device_test
+  控制器交互，手动目标
+  stack_att_52_test.cpp
+  stack_gap_le_*_test.cpp
+
+btfw_stack_peer_test
+  双机 peer，手动目标
+  stack_att_52_test.cpp
+  stack_gap_le_5_2_test.cpp
+  stack_gap_le_interact_test.cpp
 ```
 
-要点：
+`btfw_stack_device_test` 和 `btfw_stack_peer_test` 不在 `test:stack_unittest` 中，也不进入默认 TDD 清单。
 
-- 目标命名沿用 `btfw_<模块>_*`（参考既有：`btfw_spp_test`、`btfw_host_unit_test`、`btfw_stack_unit_test`、`btfw_gatt_client_c_unit_test`）；个别模块用 `ohos_moduletest`（如 ble 的 `btfw_ble_unit_test`）；
-- 外层聚合常带 `if (is_phone_product)` 条件（非 phone 形态不编译）；
-- fuzz 用例用 `ohos_fuzztest`，配置 `fuzz_config_file` 指向本目录，头文件引用 bluetooth 仓 `frameworks/inner/include`（示例：`test/fuzztest/host/setlocalname_fuzzer/BUILD.gn`）。
+交互用例需要真实控制器；部分用例会停止 `bluetooth_service` 并修改 SELinux，不适合普通 TDD 批跑。
 
-## 三、编译
+## 二、TDD 运行范围
+
+TDD 只运行 stack 纯逻辑目标：
+
+```bash
+./btfw_stack_unit_test --gtest_color=no \
+  --gtest_filter=StackGapLe51EventParseTest.*:StackGapLe52IsoDataPlaneTest.*:StackSmpToolTest.*
+```
+
+对应 45 个用例；不要将 device/peer 目标加入 TDD。
+
+建议的 TDD 模块：
+
+```text
+btfw_stack_unit_test      只跑上述纯逻辑筛选
+btfw_vendor_unit_test     5
+btif_task_scheduler_lifecycle_test  3
+btif_unit_test            47
+```
+
+## 三、新增用例
+
+在 `test/unittest/stack/BUILD.gn` 的 `btfw_stack_unit_test` 中注册源文件，并确认：
+
+```gn
+deps = [ "$STACK_DIR:btstack" ]
+```
+
+纯逻辑用例不得依赖真实控制器、HCI 设备或 SELinux 状态。
+
+需要真实控制器或双机的用例应先拆分独立目标，再单独运行；不要把交互用例混入 TDD 默认模块。
+
+## 四、编译
 
 从 OpenHarmony 源码根目录执行：
 
 ```bash
-prebuilts/build-tools/linux-x86/bin/ninja -C out/rk3568 btfw_ble_unit_test
-prebuilts/build-tools/linux-x86/bin/ninja -C out/rk3568 btsvr_module_test
+./build.sh -p wukong100 --ccache \
+  -T foundation/communication/bluetooth_service/test:stack_unittest
+
+./build.sh -p wukong100 --ccache \
+  -T foundation/communication/bluetooth_service/test:vendor_unittest
+
+./build.sh -p wukong100 --ccache \
+  -T foundation/communication/bluetooth_service/test:btif_unittest
 ```
 
-产物输出到 `out/rk3568/tests/unittest/bluetooth_service/bluetooth_service/`（`module_output_path`）下，由单测框架调度执行。
+产物输出：
+
+```text
+out/<product>/tests/unittest/bluetooth_service/bluetooth_service/
+```
+
+## 五、运行前检查
+
+```bash
+hdc shell "getenforce"
+hdc shell "pidof bluetooth_service"
+```
+
+交互测试结束后确认：
+
+```text
+SELinux：Enforcing
+bluetooth_service：运行中
+```
+
+如果测试被提前终止，恢复逻辑可能没有执行，需要手动恢复 SELinux 并重启服务。

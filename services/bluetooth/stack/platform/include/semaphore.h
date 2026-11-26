@@ -50,6 +50,15 @@ void SemaphoreDelete(Semaphore *sem);
 void SemaphoreWait(const Semaphore *sem);
 
 /**
+ * @brief Block reduce Semaphore val by 1 with timeout.
+ *
+ * @param sem Semaphore pointer.
+ * @param timeoutMs timeout in milliseconds.
+ * @return Succeed return 0, timeout or failed return -1.
+ */
+int32_t SemaphoreWaitTimeout(const Semaphore *sem, uint32_t timeoutMs);
+
+/**
  * @brief NonBlock reduce Semaphore val by 1.
  *
  * @param sem Semaphore pointer.

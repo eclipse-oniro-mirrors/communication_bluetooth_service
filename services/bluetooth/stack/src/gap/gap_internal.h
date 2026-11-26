@@ -98,6 +98,9 @@ void GapLeConnectionParameterUpdateRsp(uint16_t aclHandle, uint8_t id, uint16_t 
 
 bool GapIsBredrEnable(void);
 ScanModeBlock *GapGetScanModeBlock(void);
+void GapScanModeDisable(void);
+void GapScanModeFinalize(void);
+int GapUpdateClassOfDeviceForDiscoverable(bool limited);
 InquiryBlock *GapGetInquiryBlock(void);
 RemoteNameBlock *GapGetRemoteNameBlock(void);
 GAP_SecurityMode *GapGetSecurityMode(void);

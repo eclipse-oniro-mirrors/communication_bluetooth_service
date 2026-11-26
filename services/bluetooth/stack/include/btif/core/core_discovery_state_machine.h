@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef CORE_SEARCH_STATE_H
-#define CORE_SEARCH_STATE_H
+#ifndef BTIF_CORE_CORE_DISCOVERY_STATE_MACHINE_H
+#define BTIF_CORE_CORE_DISCOVERY_STATE_MACHINE_H
 
 #include <cstdint>
 #include <mutex>
@@ -56,4 +56,4 @@ private:
 } // namespace btif
 } // namespace bluetooth
 
-#endif // CORE_SEARCH_STATE_H
+#endif // BTIF_CORE_CORE_DISCOVERY_STATE_MACHINE_H

@@ -48,12 +48,6 @@ typedef struct {
     int traceLevel;
 } GapInitializeParam;
 
-static int GapWriteScanEnable(void);
-static int GapWriteInquiryScanActivity(void);
-static int GapWriteInquiryScanType(void);
-static int GapWriteCurrentIACLAP(void);
-static int GapWritePageScanActivity(void);
-static int GapWritePageScanType(void);
 static int GapWriteClassOfDevice(uint32_t cod);
 
 static void GapFreeRegSecInfo(void *data);
@@ -245,6 +239,17 @@ static void GapInitializeTask(void *ctx)
     }
 #endif
 
+#ifdef GAP_BREDR_SUPPORT
+    g_gapMng.bredr.scanModeBlock.pendingAlarm = AlarmCreate("gapScanMode", false);
+    if (g_gapMng.bredr.scanModeBlock.pendingAlarm == NULL) {
+        LOG_WARN("%{public}s: create scan mode pending alarm failed.", __FUNCTION__);
+    }
+    g_gapMng.bredr.scanModeBlock.activeWatchdog = AlarmCreate("gapScanModeActive", false);
+    if (g_gapMng.bredr.scanModeBlock.activeWatchdog == NULL) {
+        LOG_WARN("%{public}s: create scan mode active watchdog failed.", __FUNCTION__);
+    }
+#endif
+
     g_gapInitOk = true;
 }
 
@@ -357,7 +362,7 @@ static void GapDisableTask(void *ctx)
             }
         }
         ListClear(g_gapMng.bredr.connectionInfoBlock.devicelist);
-        g_gapMng.bredr.scanModeBlock.status = GAP_SCANMODE_STATUS_IDLE;
+        GapScanModeDisable();
         g_gapMng.bredr.inquiryBlock.status = GAP_INQUIRY_STATUS_IDLE;
         g_gapMng.bredr.remoteNameBlock.status = GAP_REMOTE_NAME_STATUS_IDLE;
         g_gapMng.bredr.encryptionBlock.status = GAP_SET_ENCRYPTION_STATUS_IDLE;
@@ -409,6 +414,7 @@ static void GapFinalizeTask(void *ctx)
     ListDelete(g_gapMng.bredr.profileSecBlock.registerlist);
     ListDelete(g_gapMng.bredr.profileSecBlock.requestlist);
     ListDelete(g_gapMng.bredr.connectionInfoBlock.devicelist);
+    GapScanModeFinalize();
 #endif
 #ifdef GAP_LE_SUPPORT
     /* Deinit routines release callbacks/mutexes before the lists they may
@@ -606,392 +612,6 @@ LeLocalInfo *GapGetLeLocalInfo(void)
 #endif
 
 #ifdef GAP_BREDR_SUPPORT
-
-int GAP_SetScanMode(const GapDiscoverModeInfo *discoverInfo, const GapConnectableModeInfo *connectableInfo,
-    GapSetScanModeResultCallback callback, void *context)
-{
-    int ret;
-    ScanModeBlock *scanModeBlock = NULL;
-
-    LOG_INFO("%{public}s:discoverable:[%hhu][%hhu][%04x][%04x], connectable:[%hhu][%hhu][%04x][%04x]",
-        __FUNCTION__,
-        discoverInfo->mode,
-        discoverInfo->type,
-        discoverInfo->scanInterval,
-        discoverInfo->scanWindow,
-        connectableInfo->mode,
-        connectableInfo->type,
-        connectableInfo->scanInterval,
-        connectableInfo->scanWindow);
-
-    if (GapIsBredrEnable() == false) {
-        return GAP_ERR_NOT_ENABLE;
-    }
-
-    if (discoverInfo->mode > GAP_DISCOVERABLE_MODE_GENERAL || discoverInfo->type > GAP_INQUIRY_SCAN_TYPE_INTERLACED ||
-        discoverInfo->scanInterval < GAP_SCAN_INTERVAL_RANGE_MIN ||
-        discoverInfo->scanInterval > GAP_SCAN_INTERVAL_RANGE_MAX ||
-        discoverInfo->scanWindow < GAP_SCAN_WINDOW_RANGE_MIN || discoverInfo->scanWindow > discoverInfo->scanInterval ||
-        connectableInfo->mode > GAP_CONNECTABLE_MODE || connectableInfo->type > GAP_PAGE_SCAN_TYPE_INTERLACED ||
-        connectableInfo->scanInterval < GAP_SCAN_INTERVAL_RANGE_MIN ||
-        connectableInfo->scanInterval > GAP_SCAN_INTERVAL_RANGE_MAX ||
-        connectableInfo->scanWindow < GAP_SCAN_WINDOW_RANGE_MIN ||
-        connectableInfo->scanWindow > connectableInfo->scanInterval) {
-        return GAP_ERR_INVAL_PARAM;
-    }
-
-    scanModeBlock = GapGetScanModeBlock();
-    if (scanModeBlock->status != GAP_SCANMODE_STATUS_IDLE) {
-        ret = GAP_ERR_INVAL_STATE;
-    } else {
-        (void)memcpy_s(
-            &scanModeBlock->discoverMode, sizeof(GapDiscoverModeInfo), discoverInfo, sizeof(GapDiscoverModeInfo));
-        (void)memcpy_s(&scanModeBlock->connectableMode,
-            sizeof(GapConnectableModeInfo),
-            connectableInfo,
-            sizeof(GapConnectableModeInfo));
-        scanModeBlock->callback = callback;
-        scanModeBlock->context = context;
-        scanModeBlock->status = GAP_SCANMODE_STATUS_CLOSING;
-
-        ret = GapWriteScanEnable();
-        if (ret != BT_SUCCESS) {
-            LOG_WARN("");
-            scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-        }
-    }
-
-    return ret;
-}
-
-static int GapWriteScanEnable(void)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    HciWriteScanEnableParam hciCmdParam;
-    ScanModeBlock *scanModeBlock = GapGetScanModeBlock();
-    uint8_t discoverMode = scanModeBlock->discoverMode.mode;
-    uint8_t connectableMode = scanModeBlock->connectableMode.mode;
-    int ret;
-
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_CLOSING) {
-        hciCmdParam.scanEnable = 0;
-        ret = HCI_WriteScanEnable(&hciCmdParam);
-    } else if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        if (discoverMode != GAP_DISCOVERABLE_MODE_NON && connectableMode != GAP_CONNECTABLE_MODE_NON) {
-            hciCmdParam.scanEnable = INQUIRY_SCAN_ENABLED_PAGE_SCAN_ENABLED;
-        } else if (connectableMode != GAP_DISCOVERABLE_MODE_NON) {
-            hciCmdParam.scanEnable = INQUIRY_SCAN_DISABLED_PAGE_SCAN_ENABLED;
-        } else if (discoverMode != GAP_CONNECTABLE_MODE_NON) {
-            hciCmdParam.scanEnable = INQUIRY_SCAN_ENABLED_PAGE_SCAN_DISABLED;
-        } else {
-            hciCmdParam.scanEnable = NO_SCANS_ENABLED;
-        }
-        ret = HCI_WriteScanEnable(&hciCmdParam);
-    } else {
-        ret = GAP_ERR_INVAL_STATE;
-    }
-    return ret;
-}
-
-NO_SANITIZE("cfi") void GapWriteScanEnableComplete(const HciWriteScanEnableReturnParam *param)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    int ret = GAP_SUCCESS;
-    GapSetScanModeResultCallback callback = NULL;
-    ScanModeBlock *scanModeBlock = NULL;
-    uint8_t retStatus = param->status;
-
-    if (GapIsBredrEnable() == false) {
-        LOG_ERROR("Not Enable.");
-        return;
-    }
-
-    scanModeBlock = GapGetScanModeBlock();
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_CLOSING) {
-        if (retStatus == HCI_SUCCESS) {
-            if (scanModeBlock->discoverMode.mode) {
-                scanModeBlock->status = GAP_SCANMODE_STATUS_SETTING;
-                ret = GapWriteInquiryScanActivity();
-            } else if (scanModeBlock->connectableMode.mode) {
-                scanModeBlock->status = GAP_SCANMODE_STATUS_SETTING;
-                ret = GapWritePageScanActivity();
-            } else {
-                scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-                callback = scanModeBlock->callback;
-            }
-            if (ret != BT_SUCCESS) {
-                LOG_ERROR("HCI Command Error ret = %{public}d.", ret);
-                retStatus = GAP_STATUS_FAILED;
-                callback = scanModeBlock->callback;
-                scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-            }
-        } else {
-            scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-            callback = scanModeBlock->callback;
-        }
-    } else if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-        callback = scanModeBlock->callback;
-    } else {
-        LOG_WARN("");
-    }
-
-    if (callback != NULL) {
-        callback(retStatus, scanModeBlock->context);
-    }
-}
-
-static int GapWriteInquiryScanActivity(void)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    int ret;
-    ScanModeBlock *scanModeBlock = GapGetScanModeBlock();
-    HciWriteInquiryScanActivityParam hciCmdParam;
-
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        hciCmdParam.inquiryScanInterval = scanModeBlock->discoverMode.scanInterval;
-        hciCmdParam.inquiryScanWindow = scanModeBlock->discoverMode.scanWindow;
-        ret = HCI_WriteInquiryScanActivity(&hciCmdParam);
-    } else {
-        ret = GAP_ERR_INVAL_STATE;
-    }
-    return ret;
-}
-
-void GapWriteInquiryScanActivityComplete(const HciWriteInquiryScanActivityReturnParam *param)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    GapSetScanModeResultCallback callback = NULL;
-    uint8_t retStatus = param->status;
-
-    if (GapIsBredrEnable() == false) {
-        LOG_ERROR("%sNot Enable.", "");
-        return;
-    }
-
-    ScanModeBlock *scanModeBlock = GapGetScanModeBlock();
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        if (retStatus == HCI_SUCCESS) {
-            int ret = GapWriteInquiryScanType();
-            if (ret != BT_SUCCESS) {
-                scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-                retStatus = GAP_STATUS_FAILED;
-                callback = scanModeBlock->callback;
-                LOG_ERROR("HCI Command Error ret = %{public}d.", ret);
-            }
-        } else {
-            scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-            callback = scanModeBlock->callback;
-        }
-    }
-
-    if (callback != NULL) {
-        callback(retStatus, scanModeBlock->context);
-    }
-}
-
-static int GapWriteInquiryScanType(void)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    int ret;
-    ScanModeBlock *scanModeBlock = GapGetScanModeBlock();
-    HciWriteInquiryScanTypeParam hciCmdParam;
-
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        hciCmdParam.scanType = scanModeBlock->discoverMode.type;
-        ret = HCI_WriteInquiryScanType(&hciCmdParam);
-    } else {
-        ret = GAP_ERR_INVAL_STATE;
-    }
-    return ret;
-}
-
-void GapWriteInquiryScanTypeComplete(const HciWriteInquiryScanTypeReturnParam *param)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    ScanModeBlock *scanModeBlock = NULL;
-    GapSetScanModeResultCallback callback = NULL;
-    uint8_t retStatus = param->status;
-
-    if (GapIsBredrEnable() == false) {
-        LOG_ERROR("%sNot Enable.", "");
-        return;
-    }
-
-    scanModeBlock = GapGetScanModeBlock();
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        if (retStatus == HCI_SUCCESS) {
-            int ret = GapWriteCurrentIACLAP();
-            if (ret != BT_SUCCESS) {
-                LOG_ERROR("HCI Command Error ret = %{public}d.", ret);
-                callback = scanModeBlock->callback;
-                retStatus = GAP_STATUS_FAILED;
-                scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-            }
-        } else {
-            scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-            callback = scanModeBlock->callback;
-        }
-    }
-
-    if (callback != NULL) {
-        callback(retStatus, scanModeBlock->context);
-    }
-}
-
-static int GapWriteCurrentIACLAP(void)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    ScanModeBlock *scanModeBlock = GapGetScanModeBlock();
-    uint8_t discoverableMode = scanModeBlock->discoverMode.mode;
-    uint8_t numCurrentIAC = 0;
-    uint32_t iacLAP[CURRENT_IAC_MAX_NUM];
-
-    if (discoverableMode & GAP_DISCOVERABLE_MODE_GENERAL) {
-        iacLAP[numCurrentIAC] = LAP_GENERAL_INQUIRY_ACCESS;
-        numCurrentIAC++;
-    } else if (discoverableMode & GAP_DISCOVERABLE_MODE_LIMITED) {
-        iacLAP[numCurrentIAC] = LAP_GENERAL_INQUIRY_ACCESS;
-        numCurrentIAC++;
-        iacLAP[numCurrentIAC] = LAP_LIMITED_INQUIRY_ACCESS;
-        numCurrentIAC++;
-    }
-
-    HciWriteCurrentIacLapParam param = {
-        .numCurrentIAC = numCurrentIAC,
-        .iacLAP = iacLAP,
-    };
-
-    return HCI_WriteCurrentIacLap(&param);
-}
-
-void GapWriteCurrentIACLAPComplete(const HciWriteCurrentIacLapReturnParam *param)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    ScanModeBlock *scanModeBlock = NULL;
-    GapSetScanModeResultCallback callback = NULL;
-    uint8_t retStatus = param->status;
-
-    if (GapIsBredrEnable() == false) {
-        LOG_ERROR("%sNot Enable.", "");
-        return;
-    }
-
-    scanModeBlock = GapGetScanModeBlock();
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        if (retStatus == HCI_SUCCESS) {
-            if (scanModeBlock->discoverMode.mode & GAP_INQUIRY_MODE_LIMITED) {
-                g_gapMng.bredr.classOfDevice |= COD_LIMITED_DISCOVERABLE_BIT;
-            } else {
-                g_gapMng.bredr.classOfDevice &= ~COD_LIMITED_DISCOVERABLE_BIT;
-            }
-
-            int ret = GapWriteClassOfDevice(g_gapMng.bredr.classOfDevice);
-            if (ret != BT_SUCCESS) {
-                LOG_ERROR("HCI Command Error ret = %{public}d.", ret);
-                retStatus = GAP_STATUS_FAILED;
-                scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-                callback = scanModeBlock->callback;
-            }
-        } else {
-            callback = scanModeBlock->callback;
-            scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-        }
-    }
-
-    if (callback != NULL) {
-        callback(retStatus, scanModeBlock->context);
-    }
-}
-
-static int GapWritePageScanActivity(void)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    int ret;
-    ScanModeBlock *scanModeBlock = GapGetScanModeBlock();
-    HciWritePageScanActivityParam hciCmdParam;
-
-    hciCmdParam.pageScanInterval = scanModeBlock->connectableMode.scanInterval;
-    hciCmdParam.pageScanWindow = scanModeBlock->connectableMode.scanWindow;
-    ret = HCI_WritePageScanActivity(&hciCmdParam);
-    return ret;
-}
-
-void GapWritePageScanActivityComplete(const HciWritePageScanActivityReturnParam *param)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    GapSetScanModeResultCallback callback = NULL;
-    uint8_t retStatus = param->status;
-
-    if (GapIsBredrEnable() == false) {
-        LOG_ERROR("%sNot Enable.", "");
-        return;
-    }
-
-    ScanModeBlock *scanModeBlock = GapGetScanModeBlock();
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        if (retStatus == HCI_SUCCESS) {
-            int ret = GapWritePageScanType();
-            if (ret != BT_SUCCESS) {
-                LOG_ERROR("HCI Command Error ret = %{public}d.", ret);
-                scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-                callback = scanModeBlock->callback;
-                retStatus = GAP_STATUS_FAILED;
-            }
-        } else {
-            callback = scanModeBlock->callback;
-            scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-        }
-    }
-
-    if (callback != NULL) {
-        callback(retStatus, scanModeBlock->context);
-    }
-}
-
-static int GapWritePageScanType(void)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    int ret;
-    ScanModeBlock *scanModeBlock = GapGetScanModeBlock();
-    HciWritePageScanTypeParam hciCmdParam;
-
-    hciCmdParam.pageScanType = scanModeBlock->connectableMode.type;
-    ret = HCI_WritePageScanType(&hciCmdParam);
-    return ret;
-}
-
-void GapWritePageScanTypeComplete(const HciWritePageScanTypeReturnParam *param)
-{
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    GapSetScanModeResultCallback callback = NULL;
-    uint8_t retStatus = param->status;
-
-    if (GapIsBredrEnable() == false) {
-        LOG_ERROR("%sNot Enable.", "");
-        return;
-    }
-
-    ScanModeBlock *scanModeBlock = GapGetScanModeBlock();
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        if (retStatus == HCI_SUCCESS) {
-            int ret = GapWriteScanEnable();
-            if (ret != BT_SUCCESS) {
-                LOG_ERROR("HCI Command Error ret = %{public}d.", ret);
-                callback = scanModeBlock->callback;
-                scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-                retStatus = GAP_STATUS_FAILED;
-            }
-        } else {
-            callback = scanModeBlock->callback;
-            scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-        }
-    }
-
-    if (callback != NULL) {
-        callback(retStatus, scanModeBlock->context);
-    }
-}
 
 void GapReadLocalOobExtendedDataComplete(const HciReadLocalOobExtendedDataReturnParam *param)
 {
@@ -1329,42 +949,15 @@ static int GapWriteClassOfDevice(uint32_t cod)
     return HCI_WriteClassofDevice(&param);
 }
 
-void GapWriteClassOfDeviceComplete(const HciWriteClassofDeviceReturnParam *param)
+int GapUpdateClassOfDeviceForDiscoverable(bool limited)
 {
-    LOG_DEBUG("%{public}s:", __FUNCTION__);
-    ScanModeBlock *scanModeBlock = NULL;
-    GapSetScanModeResultCallback callback = NULL;
-    uint8_t retStatus = param->status;
-
-    if (GapIsBredrEnable() == false) {
-        LOG_ERROR("%sNot Enable.", "");
-        return;
+    if (limited) {
+        g_gapMng.bredr.classOfDevice |= COD_LIMITED_DISCOVERABLE_BIT;
+    } else {
+        g_gapMng.bredr.classOfDevice &= ~COD_LIMITED_DISCOVERABLE_BIT;
     }
 
-    scanModeBlock = GapGetScanModeBlock();
-    if (scanModeBlock->status == GAP_SCANMODE_STATUS_SETTING) {
-        if (retStatus == HCI_SUCCESS) {
-            int ret;
-            if (scanModeBlock->connectableMode.mode) {
-                ret = GapWritePageScanActivity();
-            } else {
-                ret = GapWriteScanEnable();
-            }
-            if (ret != BT_SUCCESS) {
-                LOG_ERROR("HCI Command Error ret = %{public}d.", ret);
-                retStatus = GAP_STATUS_FAILED;
-                scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-                callback = scanModeBlock->callback;
-            }
-        } else {
-            scanModeBlock->status = GAP_SCANMODE_STATUS_IDLE;
-            callback = scanModeBlock->callback;
-        }
-    }
-
-    if (callback != NULL) {
-        callback(retStatus, scanModeBlock->context);
-    }
+    return GapWriteClassOfDevice(g_gapMng.bredr.classOfDevice);
 }
 
 int GAP_SetExtendedInquiryResponse(const uint8_t eir[GAP_EIR_SIZE_MAX])

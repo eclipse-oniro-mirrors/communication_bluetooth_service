@@ -15,6 +15,8 @@
 
 #include "btif/core/core_sdp_discovery.h"
 
+#include "btif/common/btif_util.h"
+
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -238,8 +240,8 @@ void ReportUuids(const RawAddress &address, const std::vector<Uuid> &uuids, bool
     RawAddress reportAddress = address;
     CoreCallbackRegistry::NotifyRemoteDeviceProperties(
         BT_STATUS_SUCCESS, &reportAddress, propertyCount, properties.data());
-    HILOGI(
-        "sdp report uuid addr=%{public}s count=%{public}d name=%{public}d", address.ToString().c_str(),
+    HILOGI("sdp report uuid addr=%{public}s count=%{public}d name=%{public}d",
+        bluetooth::btif::GetEncryptAddrCStr(address.ToString()),
         static_cast<int>(uuids.size()), propertyCount > 1 ? 1 : 0);
 }
 
@@ -361,7 +363,7 @@ void OnSdpTimeout(void *parameter)
     if (context == nullptr) {
         return;
     }
-    HILOGW("sdp query timeout addr=%{public}s", context->address.ToString().c_str());
+    HILOGW("sdp query timeout addr=%{public}s", bluetooth::btif::GetEncryptAddrCStr(context->address.ToString()));
     FinishSdpQuery(context);
 }
 
@@ -409,7 +411,8 @@ bool UpdateSdpQueryFromResult(
     auto iter = ::CoreSdpDiscovery::GetInstance().GetState().queries.find(key);
     if (iter == ::CoreSdpDiscovery::GetInstance().GetState().queries.end() || iter->second.get() != queryContext ||
         queryContext->finished) {
-        HILOGW("sdp result for stale query addr=%{public}s", queryContext->address.ToString().c_str());
+        HILOGW("sdp result for stale query addr=%{public}s",
+            bluetooth::btif::GetEncryptAddrCStr(queryContext->address.ToString()));
         return false;
     }
 
@@ -417,7 +420,7 @@ bool UpdateSdpQueryFromResult(
     std::vector<Uuid> parsed = ParseServiceUuids(serviceArray, serviceNum);
     HILOGI(
         "sdp result serviceNum=%{public}d uuidCount=%{public}d addr=%{public}s", static_cast<int>(serviceNum),
-        static_cast<int>(parsed.size()), queryContext->address.ToString().c_str());
+        static_cast<int>(parsed.size()), bluetooth::btif::GetEncryptAddrCStr(queryContext->address.ToString()));
     for (const Uuid &uuid : parsed) {
         if (std::find(queryContext->collected.begin(), queryContext->collected.end(), uuid) ==
             queryContext->collected.end()) {
@@ -491,13 +494,12 @@ void StartSdpRequest(QueryContext *context, uint16_t uuid16)
         (void)AlarmSet(context->alarm.get(), bluetooth::btif::kSdpQueryTimeoutMs, OnSdpTimeout, context);
     }
 
-    HILOGI(
-        "sdp query start addr=%{public}s uuid=0x%{public}04x id=%{public}u", context->address.ToString().c_str(),
-        uuid16, context->id);
+    HILOGI("sdp query start addr=%{public}s uuid=0x%{public}04x id=%{public}u",
+        bluetooth::btif::GetEncryptAddrCStr(context->address.ToString()), uuid16, context->id);
     int result = SDP_ServiceSearchAttribute(&btAddr, &uuidArray, attributeIdList, context, OnSdpResult);
     if (result != BT_SUCCESS) {
-        HILOGE(
-            "sdp query request failed addr=%{public}s result=%{public}d", context->address.ToString().c_str(), result);
+        HILOGE("sdp query request failed addr=%{public}s result=%{public}d",
+            bluetooth::btif::GetEncryptAddrCStr(context->address.ToString()), result);
         FinishSdpQuery(context);
     }
 }
@@ -525,7 +527,7 @@ QueryContext *RegisterQuery(const RawAddress &address, const std::string &key)
     std::lock_guard<std::mutex> lock(::CoreSdpDiscovery::GetInstance().GetState().mutex);
     if (::CoreSdpDiscovery::GetInstance().GetState().queries.find(key) !=
         ::CoreSdpDiscovery::GetInstance().GetState().queries.end()) {
-        HILOGI("sdp query already in flight addr=%{public}s", address.ToString().c_str());
+        HILOGI("sdp query already in flight addr=%{public}s", bluetooth::btif::GetEncryptAddrCStr(address.ToString()));
         return nullptr;
     }
     ::CoreSdpDiscovery::GetInstance().GetState().queries[key] = std::move(context);

@@ -585,6 +585,17 @@ void GapLeRemotePairResponse(uint16_t handle, const SMP_PairParam *param)
     LeDeviceInfo *deviceInfo = NULL;
     deviceInfo = ListForEachData(connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByHandle, &handle);
     if (deviceInfo != NULL) {
+        if (g_lePairCallback.callback.lePairFeatureInd) {
+            GapLePairFeature remoteFeature = {0};
+            remoteFeature.ioCapability = param->ioCapability;
+            remoteFeature.oobDataFlag = param->oobDataFlag;
+            remoteFeature.authReq = param->authReq;
+            remoteFeature.maxEncKeySize = param->maxEncKeySize;
+            remoteFeature.initKeyDis = param->initKeyDist;
+            remoteFeature.respKeyDis = param->respKeyDist;
+            g_lePairCallback.callback.lePairFeatureInd(
+                &deviceInfo->addr, remoteFeature, g_lePairCallback.context);
+        }
         if (GapLeSecurityNeedAuthentication(localInfo) && !(param->authReq & SMP_AUTH_REQ_BIT_MITM)) {
             SMP_RemotePairResponseReply(handle, false, SMP_PAIR_FAILED_AUTH_REQ);
         } else {

@@ -28,26 +28,23 @@
 #include "platform/include/semaphore.h"
 #include "platform/include/thread.h"
 
-#include "alarm.h"
 #include "acl/hci_acl.h"
 #include "iso/hci_iso.h"
 #include "cmd/hci_cmd.h"
 #include "evt/hci_evt.h"
-#include "hdi_wrapper.h"
+#include "hdi_client.h"
 #include "hci_def.h"
 #include "hci_failure.h"
 #include "hci_internal.h"
 #include "hci_vendor_if.h"
 
-#include <unistd.h>
-#include <sys/wait.h>
 #include "securec.h"
 
 #define HCI_TX_QUEUE_SIZE INT32_MAX
 #define HCI_RX_QUEUE_SIZE INT32_MAX
 #define HCI_WAIT_HDI_INIT_TIME 5000
 
-static BtHciCallbacks g_hdiCallacks;
+static HdiCallbacks g_hdiCallbacks;
 
 static Queue *g_hciCmdTxQueue = NULL;
 static Queue *g_hciDataTxQueue = NULL;
@@ -61,10 +58,10 @@ static Mutex *g_hciTxLock = NULL;
 static HciTxGate g_hciTxGate = { false, false };
 
 static Semaphore *g_waitHdiInit;
-static BtInitStatus g_hdiInitStatus = UNKNOWN;
-static Alarm *g_waitHdiInitAlarm = NULL;
+static HdiStatus g_hdiInitStatus = HDI_STATUS_UNKNOWN;
+static Mutex *g_hdiInitLock = NULL;
 
-static HDILib *g_hdiLib = NULL;
+static HdiClient *g_hdiClient = NULL;
 
 static bool g_transmissionCapture = false;
 static void (*g_transmissionCallback)(uint8_t type, const uint8_t *data, uint16_t length) = NULL;
@@ -84,16 +81,67 @@ static void HciFreePacket(void *packet)
     MEM_MALLOC.free(packet);
 }
 
-static void HciOnHDIInitedTimerTimeout(void *param)
+// g_hdiInitLock serializes publishing and taking g_waitHdiInit / g_hdiInitStatus:
+// init and the HDI callback run on different threads.
+static bool HciPublishWaitHdiInit(Semaphore *sem)
 {
-    pid_t pid = getpid();
-    LOG_DEBUG("%{public}s pid:%{public}d", __FUNCTION__, pid);
-    if (kill(pid, SIGTERM) == -1) {
-        if (ESRCH == errno) {
-            LOG_INFO("kill [%{public}d] success, pid no exist", pid);
-        }
-        LOG_ERROR("kill [%{public}d] failed", pid);
+    if (g_hdiInitLock == NULL) {
+        return false;
     }
+    MutexLock(g_hdiInitLock);
+    g_waitHdiInit = sem;
+    MutexUnlock(g_hdiInitLock);
+    return true;
+}
+
+static void HciPostWaitHdiInit()
+{
+    if (g_hdiInitLock == NULL) {
+        return;
+    }
+    MutexLock(g_hdiInitLock);
+    Semaphore *sem = g_waitHdiInit;
+    if (sem != NULL) {
+        SemaphorePost(sem);
+    }
+    MutexUnlock(g_hdiInitLock);
+}
+
+static void HciReleaseWaitHdiInit()
+{
+    Semaphore *sem = NULL;
+    if (g_hdiInitLock == NULL) {
+        return;
+    }
+    MutexLock(g_hdiInitLock);
+    sem = g_waitHdiInit;
+    g_waitHdiInit = NULL;
+    MutexUnlock(g_hdiInitLock);
+    if (sem != NULL) {
+        SemaphoreDelete(sem);
+    }
+}
+
+static void HciSetHdiInitStatus(HdiStatus status)
+{
+    if (g_hdiInitLock == NULL) {
+        g_hdiInitStatus = status;
+        return;
+    }
+    MutexLock(g_hdiInitLock);
+    g_hdiInitStatus = status;
+    MutexUnlock(g_hdiInitLock);
+}
+
+static HdiStatus HciGetHdiInitStatus()
+{
+    if (g_hdiInitLock == NULL) {
+        return g_hdiInitStatus;
+    }
+    MutexLock(g_hdiInitLock);
+    HdiStatus status = g_hdiInitStatus;
+    MutexUnlock(g_hdiInitLock);
+    return status;
 }
 
 static int HciInitQueue()
@@ -102,9 +150,14 @@ static int HciInitQueue()
 
     do {
         g_hciTxLock = MutexCreate();
+        // Process-lifetime lock: a late HDI callback may still use it after HCI_Close.
+        if (g_hdiInitLock == NULL) {
+            g_hdiInitLock = MutexCreate();
+        }
         g_hciCmdTxQueue = QueueCreate(HCI_TX_QUEUE_SIZE);
         g_hciDataTxQueue = QueueCreate(HCI_TX_QUEUE_SIZE);
-        if (g_hciTxLock == NULL || g_hciCmdTxQueue == NULL || g_hciDataTxQueue == NULL) {
+        if (g_hciTxLock == NULL || g_hdiInitLock == NULL || g_hciCmdTxQueue == NULL ||
+            g_hciDataTxQueue == NULL) {
             result = BT_OPERATION_FAILED;
             break;
         }
@@ -135,26 +188,36 @@ NO_SANITIZE("cfi") static int HciInitHal()
 {
     int result = BT_SUCCESS;
 
-    g_waitHdiInit = SemaphoreCreate(0);
-    int ret = g_hdiLib->hdiInit(&g_hdiCallacks);
-    if (ret == SUCCESS) {
-        g_waitHdiInitAlarm = AlarmCreate(NULL, false);
-        if (g_waitHdiInitAlarm == NULL) {
-            LOG_ERROR("HdiInited alarm create failed");
-        } else {
-            AlarmSet(g_waitHdiInitAlarm, HCI_WAIT_HDI_INIT_TIME, HciOnHDIInitedTimerTimeout, NULL);
-        }
-        SemaphoreWait(g_waitHdiInit);
-        if (g_hdiInitStatus != SUCCESS) {
-            LOG_ERROR("HdiInited failed: %{public}d", g_hdiInitStatus);
+    HciSetHdiInitStatus(HDI_STATUS_UNKNOWN);
+    Semaphore *waitHdiInit = SemaphoreCreate(0);
+    if (waitHdiInit == NULL) {
+        LOG_ERROR("HdiInited semaphore create failed");
+        return BT_OPERATION_FAILED;
+    }
+    // Publish before HdiClientInit: the library may invoke the callback synchronously.
+    if (!HciPublishWaitHdiInit(waitHdiInit)) {
+        LOG_ERROR("HdiInited semaphore publish failed");
+        SemaphoreDelete(waitHdiInit);
+        return BT_OPERATION_FAILED;
+    }
+    int ret = HdiClientInit(g_hdiClient, &g_hdiCallbacks);
+    if (ret == HDI_STATUS_SUCCESS) {
+        if (SemaphoreWaitTimeout(waitHdiInit, HCI_WAIT_HDI_INIT_TIME) != 0) {
+            LOG_ERROR("HdiInited wait timeout");
+            HciSetHdiInitStatus(HDI_STATUS_TRANSPORT_ERROR);
             result = BT_OPERATION_FAILED;
+        } else {
+            HdiStatus initStatus = HciGetHdiInitStatus();
+            if (initStatus != HDI_STATUS_SUCCESS) {
+                LOG_ERROR("HdiInited failed: %{public}d", initStatus);
+                result = BT_OPERATION_FAILED;
+            }
         }
     } else {
         LOG_ERROR("hdiInit failed: %{public}d", ret);
         result = BT_OPERATION_FAILED;
     }
-    SemaphoreDelete(g_waitHdiInit);
-    g_waitHdiInit = NULL;
+    HciReleaseWaitHdiInit();
 
     return result;
 }
@@ -203,8 +266,8 @@ int HCI_Initialize()
     HciTxGateReset(&g_hciTxGate);
 
     do {
-        g_hdiLib = LoadHdiLib();
-        if (g_hdiLib == NULL) {
+        g_hdiClient = HdiClientCreate();
+        if (g_hdiClient == NULL) {
             result = BT_OPERATION_FAILED;
             break;
         }
@@ -231,12 +294,10 @@ int HCI_Initialize()
     } while (0);
 
     if (result != BT_SUCCESS) {
-        if (g_hdiLib != NULL) {
-            if (g_hdiLib->hdiClose != NULL) {
-                g_hdiLib->hdiClose();
-            }
-            UnloadHdiLib(g_hdiLib);
-            g_hdiLib = NULL;
+        if (g_hdiClient != NULL) {
+            HdiClientClose(g_hdiClient);
+            HdiClientDestroy(g_hdiClient);
+            g_hdiClient = NULL;
         }
 
         HciCloseQueue();
@@ -306,12 +367,6 @@ NO_SANITIZE("cfi") void HCI_Close()
     HciTxGateStop(&g_hciTxGate);
     CleanTxPacket();
 
-    if (g_waitHdiInitAlarm != NULL) {
-        AlarmCancel(g_waitHdiInitAlarm);
-        AlarmDelete(g_waitHdiInitAlarm);
-        g_waitHdiInitAlarm = NULL;
-    }
-
     if (g_hciCmdTxReactorItem != NULL) {
         ReactorUnregister(g_hciCmdTxReactorItem);
         g_hciCmdTxReactorItem = NULL;
@@ -326,8 +381,8 @@ NO_SANITIZE("cfi") void HCI_Close()
         g_hciTxThread = NULL;
     }
 
-    if (g_hdiLib != NULL && g_hdiLib->hdiClose != NULL) {
-        g_hdiLib->hdiClose();
+    if (g_hdiClient != NULL) {
+        HdiClientClose(g_hdiClient);
     }
 
     CleanRxPacket();
@@ -364,47 +419,43 @@ NO_SANITIZE("cfi") void HCI_Close()
     HciCloseFailure();
     HciVendorClose();
 
-    if (g_hdiLib != NULL) {
-        UnloadHdiLib(g_hdiLib);
-        g_hdiLib = NULL;
+    if (g_hdiClient != NULL) {
+        HdiClientDestroy(g_hdiClient);
+        g_hdiClient = NULL;
     }
 
     LOG_DEBUG("%{public}s end", __FUNCTION__);
 }
 
-static void HciOnHDIInited(BtInitStatus status)
+static void HciOnHDIInited(HdiStatus status)
 {
-    if (g_waitHdiInitAlarm != NULL) {
-        AlarmCancel(g_waitHdiInitAlarm);
-        AlarmDelete(g_waitHdiInitAlarm);
-        g_waitHdiInitAlarm = NULL;
-    }
-    g_hdiInitStatus = status;
-    SemaphorePost(g_waitHdiInit);
+    HciSetHdiInitStatus(status);
+    HciPostWaitHdiInit();
 }
 
-static void HciOnReceivedHciPacket(BtPacketType type, const BtPacket *btPacket)
+static void HciOnReceivedHciPacket(HdiPacketType type, const HdiPacket *btPacket)
 {
     if (g_transmissionCapture && g_transmissionCallback != NULL) {
-        uint8_t transType = (type == PACKET_TYPE_EVENT) ? TRANSMISSON_TYPE_C2H_EVENT : TRANSMISSON_TYPE_C2H_DATA;
+        uint8_t transType = (type == HDI_PACKET_EVENT) ? TRANSMISSON_TYPE_C2H_EVENT : TRANSMISSON_TYPE_C2H_DATA;
         g_transmissionCallback(transType, btPacket->data, btPacket->size);
     }
 
     HciPacket *hciPacket = MEM_MALLOC.alloc(sizeof(HciPacket));
     if (hciPacket != NULL) {
         switch (type) {
-            case PACKET_TYPE_ACL:
+            case HDI_PACKET_ACL:
                 hciPacket->type = C2H_ACLDATA;
                 break;
-            case PACKET_TYPE_EVENT:
+            case HDI_PACKET_EVENT:
                 hciPacket->type = C2H_EVENT;
                 break;
-            case PACKET_TYPE_ISO:
+            case HDI_PACKET_ISO:
                 hciPacket->type = C2H_ISODATA;
                 break;
             default:
                 // Unsupported HCI RX packet type: drop it rather than enqueueing an
                 // unclassified packet with an uninitialized type.
+                LOG_WARN("unsupported HCI RX packet type=%{public}d", (int)type);
                 MEM_MALLOC.free(hciPacket);
                 return;
         }
@@ -421,13 +472,13 @@ static void HciTxSendPacket(HciPacket *packet)
     if (packet == NULL) {
         return;
     }
-    if (g_hdiLib == NULL) {
+    if (g_hdiClient == NULL) {
         LOG_ERROR("HDI is invalid.");
         HciFreePacket(packet);
         return;
     }
 
-    BtPacket btPacket;
+    HdiPacket btPacket;
     btPacket.size = PacketSize(packet->packet);
     btPacket.data = MEM_MALLOC.alloc(btPacket.size);
     if (btPacket.data == NULL) {
@@ -440,23 +491,23 @@ static void HciTxSendPacket(HciPacket *packet)
     int result;
     switch (packet->type) {
         case H2C_CMD:
-            result = g_hdiLib->hdiSendHciPacket(PACKET_TYPE_CMD, &btPacket);
+            result = HdiClientSendPacket(g_hdiClient, HDI_PACKET_CMD, &btPacket);
             break;
         case H2C_ACLDATA:
-            result = g_hdiLib->hdiSendHciPacket(PACKET_TYPE_ACL, &btPacket);
+            result = HdiClientSendPacket(g_hdiClient, HDI_PACKET_ACL, &btPacket);
             break;
         case H2C_SCODATA:
-            result = g_hdiLib->hdiSendHciPacket(PACKET_TYPE_SCO, &btPacket);
+            result = HdiClientSendPacket(g_hdiClient, HDI_PACKET_SCO, &btPacket);
             break;
         case H2C_ISODATA:
-            result = g_hdiLib->hdiSendHciPacket(PACKET_TYPE_ISO, &btPacket);
+            result = HdiClientSendPacket(g_hdiClient, HDI_PACKET_ISO, &btPacket);
             break;
         default:
-            result = UNKNOWN;
+            result = HDI_STATUS_UNKNOWN;
             break;
     }
 
-    if (result != SUCCESS) {
+    if (result != HDI_STATUS_SUCCESS) {
         LOG_ERROR("Send packet to HDI failed: %{public}d", result);
     } else if (g_transmissionCapture && g_transmissionCallback != NULL) {
         uint8_t type = (packet->type == H2C_CMD) ? TRANSMISSON_TYPE_H2C_CMD : TRANSMISSON_TYPE_H2C_DATA;
@@ -584,15 +635,15 @@ int HCI_InjectReceivedEvent(const uint8_t *data, uint16_t length)
         return BT_OPERATION_FAILED;
     }
 
-    BtPacket packet = {
+    HdiPacket packet = {
         .data = (uint8_t *)data,
         .size = length,
     };
-    HciOnReceivedHciPacket(PACKET_TYPE_EVENT, &packet);
+    HciOnReceivedHciPacket(HDI_PACKET_EVENT, &packet);
     return BT_SUCCESS;
 }
 
-static BtHciCallbacks g_hdiCallacks = {
-    .OnInited = HciOnHDIInited,
-    .OnReceivedHciPacket = HciOnReceivedHciPacket,
+static HdiCallbacks g_hdiCallbacks = {
+    .onInited = HciOnHDIInited,
+    .onPacket = HciOnReceivedHciPacket,
 };

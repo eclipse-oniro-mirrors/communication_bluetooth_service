@@ -13,14 +13,20 @@ services/bluetooth/stack/vendor -> bt_vendor_service
 
 | 测试组 | GN 目标 | 用例数 | 源文件 | 输出目录 |
 | --- | --- | ---: | --- | --- |
-| stack | `//foundation/communication/bluetooth_service/test/unittest/stack:btfw_stack_unit_test` | 344 | `stack_att_52_test.cpp`, `stack_gap_le_5_1_event_parse_test.cpp`, `stack_gap_le_5_1_interact_test.cpp`, `stack_gap_le_5_1_test.cpp`, `stack_gap_le_5_2_test.cpp`, `stack_gap_le_5_3_test.cpp`, `stack_gap_le_5_4_test.cpp`, `stack_gap_le_6_0_interact_test.cpp`, `stack_gap_le_6_0_interact_cs_test.cpp`, `stack_gap_le_6_0_test.cpp`, `stack_gap_le_6_0_cs_test.cpp`, `stack_gap_le_interact_test.cpp`, `stack_gap_le_test.cpp`, `stack_iso_data_plane_test.cpp`, `stack_smp_tool_test.cpp` | `tests/unittest/bluetooth_service/bluetooth_service` |
+| stack 纯逻辑（默认 TDD） | `//foundation/communication/bluetooth_service/test/unittest/stack:btfw_stack_unit_test` | 45 | `stack_gap_le_5_1_event_parse_test.cpp`, `stack_iso_data_plane_test.cpp`, `stack_smp_tool_test.cpp` | `tests/unittest/bluetooth_service/bluetooth_service` |
+| stack 设备交互（手动） | `//foundation/communication/bluetooth_service/test/unittest/stack:btfw_stack_device_test` | 294 | `stack_att_52_test.cpp`, `stack_gap_le_5_1_interact_test.cpp`, `stack_gap_le_5_1_test.cpp`, `stack_gap_le_5_2_test.cpp`, `stack_gap_le_5_3_test.cpp`, `stack_gap_le_5_4_test.cpp`, `stack_gap_le_6_0_interact_test.cpp`, `stack_gap_le_6_0_interact_cs_test.cpp`, `stack_gap_le_6_0_test.cpp`, `stack_gap_le_6_0_cs_test.cpp`, `stack_gap_le_test.cpp` | 同上 |
+| stack 双机 peer（手动） | `//foundation/communication/bluetooth_service/test/unittest/stack:btfw_stack_peer_test` | 128 | `stack_att_52_test.cpp`, `stack_gap_le_5_2_test.cpp`, `stack_gap_le_interact_test.cpp` | 同上 |
 
 说明：
 
 ```text
-包含解析/状态测试和双机交互测试。
-交互用例需要真实控制器，部分用例会停止 bluetooth_service
-并设置 SELinux permissive，只能在专用设备上运行。
+btfw_stack_unit_test 是默认 TDD 目标，只包含 45 个纯逻辑用例。
+btfw_stack_device_test 需要真实控制器。
+btfw_stack_peer_test 自带 main() 和 server/dbaf-server/cs-reflector 模式，
+不能链接 gtest_main，只能在双机环境手动运行。
+
+device/peer 目标不进入 bundle.json 的默认测试清单，
+需要手动指定 target 或使用 device_unittest / peer_unittest 分组。
 ```
 
 ## Vendor 测试

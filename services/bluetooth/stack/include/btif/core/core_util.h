@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef CORE_COMMON_H
-#define CORE_COMMON_H
+#ifndef BTIF_CORE_CORE_UTIL_H
+#define BTIF_CORE_CORE_UTIL_H
 
 #include <string>
 
@@ -33,4 +33,4 @@ public:
 
 void CoreBootstrapNotifyDiscoveryState(bt_discovery_state_t state);
 
-#endif // CORE_COMMON_H
+#endif // BTIF_CORE_CORE_UTIL_H

@@ -1,7 +1,7 @@
 {
   "name": "@ohos/bluetooth_service",
   "version": "3.2.0",
-  "description": "Provides basic Bluetooth and BLE functions for applications",
+  "description": "Provides the Bluetooth protocol stack and vendor service.",
   "homePage": "https://gitee.com/openharmony",
   "license": "Apache License 2.0",
   "repository": "https://gitee.com/openharmony/communication_bluetooth",
@@ -38,58 +38,26 @@
     "name": "bluetooth_service",
     "subsystem": "communication",
     "syscap": [],
-    "features": [
-      "bluetooth_service_avrcp_avsession",
-      "bluetooth_service_a2dp_sink_feature",
-      "bluetooth_service_a2dp_source_feature",
-      "bluetooth_service_avrcp_ct_feature",
-      "bluetooth_service_avrcp_tg_feature",
-      "bluetooth_service_hfp_ag_feature",
-      "bluetooth_service_hfp_hf_feature",
-      "bluetooth_service_hid_host_feature",
-      "bluetooth_service_pan_feature"
-    ],
+    "features": [],
     "adapted_system_type": [
       "standard"
     ],
-    "rom": "4.5MB",
+    "rom": "2.0MB",
     "ram": "7.5MB",
     "deps": {
       "components": [
-        "ability_base",
-        "ability_runtime",
-        "audio_framework",
-        "av_session",
-        "hilog",
-        "hisysevent",
-        "hitrace",
-        "ipc",
-        "samgr",
-        "access_token",
         "bluetooth",
-        "drivers_interface_bluetooth",
-        "eventhandler",
-        "ability_base",
-        "call_manager",
-        "core_service",
-        "hdf_core",
-        "init",
-        "input",
-        "safwk",
-        "common_event_service",
-        "state_registry",
-        "c_utils",
-        "jsoncpp",
-        "image_framework",
-        "googletest",
-        "libuv",
-        "libxml2",
-        "openssl",
+        "hilog",
         "bounds_checking_function",
-        "bundle_framework"
+        "openssl",
+        "c_utils",
+        "drivers_interface_bluetooth",
+        "hdf_core",
+        "ipc",
+        "hitrace",
+        "googletest"
       ],
-      "third_party": [
-      ]
+      "third_party": []
     },
     "build": {
       "group_type": {

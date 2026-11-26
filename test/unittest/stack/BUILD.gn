@@ -29,7 +29,6 @@ config("module_private_config") {
     "$STACK_DIR/platform",
     "$STACK_DIR/platform/include",
     "$PART_DIR/common",
-    "$PART_DIR/hardware/include",
   ]
   defines = [
     "BTFW_LOG_TAG = \"bluetooth_test\"",
@@ -37,12 +36,36 @@ config("module_private_config") {
   ]
 }
 
+# Pure protocol/state tests. These do not need a controller or a peer device
+# and are the only stack tests included in the default TDD group.
 ohos_unittest("btfw_stack_unit_test") {
   module_out_path = module_output_path
 
   sources = [
-    "stack_att_52_test.cpp",
     "stack_gap_le_5_1_event_parse_test.cpp",
+    "stack_iso_data_plane_test.cpp",
+    "stack_smp_tool_test.cpp",
+  ]
+
+  configs = [ ":module_private_config" ]
+
+  deps = [ "$STACK_DIR:btstack" ]
+
+  external_deps = [
+    "bounds_checking_function:libsec_shared",
+    "googletest:gtest",
+    "googletest:gtest_main",
+    "hilog:libhilog",
+  ]
+}
+
+# Controller interaction tests. They need a real controller and are not part
+# of the default TDD group.
+ohos_unittest("btfw_stack_device_test") {
+  module_out_path = module_output_path
+
+  sources = [
+    "stack_att_52_test.cpp",
     "stack_gap_le_5_1_interact_test.cpp",
     "stack_gap_le_5_1_test.cpp",
     "stack_gap_le_5_2_test.cpp",
@@ -52,10 +75,31 @@ ohos_unittest("btfw_stack_unit_test") {
     "stack_gap_le_6_0_interact_cs_test.cpp",
     "stack_gap_le_6_0_test.cpp",
     "stack_gap_le_6_0_cs_test.cpp",
-    "stack_gap_le_interact_test.cpp",
     "stack_gap_le_test.cpp",
-    "stack_iso_data_plane_test.cpp",
-    "stack_smp_tool_test.cpp",
+  ]
+
+  configs = [ ":module_private_config" ]
+
+  deps = [ "$STACK_DIR:btstack" ]
+
+  external_deps = [
+    "bounds_checking_function:libsec_shared",
+    "googletest:gtest",
+    "googletest:gtest_main",
+    "hilog:libhilog",
+  ]
+}
+
+# Dual-device peer tests. stack_gap_le_interact_test.cpp provides its own
+# main() and the server/dbaf-server/cs-reflector peer modes, so gtest_main
+# must not be linked here.
+ohos_unittest("btfw_stack_peer_test") {
+  module_out_path = module_output_path
+
+  sources = [
+    "stack_att_52_test.cpp",
+    "stack_gap_le_5_2_test.cpp",
+    "stack_gap_le_interact_test.cpp",
   ]
 
   configs = [ ":module_private_config" ]
@@ -69,7 +113,19 @@ ohos_unittest("btfw_stack_unit_test") {
   ]
 }
 
+# Default TDD only builds the hermetic pure-logic target.
 group("unittest") {
   testonly = true
   deps = [ ":btfw_stack_unit_test" ]
+}
+
+# Explicit manual groups; they are intentionally not referenced by bundle.json.
+group("device_unittest") {
+  testonly = true
+  deps = [ ":btfw_stack_device_test" ]
+}
+
+group("peer_unittest") {
+  testonly = true
+  deps = [ ":btfw_stack_peer_test" ]
 }

@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef CORE_SDP_DISCOVERY_H
-#define CORE_SDP_DISCOVERY_H
+#ifndef BTIF_CORE_CORE_SDP_DISCOVERY_H
+#define BTIF_CORE_CORE_SDP_DISCOVERY_H
 
 #include <cstdint>
 #include <memory>
@@ -44,4 +44,4 @@ private:
     std::unique_ptr<State> state_;
 };
 
-#endif // CORE_SDP_DISCOVERY_H
+#endif // BTIF_CORE_CORE_SDP_DISCOVERY_H

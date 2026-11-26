@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef CORE_DEVICE_H
-#define CORE_DEVICE_H
+#ifndef BTIF_CORE_CORE_DEVICE_STORE_H
+#define BTIF_CORE_CORE_DEVICE_STORE_H
 
 #include <array>
 #include <cstddef>
@@ -89,4 +89,4 @@ private:
     std::unique_ptr<State> state_;
 };
 
-#endif // CORE_DEVICE_H
+#endif // BTIF_CORE_CORE_DEVICE_STORE_H

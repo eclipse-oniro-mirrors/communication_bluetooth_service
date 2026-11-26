@@ -91,6 +91,7 @@ StackBtmSrc = [
 
 StackGapSrc = [
   "src/gap/gap.c",
+  "src/gap/gap_scan_mode.c",
   "src/gap/gap_br_discover.c",
   "src/gap/gap_br_sec.c",
   "src/gap/gap_le_adv.c",
@@ -140,7 +141,7 @@ StackCsSrc = [
 ]
 
 StackHciSrc = [
-  "src/hci/hdi_wrapper.c",
+  "src/hci/hdi_client.cpp",
   "src/hci/acl/hci_acl.c",
   "src/hci/iso/hci_iso.c",
   "src/hci/hci.c",
@@ -235,6 +236,7 @@ StackBtifSrc = [
   "src/btif/entry/btif_callbacks.cpp",
   "src/btif/entry/btif_dispatch.cpp",
   "src/btif/common/btif_task_scheduler.cpp",
+  "src/btif/common/btif_util.cpp",
   "src/btif/core/core_adapter_controller.cpp",
   "src/btif/core/core_device_store.cpp",
   "src/btif/core/core_discovery_manager.cpp",
@@ -254,6 +256,7 @@ StackBtifSrc = [
   "src/btif/profiles/hid/hid_device.cpp",
   "src/btif/core/core_ble_scan_policy.cpp",
   "src/btif/core/core_ble_scanner.cpp",
+  "src/btif/core/core_br_scanner.cpp",
   "src/btif/profiles/ble/ble_advertiser.cpp",
   "src/btif/profiles/pan/pan.cpp",
   "src/btif/profiles/sdp/sdp.cpp",
@@ -279,7 +282,6 @@ config("btstack_config") {
     "platform",
     "platform/include",
     "$PART_DIR/common",
-    "$PART_DIR/hardware/include",
   ]
 
   cflags = [
@@ -336,12 +338,10 @@ ohos_shared_library("btstack") {
     "-Wl,-u,btif_sock_cleanup",
   ]
 
-  deps = [
-    "$PART_DIR/external:btdummy",
-    "$PART_DIR/hardware:bluetooth_hdi_adapter",
-  ]
+  deps = []
 
   external_deps = [
+    "bluetooth:bluetooth_hdi_adapter",
     "bluetooth:btcommon",
     "bluetooth:stack_interface",
     "hilog:libhilog",
