@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef CORE_RUNTIME_H
-#define CORE_RUNTIME_H
+#ifndef BTIF_CORE_CORE_RUNTIME_H
+#define BTIF_CORE_CORE_RUNTIME_H
 
 #include "btif/core/core_ble_scanner.h"
 #include "btif/core/core_adapter_controller.h"
@@ -63,4 +63,4 @@ private:
 } // namespace btif
 } // namespace bluetooth
 
-#endif // CORE_RUNTIME_H
+#endif // BTIF_CORE_CORE_RUNTIME_H

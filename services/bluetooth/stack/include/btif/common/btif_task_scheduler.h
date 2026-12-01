@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef BTIF_COMMON_BTIF_ASYNC_TASK_H
-#define BTIF_COMMON_BTIF_ASYNC_TASK_H
+#ifndef BTIF_COMMON_BTIF_TASK_SCHEDULER_H
+#define BTIF_COMMON_BTIF_TASK_SCHEDULER_H
 
 #include <functional>
 #include <string>
@@ -46,4 +46,4 @@ public:
 } // namespace btif
 } // namespace bluetooth
 
-#endif // BTIF_COMMON_BTIF_ASYNC_TASK_H
+#endif // BTIF_COMMON_BTIF_TASK_SCHEDULER_H

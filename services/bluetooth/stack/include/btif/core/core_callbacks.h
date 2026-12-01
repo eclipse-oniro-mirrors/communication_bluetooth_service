@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef CORE_CALLBACKS_H
-#define CORE_CALLBACKS_H
+#ifndef BTIF_CORE_CORE_CALLBACKS_H
+#define BTIF_CORE_CORE_CALLBACKS_H
 
 #include <memory>
 
@@ -72,4 +72,4 @@ struct CoreCallbacks {
     void (*pinRequest)(RawAddress *address, bt_bdname_t *name, uint32_t cod, bool min16Digit);
 };
 
-#endif // CORE_CALLBACKS_H
+#endif // BTIF_CORE_CORE_CALLBACKS_H

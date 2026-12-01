@@ -14,7 +14,9 @@
  */
 
 #include "platform/include/semaphore.h"
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/eventfd.h>
@@ -80,6 +82,42 @@ void SemaphoreWait(const Semaphore *sem)
 
     eventfd_t val;
     eventfd_read(sem->fd, &val);
+}
+
+int32_t SemaphoreWaitTimeout(const Semaphore *sem, uint32_t timeoutMs)
+{
+    if (sem == NULL) {
+        return -1;
+    }
+
+    struct pollfd pollFd = {
+        .fd = sem->fd,
+        .events = POLLIN,
+        .revents = 0,
+    };
+    int result = 0;
+    do {
+        result = poll(&pollFd, 1, (timeoutMs > INT32_MAX) ? INT32_MAX : (int)timeoutMs);
+    } while (result < 0 && errno == EINTR);
+    if (result <= 0) {
+        return -1;
+    }
+
+    /* Non-blocking read: a rival waiter may consume the count after poll(). */
+    MutexLock(sem->mutex);
+    int flags = fcntl(sem->fd, F_GETFL);
+    if (flags == -1 || fcntl(sem->fd, F_SETFL, flags | EFD_NONBLOCK) == -1) {
+        MutexUnlock(sem->mutex);
+        return -1;
+    }
+
+    eventfd_t val;
+    int readResult = eventfd_read(sem->fd, &val);
+    if (fcntl(sem->fd, F_SETFL, flags) == -1) {
+        readResult = -1;
+    }
+    MutexUnlock(sem->mutex);
+    return (readResult == 0) ? 0 : -1;
 }
 
 int32_t SemaphoreTryWait(Semaphore *sem)

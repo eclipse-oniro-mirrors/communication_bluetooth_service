@@ -13,33 +13,32 @@
  * limitations under the License.
  */
 
-#ifndef CORE_BLE_SCANNER_H
-#define CORE_BLE_SCANNER_H
+#ifndef BTIF_CORE_CORE_BLE_SCANNER_H
+#define BTIF_CORE_CORE_BLE_SCANNER_H
 
 #include <cstdint>
 #include <memory>
-#include <string>
 
 #include "hardware/ble_scanner.h"
 #include "types/raw_address.h"
 
-using BtifBleDiscoveryCallback = void (*)(const RawAddress &address, const std::string &name, int8_t rssi);
-
 enum class BtifBleScanCaller : uint8_t {
     GATT = 1,
-    DISCOVERY = 1 << 1,
-    FRAMEWORK = 1 << 1 << 1,
+    // Bit 1 is reserved for the removed discovery caller.
+    FRAMEWORK = 0x04,
 };
 
 BleScannerInterface *BtifGetBleScannerInstance();
-void BtifStartBleDiscovery(BtifBleDiscoveryCallback callback);
-void BtifStopBleDiscovery();
 void BtifSetBleScanCallerActive(BtifBleScanCaller caller, bool active);
 void BtifBleScanRecover();
 
 // GATT owns the callback registration; core scanner consumes the active
 // provider without depending on the profiles/gatt header.
 const btgatt_scanner_callbacks_t *BtifGetGattScannerCallbacks();
+// Acquire a callback table lease before invoking a scanner callback. Cleanup
+// waits for all leases to be released before returning.
+const btgatt_scanner_callbacks_t *BtifAcquireGattScannerCallbacks();
+void BtifReleaseGattScannerCallbacks();
 
 
 class CoreBleScanner final {
@@ -52,8 +51,6 @@ public:
     State &GetState();
 
     BleScannerInterface *GetInterface();
-    void StartDiscovery(BtifBleDiscoveryCallback callback);
-    void StopDiscovery();
     void SetCallerActive(BtifBleScanCaller caller, bool active);
     void Recover();
 
@@ -63,4 +60,4 @@ private:
     std::unique_ptr<State> state_;
 };
 
-#endif // CORE_BLE_SCANNER_H
+#endif // BTIF_CORE_CORE_BLE_SCANNER_H

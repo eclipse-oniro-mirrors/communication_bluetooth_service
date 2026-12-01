@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "btif/common/btif_constants.h"
+#include "btif/common/btif_util.h"
 #include "btstack.h"
 #include "include/sdp.h"
 #include "btif/profiles/profile_interfaces.h"
@@ -127,7 +128,7 @@ void OnSdpSearchAttribute(const BtAddr *addr, const SdpService *serviceArray, ui
     }
 
     HILOGI("SDP search complete addr=%{public}s services=%{public}d status=%{public}d",
-        searchContext->address.ToString().c_str(), serviceNum, status);
+        bluetooth::btif::GetEncryptAddrCStr(searchContext->address.ToString()), serviceNum, status);
     if (SdpCallbacks::Get() != nullptr && SdpCallbacks::Get()->sdp_search_cb != nullptr) {
         SdpCallbacks::Get()->sdp_search_cb(status, searchContext->address, searchContext->uuid,
             static_cast<int>(records.size()), records.data());
@@ -179,12 +180,12 @@ bt_status_t BtifSdpSdpSearch(RawAddress *bdAddr, const bluetooth::Uuid &uuid)
         OnSdpSearchAttribute);
     if (result != BT_SUCCESS) {
         HILOGE("SDP search request failed addr=%{public}s result=%{public}d",
-            bdAddr->ToString().c_str(), result);
+            bluetooth::btif::GetEncryptAddrCStr(bdAddr->ToString()), result);
         return BT_STATUS_FAIL;
     }
     (void)context.release();
     HILOGI("SDP search request sent addr=%{public}s uuid=%{public}s",
-        bdAddr->ToString().c_str(), uuid.ToString().c_str());
+        bluetooth::btif::GetEncryptAddrCStr(bdAddr->ToString()), uuid.ToString().c_str());
     return BT_STATUS_SUCCESS;
 }
 

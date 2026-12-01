@@ -266,6 +266,11 @@ int HCI_LeSetScanParameters(const HciLeSetScanParametersParam *param)
     if (param == NULL) {
         return BT_BAD_PARAM;
     }
+    if (param->leScanType > LE_SCAN_TYPE_MAX || param->leScanInterval < LE_SCAN_INTERVAL_MIN ||
+        param->leScanInterval > LE_SCAN_INTERVAL_MAX || param->leScanWindow < LE_SCAN_WINDOW_MIN ||
+        param->leScanWindow > LE_SCAN_WINDOW_MAX || param->leScanWindow > param->leScanInterval) {
+        return BT_BAD_PARAM;
+    }
 
     HciCmd *cmd = HciAllocCmd(HCI_LE_SET_SCAN_PARAMETERS, (void *)param, sizeof(HciLeSetScanParametersParam));
     if (cmd == NULL) {

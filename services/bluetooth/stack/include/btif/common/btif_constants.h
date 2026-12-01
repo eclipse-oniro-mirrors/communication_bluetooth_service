@@ -22,13 +22,22 @@
 namespace bluetooth {
 namespace btif {
 
-inline constexpr uint32_t kInquiryLength = 0x08;
+inline constexpr uint32_t kInquiryLength = 10;
 inline constexpr uint32_t kScanDutyDenominator = 2;
-inline constexpr uint32_t kBleDiscoveryDedupMs = 1000;
+inline constexpr uint32_t kLeScanIntervalMin = 0x0004;
+inline constexpr uint32_t kLeScanIntervalMax = 0x4000;
+inline constexpr uint32_t kLeScanWindowMin = 0x0004;
+inline constexpr uint32_t kLeScanWindowMax = 0x4000;
 inline constexpr uint32_t kBleScanStageTimeoutMs = 12000;
 inline constexpr uint8_t kBrSecurityMode = 1;
 inline constexpr uint8_t kBrIoCapability = 1;
 inline constexpr uint8_t kBrAuthReq = 1;
+inline constexpr uint8_t kLeIoCapability = 1;
+inline constexpr uint8_t kLeAuthReq = 0x0D;
+inline constexpr uint8_t kLeMaxEncKeySize = 16;
+inline constexpr uint8_t kLeInitKeyDis = 0x03;
+inline constexpr uint8_t kLeRespKeyDis = 0x03;
+inline constexpr uint32_t kPairingDiscoveryTimeoutMs = 30000;
 inline constexpr char kBtsnoopFilePath[] = "/data/log/bt/btsnoop_hci.log";
 inline constexpr uint32_t kBtsnoopMaxMb = 10;
 inline constexpr uint16_t kSdpAttributeRangeEnd = 0xFFFF;

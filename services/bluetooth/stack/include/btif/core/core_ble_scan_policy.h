@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef CORE_BLE_SCAN_POLICY_H
-#define CORE_BLE_SCAN_POLICY_H
+#ifndef BTIF_CORE_CORE_BLE_SCAN_POLICY_H
+#define BTIF_CORE_CORE_BLE_SCAN_POLICY_H
 
 #include <cstdint>
 
@@ -23,14 +23,14 @@ namespace btif {
 
 // Pure caller and parameter aggregation for the BLE scanner. The scanner owns
 // locking and GAP calls; this class only decides whether scanning is needed and
-// how the GATT and discovery callers combine their parameters.
+// which GATT parameters the active callers use.
 class CoreBleScanPolicy {
 public:
     enum class Caller : uint8_t {
         NONE = 0,
         GATT = 1,
-        DISCOVERY = 1 << 1,
-        FRAMEWORK = 1 << 1 << 1,
+        // Bit 1 is reserved for the removed discovery caller.
+        FRAMEWORK = 0x04,
     };
 
     struct Param {
@@ -54,7 +54,6 @@ public:
     bool NeedScan() const;
     uint8_t GetCallerMask() const;
     void SetGattParam(const Param &param);
-    void SetDiscoveryParam(const Param &param);
     OptimalParam GetOptimalParam() const;
 
 private:
@@ -62,10 +61,9 @@ private:
     uint16_t noCallerWindow_;
     uint8_t callers_ = 0;
     Param gatt_;
-    Param discovery_;
 };
 
 } // namespace btif
 } // namespace bluetooth
 
-#endif // CORE_BLE_SCAN_POLICY_H
+#endif // BTIF_CORE_CORE_BLE_SCAN_POLICY_H

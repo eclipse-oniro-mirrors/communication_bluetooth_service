@@ -24,7 +24,6 @@ CoreBleScanPolicy::CoreBleScanPolicy(uint16_t defaultInterval, uint16_t defaultW
     : defaultInterval_(defaultInterval), noCallerWindow_(noCallerWindow)
 {
     gatt_ = { defaultInterval, defaultWindow, true, true };
-    discovery_ = { defaultInterval, defaultWindow, false, true };
 }
 
 void CoreBleScanPolicy::AddCaller(Caller caller)
@@ -57,37 +56,15 @@ void CoreBleScanPolicy::SetGattParam(const Param &param)
     gatt_ = param;
 }
 
-void CoreBleScanPolicy::SetDiscoveryParam(const Param &param)
-{
-    discovery_ = param;
-}
-
 CoreBleScanPolicy::OptimalParam CoreBleScanPolicy::GetOptimalParam() const
 {
-    uint16_t interval = defaultInterval_;
-    uint16_t window = 0;
-    bool filterDuplicates = true;
-    bool hasParam = false;
-
-    if ((HasCaller(Caller::GATT) || HasCaller(Caller::FRAMEWORK)) && gatt_.valid) {
-        interval = std::min(interval, gatt_.interval);
-        window = std::max(window, gatt_.window);
-        filterDuplicates = filterDuplicates && gatt_.filterDuplicates;
-        hasParam = true;
-    }
-    if (HasCaller(Caller::DISCOVERY)) {
-        interval = std::min(interval, discovery_.interval);
-        window = std::max(window, discovery_.window);
-        filterDuplicates = filterDuplicates && discovery_.filterDuplicates;
-        hasParam = true;
-    }
-    if (!hasParam) {
+    bool hasGatt = (HasCaller(Caller::GATT) || HasCaller(Caller::FRAMEWORK)) && gatt_.valid;
+    if (!hasGatt) {
         return { defaultInterval_, noCallerWindow_, true };
     }
-    if (window > interval) {
-        window = interval;
-    }
-    return { interval, window, filterDuplicates };
+
+    uint16_t window = std::min(gatt_.window, gatt_.interval);
+    return { gatt_.interval, window, gatt_.filterDuplicates };
 }
 
 } // namespace btif

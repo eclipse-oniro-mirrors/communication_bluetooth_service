@@ -1,50 +1,68 @@
-# 调试与日志定位
+# 协议栈调试与日志定位
 
 ## 一、hilog 日志
 
-- 本仓全层（server/ipc/service/stack/hardware）统一日志域 `LOG_DOMAIN 0xD000102`、默认 tag `"Bluetooth"`（`services/bluetooth/common/log.h`，stack 的 C 代码同源 include `log.h`）。
-- 日志格式自带 `[文件(函数:行号)]` 前缀（`HILOGD/I/W/E/F` 宏），可直接按文件名/函数名过滤：
+- 协议栈使用 `services/bluetooth/common/log.h` 中的日志宏，日志域为 `0xD000102`，默认 tag 为 `"Bluetooth"`；HDI 适配日志由 `bluetooth` 仓的 HDI 库输出。
+- 日志格式带文件、函数和行号，可直接按文件或函数过滤：
 
 ```bash
-hilog | grep "Bluetooth"              # 按 tag 过滤本仓日志
-hilog | grep "bluetooth_host_server"  # 按文件定位（server 层）
-hilog | grep "hci.c"                  # 按文件定位（协议栈 HCI 层）
-hilog | grep "EnableBt"               # 按函数名定位
+hilog | grep "Bluetooth"
+hilog | grep "hci.c"
+hilog | grep "btm_acl.c"
+hilog | grep "gap_le_scan.c"
 ```
 
-- 地址在日志中已匿名化（`GET_ENCRYPT_ADDR` / `GET_ENCRYPT_GATT_ADDR` / `GET_ENCRYPT_AVRCP_ADDR`），对照设备时使用加密串而非明文。
+- 蓝牙地址不能明文输出；协议栈侧如需打印地址，使用 `bluetooth` 仓提供的匿名化宏。
 
-## 二、HCI / btsnoop 日志
+## 二、HCI 与 btsnoop
 
-- btsnoop 由 `bt_config.xml` 的 `OutputSetting` 节控制，`AdapterManager::OutputSetting()` 在启动时下发给协议栈（`BTM_SetSnoopFilePath` / `BTM_EnableSnoopFileOutput`）：
+- HCI 命令和事件在 `services/bluetooth/stack/src/hci/` 编解码：
 
-| 配置项 | 默认值 | 说明 |
-| --- | --- | --- |
-| `BtsnoopOutput` | true | btsnoop 抓包开关 |
-| `BtsnoopOutputPath` | /data/bluetooth/log/snoop.log | 抓包落盘路径 |
-| `HciLogOutput` | false | HCI 内部日志输出（`BTM_EnableHciLogOutput`） |
-| `Desensitization` | false | 输出脱敏 |
-| `BtOutputMaxSize` | 0x64 | 输出文件大小上限 |
-
-- 判读原则（第一判据）：
-  - 有请求无响应 → 问题在响应方（接收端）；
-  - 请求未发出 → 问题在发起方（发送端）；
-  - 响应带异常码 → 按 HCI 异常码表直接定位拒因（`stack/src/hci/hci_error.h`、`hci_def_status_params_cmd.h`）；
-  - 本机 hilog 仅作辅助验证，不作为定责依据。
-
-## 三、系统状态 dump（hidumper）
-
-- SA 1130 注册了 dump 能力（`server/src/bluetooth_host_dumper.cpp`）：
-
-```bash
-hidumper -s 1130 -a '-h'    # 显示支持的 dump 选项
-hidumper -s 1130 -a '-br'   # 显示 BR/BLE 开关状态
+```text
+src/hci/cmd/        HCI 命令
+src/hci/evt/        HCI 事件
+src/hci/acl/        ACL 数据
+src/hci/iso/        ISO 数据
 ```
 
-- 适用：快速确认服务存活与开关状态；更细的状态需结合 hilog / btsnoop。
+- btsnoop 的开关和落盘路径由 `bluetooth` 仓的服务层配置后下发给协议栈，协议栈入口为：
 
-## 四、补充说明
+```text
+BTM_SetSnoopFilePath
+BTM_EnableSnoopFileOutput
+```
 
-- 本仓无 CLI 调试工具（bluetoothTool 在 bluetooth 仓）；应用侧验证用 `test/example/bluetoothtest`（见 `APITEST_UT.md`）。
-- 启动失败排查：`bluetooth_service.cfg` 中的进程约束（uid `bluetooth`、CAP_NET_ADMIN、SELinux `u:r:bluetooth_service:s0`）与 `OnStart/Init/Publish failed` 日志。
-- 单元测试 / fuzz 调试见 `test.md`。
+- 判读原则：
+  - 有请求无响应：优先检查响应方或 HCI 传输；
+  - 请求未发出：检查发起方状态机和 HCI 发送路径；
+  - 响应带异常码：按 `stack/src/hci/` 中的错误码和 HCI 规范定位；
+  - hilog 只作辅助，最终以 HCI 抓包和控制器返回为准。
+
+## 三、协议栈常见定位点
+
+| 现象 | 优先检查 |
+| --- | --- |
+| HCI 命令超时 | `src/hci/`、`src/hci/hdi_client.cpp`（动态库加载与符号绑定结果） |
+| 控制器事件未处理 | `src/hci/evt/` |
+| ACL 连接失败 | `src/btm/btm_acl.c`、`src/hci/acl/hci_acl.c` |
+| BLE 扫描/广播异常 | `src/gap/gap_le_scan.c`、`gap_le_adv.c` |
+| ATT/GATT 异常 | `src/att/att_*.c`、`src/btif/profiles/gatt/` |
+| L2CAP 通道异常 | `src/l2cap/` |
+| ISO/LE Audio 异常 | `src/iso/`、`src/hci/iso/hci_iso.c` |
+
+## 四、服务侧状态
+
+本仓不再包含 SA 1130、server/service/ipc 和 `bluetooth_service.cfg`。以下调试属于 `bluetooth` 仓：
+
+```text
+hidumper -s 1130 -a '-h'
+hidumper -s 1130 -a '-br'
+bluetooth_service.cfg
+bt_config.xml
+```
+
+协议栈启动失败时，先确认 `bluetooth` 仓的 server 是否完成 HDI 初始化和 `btstack` 的 `get_bt_interface()` 调用，再检查本仓 HCI 日志。
+
+## 五、测试调试
+
+单元测试和测试目标说明见 `test.md`。交互测试需要真实控制器，部分用例需要双机环境，不建议在普通 TDD 批跑中执行。

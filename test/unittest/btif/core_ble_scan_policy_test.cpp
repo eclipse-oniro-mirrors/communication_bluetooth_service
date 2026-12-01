@@ -47,26 +47,15 @@ HWTEST_F(CoreBleScanPolicyTest, CoreBleScanPolicy_GattOnly_002, TestSize.Level1)
     EXPECT_TRUE(param.filterDuplicates);
 }
 
-HWTEST_F(CoreBleScanPolicyTest, CoreBleScanPolicy_DiscoveryOnly_003, TestSize.Level1)
-{
-    policy_.AddCaller(CoreBleScanPolicy::Caller::DISCOVERY);
-    policy_.SetDiscoveryParam({ 0x0300, 0x0180, false, true });
-    auto param = policy_.GetOptimalParam();
-    EXPECT_EQ(param.interval, 0x0300);
-    EXPECT_EQ(param.window, 0x0180);
-    EXPECT_FALSE(param.filterDuplicates);
-}
-
-HWTEST_F(CoreBleScanPolicyTest, CoreBleScanPolicy_CombineCallers_004, TestSize.Level1)
+HWTEST_F(CoreBleScanPolicyTest, CoreBleScanPolicy_GattAndFramework_004, TestSize.Level1)
 {
     policy_.AddCaller(CoreBleScanPolicy::Caller::GATT);
-    policy_.AddCaller(CoreBleScanPolicy::Caller::DISCOVERY);
+    policy_.AddCaller(CoreBleScanPolicy::Caller::FRAMEWORK);
     policy_.SetGattParam({ 0x0400, 0x0200, true, true });
-    policy_.SetDiscoveryParam({ 0x0300, 0x0280, false, true });
     auto param = policy_.GetOptimalParam();
-    EXPECT_EQ(param.interval, 0x0300);
-    EXPECT_EQ(param.window, 0x0280);
-    EXPECT_FALSE(param.filterDuplicates);
+    EXPECT_EQ(param.interval, 0x0400);
+    EXPECT_EQ(param.window, 0x0200);
+    EXPECT_TRUE(param.filterDuplicates);
 }
 
 HWTEST_F(CoreBleScanPolicyTest, CoreBleScanPolicy_FrameworkUsesGattParam_005, TestSize.Level1)
@@ -79,14 +68,14 @@ HWTEST_F(CoreBleScanPolicyTest, CoreBleScanPolicy_FrameworkUsesGattParam_005, Te
     EXPECT_FALSE(param.filterDuplicates);
 }
 
-HWTEST_F(CoreBleScanPolicyTest, CoreBleScanPolicy_RemoveOneCaller_006, TestSize.Level1)
+HWTEST_F(CoreBleScanPolicyTest, CoreBleScanPolicy_RemoveCaller_006, TestSize.Level1)
 {
     policy_.AddCaller(CoreBleScanPolicy::Caller::GATT);
-    policy_.AddCaller(CoreBleScanPolicy::Caller::DISCOVERY);
-    policy_.RemoveCaller(CoreBleScanPolicy::Caller::DISCOVERY);
+    policy_.AddCaller(CoreBleScanPolicy::Caller::FRAMEWORK);
+    policy_.RemoveCaller(CoreBleScanPolicy::Caller::FRAMEWORK);
     EXPECT_TRUE(policy_.NeedScan());
     EXPECT_TRUE(policy_.HasCaller(CoreBleScanPolicy::Caller::GATT));
-    EXPECT_FALSE(policy_.HasCaller(CoreBleScanPolicy::Caller::DISCOVERY));
+    EXPECT_FALSE(policy_.HasCaller(CoreBleScanPolicy::Caller::FRAMEWORK));
     policy_.RemoveCaller(CoreBleScanPolicy::Caller::GATT);
     EXPECT_FALSE(policy_.NeedScan());
 }

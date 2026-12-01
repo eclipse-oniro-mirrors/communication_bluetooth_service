@@ -35,6 +35,7 @@ extern "C" {
 #define GAP_ERR_NOT_SUPPORT BT_NOT_SUPPORT         /// GAP error code not support
 
 #define GAP_STATUS_SUCCESS 0x00  /// GAP success status
+#define GAP_STATUS_SUPERSEDED 0xFE /// GAP request replaced by a newer request
 #define GAP_STATUS_FAILED 0xFF   /// GAP internal error status
 
 #define GAP_NOT_ACCEPT 0  /// reject

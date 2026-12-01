@@ -15,11 +15,31 @@
 
 #include <gtest/gtest.h>
 
+#include "platform/include/alarm.h"
 #include "btif/core/core_discovery_manager.h"
 #include "btif/core/core_discovery_state_machine.h"
 
 using namespace testing::ext;
 using namespace bluetooth::btif;
+
+class AlarmTestEnvironment : public testing::Environment {
+public:
+    void SetUp() override
+    {
+        EXPECT_EQ(AlarmModuleInit(), 0);
+    }
+
+    void TearDown() override
+    {
+        // The test binary is a short-lived process. Release the pairing alarm
+        // object, but leave the process-wide Alarm module alive: other static
+        // alarm owners are destroyed after this environment teardown.
+        CoreDiscoveryManager::SetPairingMode(false);
+    }
+};
+
+static testing::Environment *const g_alarmEnvironment =
+    testing::AddGlobalTestEnvironment(new AlarmTestEnvironment());
 
 class CoreDiscoveryStateMachineTest : public testing::Test {};
 

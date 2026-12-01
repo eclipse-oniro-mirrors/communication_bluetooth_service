@@ -35,6 +35,26 @@ bool WaitFor(const std::function<bool()> &predicate, std::mutex &mutex, std::con
     std::unique_lock<std::mutex> lock(mutex);
     return condition.wait_for(lock, WAIT_TIMEOUT, predicate);
 }
+
+class BlockerReleaseGuard {
+public:
+    BlockerReleaseGuard(std::mutex &mutex, std::condition_variable &condition, bool &release)
+        : mutex_(mutex), condition_(condition), release_(release)
+    {
+    }
+
+    ~BlockerReleaseGuard()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        release_ = true;
+        condition_.notify_all();
+    }
+
+private:
+    std::mutex &mutex_;
+    std::condition_variable &condition_;
+    bool &release_;
+};
 }
 
 class TaskSchedulerLifecycleTest : public testing::Test {};
@@ -46,6 +66,7 @@ HWTEST_F(TaskSchedulerLifecycleTest, TaskSchedulerLifecycle_QueueFullFifo_001, T
     bool blockerStarted = false;
     bool releaseBlocker = false;
     std::atomic<int> executed = 0;
+    BlockerReleaseGuard releaseGuard(mutex, condition, releaseBlocker);
 
     ASSERT_TRUE(TaskScheduler::Post(BtifTaskLane::CONTROL, [&]() {
         std::unique_lock<std::mutex> lock(mutex);
@@ -80,6 +101,7 @@ HWTEST_F(TaskSchedulerLifecycleTest, TaskSchedulerLifecycle_DropOldest_002, Test
     std::atomic<int> executed = 0;
     std::atomic<bool> oldestExecuted = false;
     std::atomic<int> lastExecuted = -1;
+    BlockerReleaseGuard releaseGuard(mutex, condition, releaseBlocker);
 
     ASSERT_TRUE(TaskScheduler::Post(BtifTaskLane::CONTROL, [&]() {
         std::unique_lock<std::mutex> lock(mutex);

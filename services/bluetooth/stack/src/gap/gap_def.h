@@ -167,6 +167,17 @@ typedef struct {
     void *context;
     GapDiscoverModeInfo discoverMode;
     GapConnectableModeInfo connectableMode;
+    uint8_t hasPending;
+    Alarm *pendingAlarm;
+    Alarm *activeWatchdog;
+    uint32_t nextGeneration;
+    uint32_t activeGeneration;
+    uint32_t pendingGeneration;
+    uint8_t pendingRetryCount;
+    GapDiscoverModeInfo pendingDiscoverMode;
+    GapConnectableModeInfo pendingConnectableMode;
+    GapSetScanModeResultCallback pendingCallback;
+    void *pendingContext;
 } ScanModeBlock;
 
 typedef struct {

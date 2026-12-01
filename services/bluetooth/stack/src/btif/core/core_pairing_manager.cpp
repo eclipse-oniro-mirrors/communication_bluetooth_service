@@ -19,11 +19,15 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <condition_variable>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -32,6 +36,7 @@
 #include "alarm.h"
 #include "btif/common/btif_constants.h"
 #include "btif/common/btif_task_scheduler.h"
+#include "btif/common/btif_util.h"
 #include "btif/core/core_callbacks.h"
 #include "btif/core/core_device_store.h"
 #include "btif/core/core_discovery_manager.h"
@@ -47,12 +52,9 @@
 
 namespace {
 
-struct BondKeyInfo {
-    std::array<uint8_t, GAP_LINKKEY_SIZE> linkKey = {};
-    uint8_t keyType = 0;
-};
-
 constexpr uint64_t BTIF_LE_CONNECT_TIMEOUT_MS = 8000;
+constexpr uint64_t K_BR_AUTH_DELAY_MS = bluetooth::btif::kLeConnectStartDelayUs / 1000;
+constexpr uint32_t K_CALLBACK_CLEANUP_WAIT_MS = 2000;
 
 struct AlarmDeleter {
     void operator()(Alarm *alarm) const
@@ -64,20 +66,35 @@ struct AlarmDeleter {
     }
 };
 
-using AlarmPtr = std::unique_ptr<Alarm, AlarmDeleter>;
+using AlarmPtr = std::shared_ptr<Alarm>;
+
+AlarmPtr MakeAlarm(const char *name)
+{
+    return AlarmPtr(AlarmCreate(name, false), AlarmDeleter());
+}
 
 struct LeConnectWatchdog {
     RawAddress address;
     AlarmPtr alarm;
 };
 
+
 }  // namespace
 
 struct CorePairingManager::State {
     std::mutex bondMutex;
+    std::mutex peerIoMutex;
+    // Serializes GAP callback-table registration and cleanup. The GAP
+    // deregister calls are the barrier against new callback registrations.
+    std::mutex callbackMutex;
+    std::atomic<bool> callbacksAllowed{false};
+    std::atomic<int> callbacksInFlight{0};
+    std::mutex callbackWaitMutex;
+    std::condition_variable callbackDone;
     std::map<std::string, BondKeyInfo> bondKeys;
     std::set<std::string> pairedAddresses;
     std::map<std::string, bt_bond_state_t> bondStates;
+    std::map<std::string, PeerIoInfo> peerIoCapabilities;
     bool authCallbackRegistered = false;
     bool bondStoreLoaded = false;
     bool pairedStoreLoaded = false;
@@ -88,9 +105,61 @@ struct CorePairingManager::State {
     std::set<std::string> brAddresses;
     std::set<std::string> pendingLePairs;
     std::set<std::string> leAclConnected;
-    std::map<std::string, std::unique_ptr<LeConnectWatchdog>> leWatchdogs;
+    std::map<std::string, std::shared_ptr<LeConnectWatchdog>> leWatchdogs;
     std::map<std::string, std::string> removedNames;
+    std::mutex brAuthMutex;
+    AlarmPtr brAuthAlarm;
+    RawAddress pendingBrAuthAddress;
+    bool hasPendingBrAuth = false;
 };
+
+namespace {
+
+// Keeps a GAP callback alive until Cleanup() has observed it. Cleanup first
+// clears callbacksAllowed, then waits for callbacksInFlight to reach zero.
+class PairingCallbackGuard {
+public:
+    PairingCallbackGuard()
+    {
+        auto &state = ::CorePairingManager::GetInstance().GetState();
+        if (!state.callbacksAllowed.load(std::memory_order_acquire)) {
+            return;
+        }
+        state.callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
+        // Close the race where Cleanup flips the flag between the first load
+        // and the increment.
+        if (!state.callbacksAllowed.load(std::memory_order_acquire)) {
+            Release();
+            return;
+        }
+        entered_ = true;
+    }
+
+    ~PairingCallbackGuard()
+    {
+        if (entered_) {
+            Release();
+        }
+    }
+
+    explicit operator bool() const
+    {
+        return entered_;
+    }
+
+private:
+    void Release()
+    {
+        auto &state = ::CorePairingManager::GetInstance().GetState();
+        if (state.callbacksInFlight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            state.callbackDone.notify_all();
+        }
+    }
+
+    bool entered_ = false;
+};
+
+} // namespace
 
 CorePairingManager::CorePairingManager() : state_(std::make_unique<State>())
 {
@@ -109,16 +178,14 @@ CorePairingManager::State &CorePairingManager::GetState()
     return *state_;
 }
 
-namespace {
-
-bool IsLeAddress(const std::string &key)
+bool CorePairingManager::IsLeAddress(const std::string &key)
 {
     std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
     return ::CorePairingManager::GetInstance().GetState().leAddresses.find(key) !=
            ::CorePairingManager::GetInstance().GetState().leAddresses.end();
 }
 
-void RememberTransport(const RawAddress &address, bool le, uint8_t addressType = 0)
+void CorePairingManager::RememberTransport(const RawAddress &address, bool le, uint8_t addressType)
 {
     std::string key = CoreUtil::AddressKey(address);
     std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
@@ -135,7 +202,7 @@ void RememberTransport(const RawAddress &address, bool le, uint8_t addressType =
     ::CorePairingManager::GetInstance().GetState().leAddressTypes.erase(key);
 }
 
-uint8_t GetLeAddressType(const std::string &key)
+uint8_t CorePairingManager::GetLeAddressType(const std::string &key)
 {
     std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
     auto iter = ::CorePairingManager::GetInstance().GetState().leAddressTypes.find(key);
@@ -145,14 +212,14 @@ uint8_t GetLeAddressType(const std::string &key)
     return iter->second;
 }
 
-BtAddr ToLeBtAddr(const RawAddress &address, const std::string &key)
+BtAddr CorePairingManager::ToLeBtAddr(const RawAddress &address, const std::string &key)
 {
     BtAddr result = CoreUtil::ToBtAddr(address);
     result.type = GetLeAddressType(key);
     return result;
 }
 
-void LoadPairedStore()
+void CorePairingManager::LoadPairedStore()
 {
     if (::CorePairingManager::GetInstance().GetState().pairedStoreLoaded) {
         return;
@@ -172,7 +239,8 @@ void LoadPairedStore()
     HILOGI("paired address store loaded count=%{public}d", count);
 }
 
-void UpdatePairedRecords(std::vector<bluetooth::btif::DeviceStoreRecord> &records, const std::set<std::string> &paired)
+void CorePairingManager::UpdatePairedRecords(
+    std::vector<bluetooth::btif::DeviceStoreRecord> &records, const std::set<std::string> &paired)
 {
     std::set<std::string> existing;
     for (auto &record : records) {
@@ -193,7 +261,7 @@ void UpdatePairedRecords(std::vector<bluetooth::btif::DeviceStoreRecord> &record
     }
 }
 
-void SavePairedStore()
+void CorePairingManager::SavePairedStore()
 {
     std::set<std::string> paired;
     {
@@ -206,7 +274,7 @@ void SavePairedStore()
     });
 }
 
-void RememberPairedAddress(const RawAddress &address)
+void CorePairingManager::RememberPairedAddress(const RawAddress &address)
 {
     LoadPairedStore();
     bool changed = false;
@@ -221,7 +289,7 @@ void RememberPairedAddress(const RawAddress &address)
     SavePairedStore();
 }
 
-void RemovePairedAddress(const RawAddress &address)
+void CorePairingManager::RemovePairedAddress(const RawAddress &address)
 {
     LoadPairedStore();
     bool changed = false;
@@ -235,7 +303,7 @@ void RemovePairedAddress(const RawAddress &address)
     }
 }
 
-void LoadBondStore()
+void CorePairingManager::LoadBondStore()
 {
     if (::CorePairingManager::GetInstance().GetState().bondStoreLoaded) {
         return;
@@ -261,7 +329,7 @@ void LoadBondStore()
     HILOGI("bond store loaded count=%{public}d source=unified", count);
 }
 
-void UpdateExistingBondRecords(
+void CorePairingManager::UpdateExistingBondRecords(
     std::vector<bluetooth::btif::DeviceStoreRecord> &records, const std::map<std::string, BondKeyInfo> &bonds)
 {
     for (auto &record : records) {
@@ -283,7 +351,7 @@ void UpdateExistingBondRecords(
     }
 }
 
-void AppendMissingBondRecords(
+void CorePairingManager::AppendMissingBondRecords(
     std::vector<bluetooth::btif::DeviceStoreRecord> &records, const std::map<std::string, BondKeyInfo> &bonds)
 {
     std::set<std::string> existing;
@@ -310,7 +378,7 @@ void AppendMissingBondRecords(
     }
 }
 
-void SaveBondStore()
+void CorePairingManager::SaveBondStore()
 {
     std::map<std::string, BondKeyInfo> bonds;
     {
@@ -323,7 +391,7 @@ void SaveBondStore()
     });
 }
 
-bool NotifyBondState(bt_status_t status, const RawAddress &address, bt_bond_state_t state)
+bool CorePairingManager::NotifyBondState(bt_status_t status, const RawAddress &address, bt_bond_state_t state)
 {
     if (state == BT_BOND_STATE_BONDED || state == BT_BOND_STATE_NONE) {
         ::CoreDiscoveryManager::SetPairingMode(false);
@@ -350,14 +418,14 @@ bool NotifyBondState(bt_status_t status, const RawAddress &address, bt_bond_stat
     return true;
 }
 
-bool HasBondKey(const RawAddress &address)
+bool CorePairingManager::HasBondKey(const RawAddress &address)
 {
     std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
     return ::CorePairingManager::GetInstance().GetState().bondKeys.find(CoreUtil::AddressKey(address)) !=
            ::CorePairingManager::GetInstance().GetState().bondKeys.end();
 }
 
-std::string TakeRemovedName(const RawAddress &address)
+std::string CorePairingManager::TakeRemovedName(const RawAddress &address)
 {
     std::string key = CoreUtil::AddressKey(address);
     std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
@@ -370,7 +438,7 @@ std::string TakeRemovedName(const RawAddress &address)
     return name;
 }
 
-void PublishBonded(const RawAddress &address)
+void CorePairingManager::PublishBonded(const RawAddress &address)
 {
     RememberPairedAddress(address);
     std::string removedName = TakeRemovedName(address);
@@ -402,34 +470,41 @@ void PublishBonded(const RawAddress &address)
     }
 }
 
-void OnLeConnectTimeout(void *parameter)
+void CorePairingManager::OnLeConnectTimeout(void *parameter)
 {
     LeConnectWatchdog *watchdog = static_cast<LeConnectWatchdog *>(parameter);
     if (watchdog == nullptr) {
         return;
     }
-    std::string key = CoreUtil::AddressKey(watchdog->address);
-    std::unique_ptr<LeConnectWatchdog> holder;
+
+    std::shared_ptr<LeConnectWatchdog> holder;
+    std::string key;
     {
         std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
-        auto iter = ::CorePairingManager::GetInstance().GetState().leWatchdogs.find(key);
-        if (iter == ::CorePairingManager::GetInstance().GetState().leWatchdogs.end() ||
-            iter->second.get() != watchdog) {
+        // Compare pointer identity only: the entry may already be removed and freed.
+        for (auto iter = ::CorePairingManager::GetInstance().GetState().leWatchdogs.begin();
+             iter != ::CorePairingManager::GetInstance().GetState().leWatchdogs.end(); ++iter) {
+            if (iter->second.get() == watchdog) {
+                key = iter->first;
+                holder = std::move(iter->second);
+                ::CorePairingManager::GetInstance().GetState().leWatchdogs.erase(iter);
+                break;
+            }
+        }
+        if (holder == nullptr) {
             return;
         }
-        holder = std::move(iter->second);
-        ::CorePairingManager::GetInstance().GetState().leWatchdogs.erase(iter);
         ::CorePairingManager::GetInstance().GetState().pendingLePairs.erase(key);
     }
-    HILOGW("LE ACL connect timeout addr=%{public}s", watchdog->address.ToString().c_str());
-    NotifyBondState(BT_STATUS_FAIL, watchdog->address, BT_BOND_STATE_NONE);
+    HILOGW("LE ACL connect timeout addr=%{public}s", bluetooth::btif::GetEncryptAddrCStr(holder->address.ToString()));
+    NotifyBondState(BT_STATUS_FAIL, holder->address, BT_BOND_STATE_NONE);
 }
 
-void StartLeWatchdog(const RawAddress &address)
+void CorePairingManager::StartLeWatchdog(const RawAddress &address)
 {
-    auto watchdog = std::make_unique<LeConnectWatchdog>();
+    auto watchdog = std::make_shared<LeConnectWatchdog>();
     watchdog->address = address;
-    watchdog->alarm = AlarmPtr(AlarmCreate("leConnect", false));
+    watchdog->alarm = MakeAlarm("leConnect");
     if (watchdog->alarm == nullptr) {
         HILOGE("create LE connect watchdog failed");
         return;
@@ -439,29 +514,49 @@ void StartLeWatchdog(const RawAddress &address)
     LeConnectWatchdog *rawWatchdog = watchdog.get();
     {
         std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
-        ::CorePairingManager::GetInstance().GetState().leWatchdogs[key] = std::move(watchdog);
+        ::CorePairingManager::GetInstance().GetState().leWatchdogs[key] = watchdog;
     }
 
+    // Keep a local reference while arming. CancelLeWatchdog may remove the map
+    // entry concurrently; the local shared_ptr keeps rawWatchdog alive until
+    // AlarmSet has completed.
     if (AlarmSet(rawWatchdog->alarm.get(), BTIF_LE_CONNECT_TIMEOUT_MS, OnLeConnectTimeout, rawWatchdog) != 0) {
         HILOGE("arm LE connect watchdog failed");
         std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
-        ::CorePairingManager::GetInstance().GetState().leWatchdogs.erase(key);
+        auto iter = ::CorePairingManager::GetInstance().GetState().leWatchdogs.find(key);
+        if (iter != ::CorePairingManager::GetInstance().GetState().leWatchdogs.end() && iter->second == watchdog) {
+            ::CorePairingManager::GetInstance().GetState().leWatchdogs.erase(iter);
+        }
     }
 }
 
-void CancelLeWatchdog(const std::string &key)
+void CorePairingManager::CancelLeWatchdog(const std::string &key)
 {
-    std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
-    ::CorePairingManager::GetInstance().GetState().leWatchdogs.erase(key);
+    std::shared_ptr<LeConnectWatchdog> holder;
+    {
+        std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
+        auto iter = ::CorePairingManager::GetInstance().GetState().leWatchdogs.find(key);
+        if (iter == ::CorePairingManager::GetInstance().GetState().leWatchdogs.end()) {
+            return;
+        }
+        holder = std::move(iter->second);
+        ::CorePairingManager::GetInstance().GetState().leWatchdogs.erase(iter);
+    }
+    // AlarmCancel/AlarmDelete run in the holder destructor after bondMutex is
+    // released, so the alarm thread cannot re-enter this lock.
 }
 
-void CancelAllLeWatchdogs()
+void CorePairingManager::CancelAllLeWatchdogs()
 {
-    std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
-    ::CorePairingManager::GetInstance().GetState().leWatchdogs.clear();
+    std::map<std::string, std::shared_ptr<LeConnectWatchdog>> oldWatchdogs;
+    {
+        std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
+        oldWatchdogs.swap(::CorePairingManager::GetInstance().GetState().leWatchdogs);
+    }
+    // See CancelLeWatchdog: release alarm objects outside the shared lock.
 }
 
-void StartLePairOnControl(const RawAddress &address)
+void CorePairingManager::StartLePairOnControl(const RawAddress &address)
 {
     std::string key = CoreUtil::AddressKey(address);
     {
@@ -484,7 +579,7 @@ void StartLePairOnControl(const RawAddress &address)
     }
 }
 
-void HandleLeConnectRequest(const RawAddress &address, const std::string &key, bool connected)
+void CorePairingManager::HandleLeConnectRequest(const RawAddress &address, const std::string &key, bool connected)
 {
     if (connected) {
         CancelLeWatchdog(key);
@@ -505,7 +600,7 @@ void HandleLeConnectRequest(const RawAddress &address, const std::string &key, b
     }
 }
 
-void RequestLePair(const RawAddress &address)
+void CorePairingManager::RequestLePair(const RawAddress &address)
 {
     std::string key = CoreUtil::AddressKey(address);
     bool connected = false;
@@ -529,13 +624,58 @@ void RequestLePair(const RawAddress &address)
     }
 }
 
-void StartBrAuthentication(const RawAddress &address)
+void CorePairingManager::StartBrAuthentication(const RawAddress &address)
 {
     // Give the controller time to leave Inquiry/Scanning after CancelBtDiscovery.
     // Creating an ACL while Inquiry is still active is rejected with 0x0C
     // Command Disallowed.
-    usleep(bluetooth::btif::kLeConnectStartDelayUs);
+    AlarmPtr alarm;
+    {
+        std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().brAuthMutex);
+        ::CorePairingManager::GetInstance().GetState().pendingBrAuthAddress = address;
+        ::CorePairingManager::GetInstance().GetState().hasPendingBrAuth = true;
+        if (::CorePairingManager::GetInstance().GetState().brAuthAlarm == nullptr) {
+            ::CorePairingManager::GetInstance().GetState().brAuthAlarm = MakeAlarm("brAuthDelay");
+        }
+        alarm = ::CorePairingManager::GetInstance().GetState().brAuthAlarm;
+    }
+    if (alarm == nullptr) {
+        HILOGE("create BR authentication delay alarm failed");
+        StartBrAuthenticationNow(address);
+        return;
+    }
+    AlarmCancel(alarm.get());
+    if (AlarmSet(alarm.get(), K_BR_AUTH_DELAY_MS, OnBrAuthDelay, nullptr) != 0) {
+        HILOGE("arm BR authentication delay alarm failed");
+        StartBrAuthenticationNow(address);
+    }
+}
+
+void CorePairingManager::OnBrAuthDelay(void *parameter)
+{
+    (void)parameter;
+    RawAddress address;
+    {
+        std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().brAuthMutex);
+        if (!::CorePairingManager::GetInstance().GetState().hasPendingBrAuth) {
+            return;
+        }
+        address = ::CorePairingManager::GetInstance().GetState().pendingBrAuthAddress;
+        ::CorePairingManager::GetInstance().GetState().hasPendingBrAuth = false;
+    }
+    if (!bluetooth::btif::TaskScheduler::Post(bluetooth::btif::BtifTaskLane::CONTROL,
+        [address]() { CorePairingManager::StartBrAuthenticationNow(address); })) {
+        HILOGW("drop delayed BR authentication: control lane unavailable");
+        NotifyBondState(BT_STATUS_FAIL, address, BT_BOND_STATE_NONE);
+    }
+}
+
+void CorePairingManager::StartBrAuthenticationNow(const RawAddress &address)
+{
     if (!::CoreDiscoveryManager::IsPairingMode()) {
+        // Report failure so the service does not stay in BONDING forever.
+        HILOGW("BR authentication skipped: pairing mode not set");
+        NotifyBondState(BT_STATUS_FAIL, address, BT_BOND_STATE_NONE);
         return;
     }
     BtAddr btAddr = CoreUtil::ToBtAddr(address);
@@ -546,8 +686,12 @@ void StartBrAuthentication(const RawAddress &address)
     }
 }
 
-void OnLePairComplete(const BtAddr *addr, uint8_t result, uint8_t keyType, void *context)
+void CorePairingManager::OnLePairComplete(const BtAddr *addr, uint8_t result, uint8_t keyType, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -564,10 +708,103 @@ void OnLePairComplete(const BtAddr *addr, uint8_t result, uint8_t keyType, void 
     } else {
         NotifyBondState(BT_STATUS_FAIL, address, BT_BOND_STATE_NONE);
     }
+    ClearPeerIoCapability(address);
 }
 
-void OnLePairScUserConfirmReq(const BtAddr *addr, uint32_t number, void *context)
+void CorePairingManager::StorePeerIoCapability(const BtAddr &address, uint8_t ioCapability)
 {
+    std::string key = CoreUtil::AddressKey(CoreUtil::ToRawAddress(address));
+    std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().peerIoMutex);
+    ::CorePairingManager::GetInstance().GetState().peerIoCapabilities[key] = {ioCapability};
+}
+
+bool CorePairingManager::GetPeerIoCapability(const BtAddr &address, PeerIoInfo &info)
+{
+    std::string key = CoreUtil::AddressKey(CoreUtil::ToRawAddress(address));
+    std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().peerIoMutex);
+    auto iter = ::CorePairingManager::GetInstance().GetState().peerIoCapabilities.find(key);
+    if (iter == ::CorePairingManager::GetInstance().GetState().peerIoCapabilities.end()) {
+        return false;
+    }
+    info = iter->second;
+    return true;
+}
+
+void CorePairingManager::ClearPeerIoCapability(const RawAddress &address)
+{
+    std::string key = CoreUtil::AddressKey(address);
+    std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().peerIoMutex);
+    ::CorePairingManager::GetInstance().GetState().peerIoCapabilities.erase(key);
+}
+
+void CorePairingManager::ClearPeerIoCapabilityForAddress(const RawAddress &address)
+{
+    ClearPeerIoCapability(address);
+}
+
+bool CorePairingManager::PeerSupportsDisplayAndConfirm(uint8_t ioCapability)
+{
+    // DisplayYesNo and KeyboardDisplay can take part in numeric comparison.
+    return ioCapability == 0x01 || ioCapability == 0x04;
+}
+
+void CorePairingManager::OnIOCapabilityResponse(const BtAddr *addr, uint8_t ioCapability, void *context)
+{
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
+    (void)context;
+    if (addr == nullptr) {
+        return;
+    }
+    StorePeerIoCapability(*addr, ioCapability);
+    HILOGI("peer io capability=%{public}u addr=%{public}s",
+        ioCapability, bluetooth::btif::GetEncryptAddrCStr(CoreUtil::ToRawAddress(*addr).ToString()));
+}
+
+void CorePairingManager::OnLePairFeatureReq(const BtAddr *addr, bool localPair, void *context)
+{
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
+    (void)context;
+    if (addr == nullptr) {
+        return;
+    }
+    GapLePairFeature feature = {};
+    feature.ioCapability = bluetooth::btif::kLeIoCapability;
+    feature.oobDataFlag = GAP_OOB_DATA_NOT_PRESENT;
+    feature.authReq = bluetooth::btif::kLeAuthReq;
+    feature.maxEncKeySize = bluetooth::btif::kLeMaxEncKeySize;
+    feature.initKeyDis = bluetooth::btif::kLeInitKeyDis;
+    feature.respKeyDis = bluetooth::btif::kLeRespKeyDis;
+    int ret = GAPIF_LePairFeatureRsp(addr, feature);
+    HILOGI("LE pair feature req localPair=%{public}d ret=%{public}d", localPair ? 1 : 0, ret);
+}
+
+void CorePairingManager::OnLePairFeatureInd(const BtAddr *addr, GapLePairFeature remoteFeature, void *context)
+{
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
+    (void)context;
+    if (addr == nullptr) {
+        return;
+    }
+    StorePeerIoCapability(*addr, remoteFeature.ioCapability);
+    HILOGI("LE peer io capability=%{public}u authReq=0x%{public}02x",
+        remoteFeature.ioCapability, remoteFeature.authReq);
+}
+
+void CorePairingManager::OnLePairScUserConfirmReq(const BtAddr *addr, uint32_t number, void *context)
+{
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -575,31 +812,53 @@ void OnLePairScUserConfirmReq(const BtAddr *addr, uint32_t number, void *context
     RawAddress address = CoreUtil::ToRawAddress(*addr);
     NotifyBondState(BT_STATUS_SUCCESS, address, BT_BOND_STATE_BONDING);
     if (CoreCallbackRegistry::HasSspRequest()) {
+        PeerIoInfo peerInfo;
+        // Only numeric comparison reaches this callback (JUST_WORK is auto-answered in
+        // gap_le_sec.c), so the confirmation is always numeric; the cache is for the warning only.
+        if (GetPeerIoCapability(*addr, peerInfo) && !PeerSupportsDisplayAndConfirm(peerInfo.ioCapability)) {
+            HILOGW("peer io capability 0x%{public}02x disagrees with numeric comparison, keep confirmation"
+                " addr=%{public}s",
+                peerInfo.ioCapability, bluetooth::btif::GetEncryptAddrCStr(CoreUtil::ToRawAddress(*addr).ToString()));
+        }
+        uint8_t variant = BT_SSP_VARIANT_PASSKEY_CONFIRMATION;
+        uint32_t reportNumber = number;
         bt_bdname_t name = {};
-        if (!bluetooth::btif::TaskScheduler::Post(bluetooth::btif::BtifTaskLane::CALLBACK, [address, name, number]() {
+        if (!bluetooth::btif::TaskScheduler::Post(
+            bluetooth::btif::BtifTaskLane::CALLBACK, [address, name, variant, reportNumber]() {
                 RawAddress reportAddress = address;
                 bt_bdname_t reportName = name;
                 CoreCallbackRegistry::NotifySspRequest(
-                    &reportAddress, &reportName, 0, BT_SSP_VARIANT_PASSKEY_CONFIRMATION, number);
+                    &reportAddress, &reportName, 0, static_cast<bt_ssp_variant_t>(variant), reportNumber);
             })) {
             HILOGW("drop LE confirm request: callback lane unavailable");
+            (void)GAPIF_LePairScUserConfirmRsp(addr, 0);
+            return;
         }
         return;
     }
     (void)GAPIF_LePairScUserConfirmRsp(addr, 1);
 }
 
-void OnLePairKeyNotify(const BtAddr *addr, LePairedKeys keys, void *context)
+void CorePairingManager::OnLePairKeyNotify(const BtAddr *addr, LePairedKeys keys, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)keys;
     (void)context;
     if (addr != nullptr) {
-        HILOGI("LE pair key notified addr=%{public}s", CoreUtil::ToRawAddress(*addr).ToString().c_str());
+        HILOGI("LE pair key notified addr=%{public}s",
+            bluetooth::btif::GetEncryptAddrCStr(CoreUtil::ToRawAddress(*addr).ToString()));
     }
 }
 
-void OnIOCapabilityRequest(const BtAddr *addr, void *context)
+void CorePairingManager::OnIOCapabilityRequest(const BtAddr *addr, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -612,9 +871,13 @@ void OnIOCapabilityRequest(const BtAddr *addr, void *context)
     HILOGI("pair IO capability rsp ret=%{public}d", ret);
 }
 
-void OnUserConfirmRequest(
+void CorePairingManager::OnUserConfirmRequest(
     const BtAddr *addr, uint32_t number, int localMitmRequired, int remoteMitmRequired, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -630,22 +893,34 @@ void OnUserConfirmRequest(
     NotifyBondState(BT_STATUS_SUCCESS, CoreUtil::ToRawAddress(*addr), BT_BOND_STATE_BONDING);
     if (hasCallback) {
         RawAddress address = CoreUtil::ToRawAddress(*addr);
+        PeerIoInfo peerInfo;
+        bool known = GetPeerIoCapability(*addr, peerInfo);
+        bool showNumber = !known || PeerSupportsDisplayAndConfirm(peerInfo.ioCapability);
+        uint8_t variant = showNumber ? BT_SSP_VARIANT_PASSKEY_CONFIRMATION : BT_SSP_VARIANT_CONSENT;
+        uint32_t reportNumber = showNumber ? number : 0;
         bt_bdname_t name = {};
-        if (!bluetooth::btif::TaskScheduler::Post(bluetooth::btif::BtifTaskLane::CALLBACK, [address, name, number]() {
+        if (!bluetooth::btif::TaskScheduler::Post(
+            bluetooth::btif::BtifTaskLane::CALLBACK, [address, name, variant, reportNumber]() {
                 RawAddress reportAddress = address;
                 bt_bdname_t reportName = name;
                 CoreCallbackRegistry::NotifySspRequest(
-                    &reportAddress, &reportName, 0, BT_SSP_VARIANT_PASSKEY_CONFIRMATION, number);
+                    &reportAddress, &reportName, 0, static_cast<bt_ssp_variant_t>(variant), reportNumber);
             })) {
             HILOGW("drop ssp confirm request: callback lane unavailable");
+            (void)GAPIF_UserConfirmRsp(addr, 0);
+            return;
         }
         return;
     }
     (void)GAPIF_UserConfirmRsp(addr, 0);
 }
 
-void OnUserPasskeyRequest(const BtAddr *addr, void *context)
+void CorePairingManager::OnUserPasskeyRequest(const BtAddr *addr, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -661,14 +936,20 @@ void OnUserPasskeyRequest(const BtAddr *addr, void *context)
                 CoreCallbackRegistry::NotifySspRequest(&reportAddress, &reportName, 0, BT_SSP_VARIANT_PASSKEY_ENTRY, 0);
             })) {
             HILOGW("drop ssp passkey request: callback lane unavailable");
+            (void)GAPIF_UserPasskeyRsp(addr, 0, 0);
+            return;
         }
         return;
     }
     (void)GAPIF_UserPasskeyRsp(addr, 0, 0);
 }
 
-void OnUserPasskeyNotification(const BtAddr *addr, uint32_t number, void *context)
+void CorePairingManager::OnUserPasskeyNotification(const BtAddr *addr, uint32_t number, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -687,8 +968,12 @@ void OnUserPasskeyNotification(const BtAddr *addr, uint32_t number, void *contex
     }
 }
 
-void OnPinCodeRequest(const BtAddr *addr, void *context)
+void CorePairingManager::OnPinCodeRequest(const BtAddr *addr, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -704,14 +989,20 @@ void OnPinCodeRequest(const BtAddr *addr, void *context)
                 CoreCallbackRegistry::NotifyPinRequest(&reportAddress, &reportName, 0, false);
             })) {
             HILOGW("drop pin request: callback lane unavailable");
+            (void)GAPIF_PinCodeRsp(addr, 0, nullptr, 0);
+            return;
         }
         return;
     }
     (void)GAPIF_PinCodeRsp(addr, 0, nullptr, 0);
 }
 
-void OnLinkKeyRequest(const BtAddr *addr, void *context)
+void CorePairingManager::OnLinkKeyRequest(const BtAddr *addr, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -733,8 +1024,13 @@ void OnLinkKeyRequest(const BtAddr *addr, void *context)
     HILOGI("pair link key rsp found=%{public}d ret=%{public}d", found ? 1 : 0, ret);
 }
 
-void OnLinkKeyNotification(const BtAddr *addr, const uint8_t linkKey[GAP_LINKKEY_SIZE], uint8_t keyType, void *context)
+void CorePairingManager::OnLinkKeyNotification(
+    const BtAddr *addr, const uint8_t linkKey[GAP_LINKKEY_SIZE], uint8_t keyType, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -758,8 +1054,12 @@ void OnLinkKeyNotification(const BtAddr *addr, const uint8_t linkKey[GAP_LINKKEY
     PublishBonded(address);
 }
 
-void OnAuthenticationComplete(const BtAddr *addr, uint8_t status, void *context)
+void CorePairingManager::OnAuthenticationComplete(const BtAddr *addr, uint8_t status, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -771,10 +1071,15 @@ void OnAuthenticationComplete(const BtAddr *addr, uint8_t status, void *context)
     } else {
         NotifyBondState(BT_STATUS_FAIL, address, BT_BOND_STATE_NONE);
     }
+    ClearPeerIoCapability(address);
 }
 
-void OnSimplePairComplete(const BtAddr *addr, uint8_t status, void *context)
+void CorePairingManager::OnSimplePairComplete(const BtAddr *addr, uint8_t status, void *context)
 {
+    PairingCallbackGuard guard;
+    if (!guard) {
+        return;
+    }
     (void)context;
     if (addr == nullptr) {
         return;
@@ -787,10 +1092,12 @@ void OnSimplePairComplete(const BtAddr *addr, uint8_t status, void *context)
     if (status != HCI_SUCCESS && !HasBondKey(address)) {
         NotifyBondState(BT_STATUS_FAIL, address, BT_BOND_STATE_NONE);
     }
+    ClearPeerIoCapability(address);
 }
 
-bool RegisterPairingCallback()
+bool CorePairingManager::RegisterCallback()
 {
+    std::lock_guard<std::mutex> callbackLock(::CorePairingManager::GetInstance().GetState().callbackMutex);
     if (::CorePairingManager::GetInstance().GetState().authCallbackRegistered) {
         return true;
     }
@@ -803,6 +1110,7 @@ bool RegisterPairingCallback()
     ::CorePairingManager::GetInstance().GetState().authCallbacks.linkKeyNotification = OnLinkKeyNotification;
     ::CorePairingManager::GetInstance().GetState().authCallbacks.simplePairComplete = OnSimplePairComplete;
     ::CorePairingManager::GetInstance().GetState().authCallbacks.IOCapabilityReq = OnIOCapabilityRequest;
+    ::CorePairingManager::GetInstance().GetState().authCallbacks.IOCapabilityRsp = OnIOCapabilityResponse;
     ::CorePairingManager::GetInstance().GetState().authCallbacks.authenticationComplete = OnAuthenticationComplete;
     int ret =
         GAPIF_RegisterAuthenticationCallback(&::CorePairingManager::GetInstance().GetState().authCallbacks, nullptr);
@@ -811,6 +1119,8 @@ bool RegisterPairingCallback()
         return false;
     }
     ::CorePairingManager::GetInstance().GetState().lePairCallbacks = {};
+    ::CorePairingManager::GetInstance().GetState().lePairCallbacks.lePairFeatureReq = OnLePairFeatureReq;
+    ::CorePairingManager::GetInstance().GetState().lePairCallbacks.lePairFeatureInd = OnLePairFeatureInd;
     ::CorePairingManager::GetInstance().GetState().lePairCallbacks.lePairScUserConfirmReq = OnLePairScUserConfirmReq;
     ::CorePairingManager::GetInstance().GetState().lePairCallbacks.lePairComplete = OnLePairComplete;
     ::CorePairingManager::GetInstance().GetState().lePairCallbacks.lePairKeyNotify = OnLePairKeyNotify;
@@ -821,40 +1131,58 @@ bool RegisterPairingCallback()
         return false;
     }
     ::CorePairingManager::GetInstance().GetState().authCallbackRegistered = true;
+    ::CorePairingManager::GetInstance().GetState().callbacksAllowed.store(true, std::memory_order_release);
     LoadPairedStore();
     LoadBondStore();
     return true;
 }
 
-}  // namespace
-
-static int CorePairingSetSecurityMode()
+int CorePairingManager::SetSecurityMode()
 {
     int result = GAPIF_SetSecurityMode(static_cast<GAP_SecurityMode>(bluetooth::btif::kBrSecurityMode));
     HILOGI("set BR security mode=%{public}d ret=%{public}d", bluetooth::btif::kBrSecurityMode, result);
     return result;
 }
 
-static bool CorePairingRegisterCallback()
-{
-    return RegisterPairingCallback();
-}
-
-static void CorePairingLoadStore()
+void CorePairingManager::LoadStore()
 {
     LoadPairedStore();
     LoadBondStore();
 }
 
-static void CorePairingCleanup()
+void CorePairingManager::Cleanup()
 {
-    if (::CorePairingManager::GetInstance().GetState().authCallbackRegistered) {
+    bool needDeregister = false;
+    {
+        std::lock_guard<std::mutex> callbackLock(::CorePairingManager::GetInstance().GetState().callbackMutex);
+        ::CorePairingManager::GetInstance().GetState().callbacksAllowed.store(false, std::memory_order_release);
+        needDeregister = ::CorePairingManager::GetInstance().GetState().authCallbackRegistered;
+        ::CorePairingManager::GetInstance().GetState().authCallbackRegistered = false;
+    }
+    // Deregister outside callbackMutex: the GAPIF calls wait on the GAP task.
+    if (needDeregister) {
         (void)GAPIF_DeregisterLePairCallback();
         (void)GAPIF_DeregisterAuthenticationCallback();
-        ::CorePairingManager::GetInstance().GetState().authCallbackRegistered = false;
+    }
+    {
+        std::unique_lock<std::mutex> waitLock(::CorePairingManager::GetInstance().GetState().callbackWaitMutex);
+        if (!::CorePairingManager::GetInstance().GetState().callbackDone.wait_for(
+            waitLock, std::chrono::milliseconds(K_CALLBACK_CLEANUP_WAIT_MS), []() {
+                return ::CorePairingManager::GetInstance().GetState().callbacksInFlight.load() == 0;
+            })) {
+            HILOGW("pairing callback cleanup timeout, continue with non-callback cleanup");
+        }
     }
     ::CoreDiscoveryManager::SetPairingMode(false);
     CancelAllLeWatchdogs();
+    {
+        AlarmPtr pendingAlarm;
+        {
+            std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().brAuthMutex);
+            ::CorePairingManager::GetInstance().GetState().hasPendingBrAuth = false;
+            pendingAlarm = std::move(::CorePairingManager::GetInstance().GetState().brAuthAlarm);
+        }
+    }
     // Persist the current in-memory bond state before the process exits. The
     // stores are only saved when they were actually loaded, so an early cleanup
     // cannot overwrite a valid file with an empty map.
@@ -872,7 +1200,7 @@ static void CorePairingCleanup()
     ::CorePairingManager::GetInstance().GetState().pairedStoreLoaded = false;
 }
 
-static bool CorePairingIsBonded(const RawAddress &address)
+bool CorePairingManager::IsBonded(const RawAddress &address)
 {
     LoadPairedStore();
     LoadBondStore();
@@ -884,17 +1212,31 @@ static bool CorePairingIsBonded(const RawAddress &address)
                ::CorePairingManager::GetInstance().GetState().bondKeys.end();
 }
 
-static void CorePairingRememberLeAddress(const RawAddress &address, uint8_t addressType)
+bool CorePairingManager::IsPairingInProgress()
+{
+    std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
+    if (!::CorePairingManager::GetInstance().GetState().pendingLePairs.empty()) {
+        return true;
+    }
+    for (const auto &entry : ::CorePairingManager::GetInstance().GetState().bondStates) {
+        if (entry.second == BT_BOND_STATE_BONDING) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void CorePairingManager::RememberLeAddress(const RawAddress &address, uint8_t addressType)
 {
     RememberTransport(address, true, addressType);
 }
 
-static void CorePairingRememberBrAddress(const RawAddress &address)
+void CorePairingManager::RememberBrAddress(const RawAddress &address)
 {
     RememberTransport(address, false);
 }
 
-static void CorePairingOnLeAclConnected(const RawAddress &address)
+void CorePairingManager::OnLeAclConnected(const RawAddress &address)
 {
     std::string key = CoreUtil::AddressKey(address);
     bool pending = false;
@@ -923,16 +1265,17 @@ static void CorePairingOnLeAclConnected(const RawAddress &address)
     }
 }
 
-static void CorePairingOnLeAclDisconnected(const RawAddress &address)
+void CorePairingManager::OnLeAclDisconnected(const RawAddress &address)
 {
     std::string key = CoreUtil::AddressKey(address);
     CancelLeWatchdog(key);
+    ClearPeerIoCapability(address);
     std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
     ::CorePairingManager::GetInstance().GetState().leAclConnected.erase(key);
     ::CorePairingManager::GetInstance().GetState().pendingLePairs.erase(key);
 }
 
-static size_t CorePairingGetBondedDevices(RawAddress *devices, size_t maxDevices)
+size_t CorePairingManager::GetBondedDevices(RawAddress *devices, size_t maxDevices)
 {
     if (devices == nullptr || maxDevices == 0) {
         return 0;
@@ -967,7 +1310,7 @@ static size_t CorePairingGetBondedDevices(RawAddress *devices, size_t maxDevices
     return count;
 }
 
-static void CorePairingNotifyBondedDevices()
+void CorePairingManager::NotifyBondedDevices()
 {
     LoadPairedStore();
     std::set<std::string> addresses;
@@ -999,7 +1342,7 @@ static void CorePairingNotifyBondedDevices()
     HILOGI("notified bonded devices count=%{public}d", static_cast<int>(devices.size()));
 }
 
-static int CorePairingCreateBond(const RawAddress *bdAddr, int transport)
+int CorePairingManager::CreateBond(const RawAddress *bdAddr, int transport)
 {
     if (bdAddr == nullptr) {
         return BT_STATUS_PARM_INVALID;
@@ -1036,7 +1379,7 @@ static int CorePairingCreateBond(const RawAddress *bdAddr, int transport)
     return BT_STATUS_SUCCESS;
 }
 
-static int CorePairingRemoveBond(const RawAddress *bdAddr)
+int CorePairingManager::RemoveBond(const RawAddress *bdAddr)
 {
     if (bdAddr == nullptr) {
         return BT_STATUS_PARM_INVALID;
@@ -1082,7 +1425,7 @@ static int CorePairingRemoveBond(const RawAddress *bdAddr)
     return BT_STATUS_SUCCESS;
 }
 
-static int CorePairingCancelBond(const RawAddress *bdAddr)
+int CorePairingManager::CancelBond(const RawAddress *bdAddr)
 {
     if (bdAddr == nullptr) {
         return BT_STATUS_PARM_INVALID;
@@ -1101,7 +1444,7 @@ static int CorePairingCancelBond(const RawAddress *bdAddr)
     return BT_STATUS_SUCCESS;
 }
 
-static int CorePairingPinReply(const RawAddress *bdAddr, uint8_t accept, uint8_t pinLen, bt_pin_code_t *pinCode)
+int CorePairingManager::PinReply(const RawAddress *bdAddr, uint8_t accept, uint8_t pinLen, bt_pin_code_t *pinCode)
 {
     if (bdAddr == nullptr) {
         return BT_STATUS_PARM_INVALID;
@@ -1113,7 +1456,7 @@ static int CorePairingPinReply(const RawAddress *bdAddr, uint8_t accept, uint8_t
     return result == BT_SUCCESS ? BT_STATUS_SUCCESS : BT_STATUS_FAIL;
 }
 
-static int CorePairingSspReply(const RawAddress *bdAddr, bt_ssp_variant_t variant, uint8_t accept, uint32_t passkey)
+int CorePairingManager::SspReply(const RawAddress *bdAddr, bt_ssp_variant_t variant, uint8_t accept, uint32_t passkey)
 {
     if (bdAddr == nullptr) {
         return BT_STATUS_PARM_INVALID;
@@ -1139,68 +1482,4 @@ static int CorePairingSspReply(const RawAddress *bdAddr, bt_ssp_variant_t varian
     }
     HILOGI("ssp reply variant=%{public}d accept=%{public}d ret=%{public}d", static_cast<int>(variant), accept, result);
     return result == BT_SUCCESS ? BT_STATUS_SUCCESS : BT_STATUS_FAIL;
-}
-int CorePairingManager::SetSecurityMode()
-{
-    return CorePairingSetSecurityMode();
-}
-bool CorePairingManager::RegisterCallback()
-{
-    return CorePairingRegisterCallback();
-}
-void CorePairingManager::Cleanup()
-{
-    CorePairingCleanup();
-}
-void CorePairingManager::LoadStore()
-{
-    CorePairingLoadStore();
-}
-size_t CorePairingManager::GetBondedDevices(RawAddress *devices, size_t maxDevices)
-{
-    return CorePairingGetBondedDevices(devices, maxDevices);
-}
-bool CorePairingManager::IsBonded(const RawAddress &address)
-{
-    return CorePairingIsBonded(address);
-}
-void CorePairingManager::NotifyBondedDevices()
-{
-    CorePairingNotifyBondedDevices();
-}
-int CorePairingManager::CreateBond(const RawAddress *bdAddr, int transport)
-{
-    return CorePairingCreateBond(bdAddr, transport);
-}
-int CorePairingManager::RemoveBond(const RawAddress *bdAddr)
-{
-    return CorePairingRemoveBond(bdAddr);
-}
-int CorePairingManager::CancelBond(const RawAddress *bdAddr)
-{
-    return CorePairingCancelBond(bdAddr);
-}
-void CorePairingManager::RememberLeAddress(const RawAddress &address, uint8_t addressType)
-{
-    CorePairingRememberLeAddress(address, addressType);
-}
-void CorePairingManager::RememberBrAddress(const RawAddress &address)
-{
-    CorePairingRememberBrAddress(address);
-}
-void CorePairingManager::OnLeAclConnected(const RawAddress &address)
-{
-    CorePairingOnLeAclConnected(address);
-}
-void CorePairingManager::OnLeAclDisconnected(const RawAddress &address)
-{
-    CorePairingOnLeAclDisconnected(address);
-}
-int CorePairingManager::PinReply(const RawAddress *bdAddr, uint8_t accept, uint8_t pinLen, bt_pin_code_t *pinCode)
-{
-    return CorePairingPinReply(bdAddr, accept, pinLen, pinCode);
-}
-int CorePairingManager::SspReply(const RawAddress *bdAddr, bt_ssp_variant_t variant, uint8_t accept, uint32_t passkey)
-{
-    return CorePairingSspReply(bdAddr, variant, accept, passkey);
 }

@@ -1,36 +1,49 @@
 # communication_bluetooth_service
 
-#### Description
-{**When you're done, you can delete the content in this README and update the file with details for others getting started with your repository**}
+## Overview
 
-#### Software Architecture
-Software architecture description
+This repository contains the OpenHarmony Bluetooth protocol stack and vendor service; the HDI adapter is provided by the `bluetooth` repository.
 
-#### Installation
+The system Bluetooth service (SA 1130), server/service/ipc, profile services and SA startup configuration have moved to the paired `bluetooth` repository:
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+```text
+foundation/communication/bluetooth
+```
 
-#### Instructions
+## Layout
 
-1.  xxxx
-2.  xxxx
-3.  xxxx
+```text
+services/bluetooth/stack/          Protocol stack (btstack)
+services/bluetooth/stack/vendor/   Vendor service
+services/bluetooth/common/         Shared protocol stack headers
+test/                              Stack, vendor and btif tests
+```
 
-#### Contribution
+The HDI adapter is consumed through `bluetooth:bluetooth_hdi_adapter`; its public C header can be used from C and common C++ builds.
 
-1.  Fork the repository
-2.  Create Feat_xxx branch
-3.  Commit your code
-4.  Create Pull Request
+## Build
 
+Run from the OpenHarmony source root:
 
-#### Gitee Feature
+```bash
+./build.sh -p wukong100 --ccache \
+  -T foundation/communication/bluetooth_service/services/bluetooth/stack:btstack
 
-1.  You can use Readme\_XXX.md to support different languages, such as Readme\_en.md, Readme\_zh.md
-2.  Gitee blog [blog.gitee.com](https://blog.gitee.com)
-3.  Explore open source project [https://gitee.com/explore](https://gitee.com/explore)
-4.  The most valuable open source project [GVP](https://gitee.com/gvp)
-5.  The manual of Gitee [https://gitee.com/help](https://gitee.com/help)
-6.  The most popular members  [https://gitee.com/gitee-stars/](https://gitee.com/gitee-stars/)
+./build.sh -p wukong100 --ccache \
+  -T foundation/communication/bluetooth_service/services/bluetooth/stack/vendor:bt_vendor_service
+```
+
+## Test
+
+```bash
+./build.sh -p wukong100 --ccache \
+  -T foundation/communication/bluetooth_service/test:stack_unittest
+
+./build.sh -p wukong100 --ccache \
+  -T foundation/communication/bluetooth_service/test:vendor_unittest
+
+./build.sh -p wukong100 --ccache \
+  -T foundation/communication/bluetooth_service/test:btif_unittest
+```
+
+`stack_unittest` contains pure logic tests only. Controller interaction and dual-device peer tests are separate manual targets that require a real controller or peer device; they are not suitable for normal TDD batch execution.
