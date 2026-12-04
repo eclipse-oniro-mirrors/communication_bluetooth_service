@@ -927,14 +927,22 @@ void AvdtAssembleMsg(AvdtSigCtrl *sigCtrl, uint8_t msgType, uint8_t pktType, Pac
             AvdtBuildSignal(p + 1, sigId);
             sigCtrl->rcvSignal = sigId;
             PacketAssemble(sigCtrl->rxMsg, pkt);
-            sigCtrl->numbPakcket--;
+            if (sigCtrl->numbPakcket > 0) {
+                sigCtrl->numbPakcket--;
+            }
         } else {
             LOG_ERROR("[AVDT]%{public}s: Memory alloc for rxMsg failed", __func__);
         }
     } else {
+        if (sigCtrl->rxMsg == NULL) {
+            LOG_ERROR("[AVDT]%{public}s: continue/end without start, drop.", __func__);
+            return;
+        }
         PacketExtractHead(pkt, &data, 1);
         PacketAssemble(sigCtrl->rxMsg, pkt);
-        sigCtrl->numbPakcket--;
+        if (sigCtrl->numbPakcket > 0) {
+            sigCtrl->numbPakcket--;
+        }
     }
     LOG_DEBUG("[AVDT]%{public}s: sigCtrl->numbPakcket(%hhu)", __func__, sigCtrl->numbPakcket);
     return;

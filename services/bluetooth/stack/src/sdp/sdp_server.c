@@ -1126,6 +1126,10 @@ static void SdpCreateSearchResponse(
 
     /// ServiceRecordHandleList
     for (int i = 0; i < handleNum; i++) {
+        if ((offset + SDP_SERVICE_RECORD_HANDLE_BYTE) > (SDP_MTU_SIZE - SDP_RESERVE_LENGTH)) {
+            LOG_ERROR("[%{public}s][%{public}d] handle list exceeds the limit.", __FUNCTION__, __LINE__);
+            break;
+        }
         *(uint32_t *)(buffer + offset) = H2BE_32(handleArray[i]);
         offset += SDP_SERVICE_RECORD_HANDLE_BYTE;
     }
@@ -1197,6 +1201,13 @@ static void SdpParseSearchRequest(uint16_t lcid, uint16_t transactionId, BufferI
     maximumServiceRecordCount = BE2H_16(*(uint16_t *)(bufferInfo->buffer + offset));
     offset += SDP_UINT16_LENGTH;
     LOG_INFO("maxServiceRecordCount [%hu]", maximumServiceRecordCount);
+    /// maximumServiceRecordCount == 0 means "at most 0 records": reply with an empty result instead of
+    /// letting SdpCreateSearchResponse treat 0 as "unlimited" and overrun the handle array.
+    if (maximumServiceRecordCount == 0) {
+        uint8_t empty[SDP_SERVICE_RECORD_HANDLE_BYTE] = {0};
+        SdpSendSearchResponse(lcid, transactionId, 0, empty, 0);
+        return;
+    }
 
     /// ContinuationState
     continuationStateLen = bufferInfo->buffer[offset];
@@ -1281,10 +1292,13 @@ static int AppendAttributeById(const ServiceRecordItem *item, uint16_t attribute
             (SDP_MAX_LIST_BYTE_COUNT - SDP_RESERVE_LENGTH)) {
             return BT_BAD_PARAM;
         }
-        (void)memcpy_s(attributeList + offset,
-            item->attributeItem[i].attributeLength,
+        if (memcpy_s(attributeList + offset,
+            (size_t)(SDP_MAX_LIST_BYTE_COUNT - offset),
             item->attributeItem[i].attributeValue,
-            item->attributeItem[i].attributeLength);
+            item->attributeItem[i].attributeLength) != EOK) {
+            LOG_ERROR("[%{public}s][%{public}d] memcpy_s fail.", __FUNCTION__, __LINE__);
+            return BT_NO_MEMORY;
+        }
         return offset + item->attributeItem[i].attributeLength;
     }
 

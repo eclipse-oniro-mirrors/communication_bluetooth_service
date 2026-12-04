@@ -265,6 +265,10 @@ ReactorItem *ReactorRegister(
     ASSERT(reactor);
 
     ReactorItem *item = (ReactorItem *)calloc(1, (sizeof(ReactorItem)));
+    if (item == NULL) {
+        LOG_ERROR("ReactorRegister: calloc ReactorItem failed.");
+        return NULL;
+    }
 
     item->lock = MutexCreate();
     if (item->lock == NULL) {
