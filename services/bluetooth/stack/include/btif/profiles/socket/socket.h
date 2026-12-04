@@ -22,5 +22,17 @@
 #include "hardware/bluetooth.h"
 #include "hardware/bt_sock.h"
 
+namespace bluetooth {
+namespace btif {
+namespace sock {
+
+/* Release all socket resources: the slot table, the poll thread and L2CAP connections/servers. */
+void CleanupSockets();
+
+bool IsSocketStopping();
+
+}  // namespace sock
+}  // namespace btif
+}  // namespace bluetooth
 
 #endif // BTIF_PROFILES_SOCKET_SOCKET_H

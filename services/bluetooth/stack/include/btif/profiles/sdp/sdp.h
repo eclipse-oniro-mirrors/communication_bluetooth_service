@@ -22,5 +22,15 @@
 #include "hardware/bluetooth.h"
 #include "hardware/bt_sdp.h"
 
+namespace bluetooth {
+namespace btif {
+namespace sdp {
+
+/* 按记录类型推导服务类 UUID（16 bit）。单测用它校验类型与编号的对应关系。 */
+bool GetClassIdForType(bluetooth_sdp_types type, uint16_t &uuid16);
+
+}  // namespace sdp
+}  // namespace btif
+}  // namespace bluetooth
 
 #endif // BTIF_PROFILES_SDP_SDP_H

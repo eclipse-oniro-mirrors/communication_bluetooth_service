@@ -34,6 +34,8 @@ extern "C" {
 
 #define ACL_TIMEOUT (15 * 1000)          // 15s
 #define ACL_PASSIVE_TIMEOUT (60 * 1000)  // 60s
+// 链路监督超时：0x7D00 * 0.625ms = 20s。连接建立后先读当前值，不一致再下发。
+#define BTM_LINK_SUPERVISION_TIMEOUT 0x7D00
 
 #define LE_SCAN_INTERVAL_DEFAULT 96      // 96 * 0.625ms = 60ms
 #define LE_SCAN_WINDOW_DEFAULT 48        // 48 * 0.625ms = 30ms

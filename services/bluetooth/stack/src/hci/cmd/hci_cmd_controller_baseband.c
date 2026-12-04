@@ -293,3 +293,35 @@ int HCI_SetMinEncryptionKeySize(const HciSetMinEncryptionKeySizeParam *param)
     }
     return HciSendCmd(cmd);
 }
+
+// BLUETOOTH SPECIFICATION Version 5.0 | Vol 2, Part E
+// 7.3.41 Read Link Supervision Timeout Command
+int HCI_ReadLinkSupervisionTimeout(const HciReadLinkSupervisionTimeoutParam *param)
+{
+    if (param == NULL) {
+        return BT_BAD_PARAM;
+    }
+
+    HciCmd *cmd = HciAllocCmd(HCI_READ_LINK_SUPERVISION_TIMEOUT, (void *)param,
+        sizeof(HciReadLinkSupervisionTimeoutParam));
+    if (cmd == NULL) {
+        return BT_NO_MEMORY;
+    }
+    return HciSendCmd(cmd);
+}
+
+// BLUETOOTH SPECIFICATION Version 5.0 | Vol 2, Part E
+// 7.3.42 Write Link Supervision Timeout Command
+int HCI_WriteLinkSupervisionTimeout(const HciWriteLinkSupervisionTimeoutParam *param)
+{
+    if (param == NULL) {
+        return BT_BAD_PARAM;
+    }
+
+    HciCmd *cmd = HciAllocCmd(HCI_WRITE_LINK_SUPERVISION_TIMEOUT, (void *)param,
+        sizeof(HciWriteLinkSupervisionTimeoutParam));
+    if (cmd == NULL) {
+        return BT_NO_MEMORY;
+    }
+    return HciSendCmd(cmd);
+}

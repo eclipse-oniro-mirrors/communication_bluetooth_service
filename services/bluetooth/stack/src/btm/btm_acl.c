@@ -437,6 +437,86 @@ static void BtmAclTimeout(void *context)
     }
 }
 
+static void BtmWriteLinkSupervisionTimeout(uint16_t connectionHandle)
+{
+    HciWriteLinkSupervisionTimeoutParam supervisionParam = {0};
+    supervisionParam.handle = connectionHandle;
+    supervisionParam.linkSupervisionTimeout = BTM_LINK_SUPERVISION_TIMEOUT;
+    int supervisionResult = HCI_WriteLinkSupervisionTimeout(&supervisionParam);
+    if (supervisionResult != BT_SUCCESS) {
+        LOG_WARN("%{public}s: set link supervision timeout failed, handle:0x%{public}04x result:%{public}d",
+            __FUNCTION__, connectionHandle, supervisionResult);
+        return;
+    }
+    LOG_INFO("%{public}s: set link supervision timeout:0x%{public}04x handle:0x%{public}04x",
+        __FUNCTION__, BTM_LINK_SUPERVISION_TIMEOUT, connectionHandle);
+}
+
+static void BtmOnReadLinkSupervisionTimeoutComplete(const HciReadLinkSupervisionTimeoutReturnParam *returnParam)
+{
+    if (returnParam == NULL) {
+        return;
+    }
+    if (returnParam->status != HCI_SUCCESS) {
+        LOG_WARN("%{public}s: read link supervision timeout failed, handle:0x%{public}04x status:%{public}u",
+            __FUNCTION__, returnParam->handle, returnParam->status);
+        BtmWriteLinkSupervisionTimeout(returnParam->handle);
+        return;
+    }
+    LOG_INFO("%{public}s: current link supervision timeout:0x%{public}04x handle:0x%{public}04x", __FUNCTION__,
+        returnParam->linkSupervisionTimeout, returnParam->handle);
+    if (returnParam->linkSupervisionTimeout != BTM_LINK_SUPERVISION_TIMEOUT) {
+        BtmWriteLinkSupervisionTimeout(returnParam->handle);
+    }
+}
+
+static void BtmOnWriteLinkSupervisionTimeoutComplete(const HciWriteLinkSupervisionTimeoutReturnParam *returnParam)
+{
+    if (returnParam == NULL) {
+        return;
+    }
+    if (returnParam->status != HCI_SUCCESS) {
+        LOG_WARN("%{public}s: write link supervision timeout failed, handle:0x%{public}04x status:%{public}u",
+            __FUNCTION__, returnParam->handle, returnParam->status);
+    }
+}
+
+static void BtmUpdateLinkSupervisionTimeout(uint16_t connectionHandle)
+{
+    HciReadLinkSupervisionTimeoutParam readParam = {0};
+    readParam.handle = connectionHandle;
+    int readResult = HCI_ReadLinkSupervisionTimeout(&readParam);
+    if (readResult != BT_SUCCESS) {
+        LOG_WARN("%{public}s: read link supervision timeout failed, handle:0x%{public}04x result:%{public}d",
+            __FUNCTION__, connectionHandle, readResult);
+        BtmWriteLinkSupervisionTimeout(connectionHandle);
+    }
+}
+
+static void BtmNotifyConnectionComplete(const HciConnectionCompleteEventParam *eventParam, BtAddr *addr,
+    const uint8_t *cod)
+{
+    BtmAclConnectCompleteParam connectCompleteParam = {0};
+    connectCompleteParam.status = eventParam->status;
+    connectCompleteParam.connectionHandle = eventParam->connectionHandle;
+    connectCompleteParam.addr = addr;
+    if (memcpy_s(connectCompleteParam.classOfDevice, COD_SIZE, cod, COD_SIZE) != EOK) {
+        LOG_ERROR("copy class of device failed");
+    }
+    connectCompleteParam.encyptionEnabled = eventParam->encryptionEnabled;
+
+    MutexLock(g_aclCallbackListLock);
+    ListNode *node = ListGetFirstNode(g_aclCallbackList);
+    while (node != NULL) {
+        BtmAclCallbacksBlock *block = (BtmAclCallbacksBlock *)ListGetNodeData(node);
+        if (block->callbacks->connectionComplete != NULL) {
+            block->callbacks->connectionComplete(&connectCompleteParam, block->context);
+        }
+        node = ListGetNextNode(node);
+    }
+    MutexUnlock(g_aclCallbackListLock);
+}
+
 NO_SANITIZE("cfi") static void BtmOnConnectionComplete(const HciConnectionCompleteEventParam *eventParam)
 {
     if (eventParam->linkType != HCI_LINK_TYPE_ACL ||
@@ -473,28 +553,10 @@ NO_SANITIZE("cfi") static void BtmOnConnectionComplete(const HciConnectionComple
         HciReadRemoteVersionInformationParam cmdParam = {0};
         cmdParam.connectionHandle = eventParam->connectionHandle;
         HCI_ReadRemoteVersionInformation(&cmdParam);
+        BtmUpdateLinkSupervisionTimeout(eventParam->connectionHandle);
     }
 
-    BtmAclConnectCompleteParam connectCompleteParam = {0};
-    connectCompleteParam.status = eventParam->status;
-    connectCompleteParam.connectionHandle = eventParam->connectionHandle;
-    connectCompleteParam.addr = &addr;
-    (void)memcpy_s(connectCompleteParam.classOfDevice, COD_SIZE, cod, COD_SIZE);
-    connectCompleteParam.encyptionEnabled = eventParam->encryptionEnabled;
-
-    MutexLock(g_aclCallbackListLock);
-
-    ListNode *node = ListGetFirstNode(g_aclCallbackList);
-    BtmAclCallbacksBlock *block = NULL;
-    while (node != NULL) {
-        block = (BtmAclCallbacksBlock *)ListGetNodeData(node);
-        if (block->callbacks->connectionComplete != NULL) {
-            block->callbacks->connectionComplete(&connectCompleteParam, block->context);
-        }
-        node = ListGetNextNode(node);
-    }
-
-    MutexUnlock(g_aclCallbackListLock);
+    BtmNotifyConnectionComplete(eventParam, &addr, cod);
 }
 
 static void BtmOnConnectionIndication(const HciConnectionIndicationEventParam *eventParam)
@@ -2429,6 +2491,8 @@ static HciEventCallbacks g_hciEventCallbacks = {
     .commandStatus = BtmAclOnCommandStatus,
     .roleChange = BtmOnRoleChange,
     .readRemoteExtendedFeaturesComplete = BtmOnReadRemoteExtendedFeaturesComplete,
+    .readLinkSupervisionTimeoutComplete = BtmOnReadLinkSupervisionTimeoutComplete,
+    .writeLinkSupervisionTimeoutComplete = BtmOnWriteLinkSupervisionTimeoutComplete,
 
     .readRssiComplete = BtmOnReadRssiComplete,
 
