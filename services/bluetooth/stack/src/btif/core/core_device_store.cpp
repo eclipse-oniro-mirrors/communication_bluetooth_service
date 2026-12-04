@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "btif/common/btif_constants.h"
+#include "btif/common/bt_log_addr.h"
 #include "gap_if.h"
 #include "log.h"
 #include "securec.h"
@@ -41,12 +42,30 @@ namespace {
 
 constexpr char DEVICE_STORE_MAGIC[4] = {'B', 'T', 'D', 'S'};
 constexpr uint8_t DEVICE_STORE_VERSION_V1 = 1;
-constexpr uint8_t DEVICE_STORE_VERSION = 2;
+constexpr uint8_t DEVICE_STORE_VERSION_V2 = 2;
+constexpr uint8_t DEVICE_STORE_VERSION_V3 = 3;
+constexpr uint8_t DEVICE_STORE_VERSION_V4 = 4;
+constexpr uint8_t DEVICE_STORE_VERSION_V5 = 5;
+/* v3 adds the identity block, v4 the LE encryption parameters, v5 the
+ * synthesized class of device, v6 the PnP ID; each new block is gated by
+ * the version byte and its own flag. Older files decode unchanged. */
+constexpr uint8_t DEVICE_STORE_VERSION_V6 = 6;
+constexpr uint8_t DEVICE_STORE_VERSION = DEVICE_STORE_VERSION_V6;
 constexpr size_t DEVICE_STORE_HEADER_SIZE = 4 + 1 + 2;
 constexpr uint8_t FLAG_PAIRED = 0x01;
 constexpr uint8_t FLAG_BOND = 0x02;
 constexpr uint8_t FLAG_NAME = 0x04;
 constexpr uint8_t FLAG_UUIDS = 0x08;
+constexpr uint8_t FLAG_IDENTITY = 0x10;
+constexpr uint8_t FLAG_ENC_PARAMS = 0x20;
+constexpr uint8_t FLAG_COD = 0x40;
+/* v6 tail: a second flags byte precedes the PnP block at the record tail so
+ * v5 and older files keep their fixed layout. */
+constexpr uint8_t FLAG_PNP = 0x01;
+constexpr uint8_t FLAG_BONDED_SEQ = 0x02;
+/* Bit-only flag, no payload bytes: older readers ignore the bit and keep the
+ * zero default, so the record layout stays v6-compatible. */
+constexpr uint8_t FLAG_AUTHENTICATED = 0x04;
 
 }  // namespace
 }  // namespace btif
@@ -133,6 +152,142 @@ uint16_t Get16(const std::vector<uint8_t> &data, size_t offset)
            (static_cast<uint16_t>(data[offset + 1]) << bluetooth::btif::kBitsPerByte);
 }
 
+constexpr size_t K_UINT8_SIZE = sizeof(uint8_t);
+constexpr size_t K_UINT16_SIZE = sizeof(uint16_t);
+constexpr size_t K_UINT64_SIZE = sizeof(uint64_t);
+/* The v6 tail PnP ID carries vendor, product and version. */
+constexpr size_t PNP_ID_FIELD_COUNT = 3;
+
+void Put32(std::vector<uint8_t> &data, uint32_t value)
+{
+    for (size_t index = 0; index < kUint32Size; index++) {
+        data.push_back(static_cast<uint8_t>((value >> (index * bluetooth::btif::kBitsPerByte)) &
+            bluetooth::btif::kByteMask));
+    }
+}
+
+uint32_t Get32(const std::vector<uint8_t> &data, size_t offset)
+{
+    uint32_t value = 0;
+    for (size_t index = 0; index < kUint32Size; index++) {
+        value |= static_cast<uint32_t>(data[offset + index]) << (index * bluetooth::btif::kBitsPerByte);
+    }
+    return value;
+}
+
+void Put64(std::vector<uint8_t> &data, uint64_t value)
+{
+    for (size_t index = 0; index < K_UINT64_SIZE; index++) {
+        data.push_back(static_cast<uint8_t>((value >> (index * bluetooth::btif::kBitsPerByte)) &
+            bluetooth::btif::kByteMask));
+    }
+}
+
+uint64_t Get64(const std::vector<uint8_t> &data, size_t offset)
+{
+    uint64_t value = 0;
+    for (size_t index = 0; index < K_UINT64_SIZE; index++) {
+        value |= static_cast<uint64_t>(data[offset + index]) << (index * bluetooth::btif::kBitsPerByte);
+    }
+    return value;
+}
+
+uint8_t BuildRecordFlags(const DeviceStoreRecord &record)
+{
+    uint8_t flags = 0;
+    if (record.paired) {
+        flags |= FLAG_PAIRED;
+    }
+    if (record.hasBond) {
+        flags |= FLAG_BOND;
+    }
+    if (!record.name.empty()) {
+        flags |= FLAG_NAME;
+    }
+    if (!record.uuids.empty()) {
+        flags |= FLAG_UUIDS;
+    }
+    if (record.hasIdentity) {
+        flags |= FLAG_IDENTITY;
+    }
+    if (record.hasEncParams) {
+        flags |= FLAG_ENC_PARAMS;
+    }
+    if (record.hasCod) {
+        flags |= FLAG_COD;
+    }
+    return flags;
+}
+
+void EncodeRecordHeader(const DeviceStoreRecord &record, uint8_t flags, std::vector<uint8_t> &data)
+{
+    data.insert(data.end(), record.address.begin(), record.address.end());
+    data.push_back(flags);
+    data.push_back(record.transport);
+    data.push_back(record.addressType);
+    data.push_back(record.keyType);
+    if (record.hasBond) {
+        data.insert(data.end(), record.linkKey.begin(), record.linkKey.end());
+    }
+    if (record.hasEncParams) {
+        Put16(data, record.ediv);
+        Put64(data, record.rand);
+    }
+    if (record.hasCod) {
+        Put32(data, record.cod);
+    }
+    if (record.hasIdentity) {
+        data.insert(data.end(), record.irk.begin(), record.irk.end());
+        data.insert(data.end(), record.identityAddr.begin(), record.identityAddr.end());
+        data.push_back(record.identityAddrType);
+    }
+}
+
+void EncodeRecordNameAndUuids(const DeviceStoreRecord &record, std::vector<uint8_t> &data)
+{
+    if (!record.name.empty()) {
+        uint8_t nameLength = static_cast<uint8_t>(std::min(record.name.size(), BTIF_DEVICE_MAX_NAME));
+        data.push_back(nameLength);
+        data.insert(data.end(), record.name.begin(), record.name.begin() + nameLength);
+    }
+
+    uint8_t uuidCount = static_cast<uint8_t>(std::min(record.uuids.size(), BTIF_DEVICE_MAX_UUIDS));
+    data.push_back(uuidCount);
+    for (size_t index = 0; index < uuidCount; index++) {
+        data.insert(data.end(), record.uuids[index].begin(), record.uuids[index].end());
+    }
+}
+
+void EncodeRecordTail(const DeviceStoreRecord &record, std::vector<uint8_t> &data)
+{
+    uint8_t flags2 = 0;
+    if (record.hasPnp) {
+        flags2 |= FLAG_PNP;
+    }
+    if (record.bondedSeq != 0) {
+        flags2 |= FLAG_BONDED_SEQ;
+    }
+    if (record.authenticated) {
+        flags2 |= FLAG_AUTHENTICATED;
+    }
+    data.push_back(flags2);
+    if (record.hasPnp) {
+        Put16(data, record.pnpVendor);
+        Put16(data, record.pnpProduct);
+        Put16(data, record.pnpVersion);
+    }
+    if (record.bondedSeq != 0) {
+        Put32(data, record.bondedSeq);
+    }
+}
+
+void EncodeRecord(const DeviceStoreRecord &record, std::vector<uint8_t> &data)
+{
+    EncodeRecordHeader(record, BuildRecordFlags(record), data);
+    EncodeRecordNameAndUuids(record, data);
+    EncodeRecordTail(record, data);
+}
+
 std::vector<uint8_t> Encode(const std::vector<DeviceStoreRecord> &records)
 {
     std::vector<uint8_t> data;
@@ -141,44 +296,64 @@ std::vector<uint8_t> Encode(const std::vector<DeviceStoreRecord> &records)
     Put16(data, static_cast<uint16_t>(records.size()));
 
     for (const auto &record : records) {
-        data.insert(data.end(), record.address.begin(), record.address.end());
-        uint8_t flags = 0;
-        if (record.paired) {
-            flags |= FLAG_PAIRED;
-        }
-        if (record.hasBond) {
-            flags |= FLAG_BOND;
-        }
-        if (!record.name.empty()) {
-            flags |= FLAG_NAME;
-        }
-        if (!record.uuids.empty()) {
-            flags |= FLAG_UUIDS;
-        }
-        data.push_back(flags);
-        data.push_back(record.transport);
-        data.push_back(record.addressType);
-        data.push_back(record.keyType);
-        if (record.hasBond) {
-            data.insert(data.end(), record.linkKey.begin(), record.linkKey.end());
-        }
-
-        if ((flags & FLAG_NAME) != 0) {
-            uint8_t nameLength = static_cast<uint8_t>(std::min(record.name.size(), BTIF_DEVICE_MAX_NAME));
-            data.push_back(nameLength);
-            data.insert(data.end(), record.name.begin(), record.name.begin() + nameLength);
-        }
-
-        uint8_t uuidCount = static_cast<uint8_t>(std::min(record.uuids.size(), BTIF_DEVICE_MAX_UUIDS));
-        data.push_back(uuidCount);
-        for (size_t index = 0; index < uuidCount; index++) {
-            data.insert(data.end(), record.uuids[index].begin(), record.uuids[index].end());
-        }
+        EncodeRecord(record, data);
     }
     return data;
 }
 
-bool DecodeRecordHeader(const std::vector<uint8_t> &data, size_t &offset, uint8_t &flags, DeviceStoreRecord &record)
+/* v4 encryption parameters (ediv/rand); on encode they are written
+ * immediately after the link key and before the identity block, so they
+ * are decoded here in the same position. Older files carry neither flag
+ * nor bytes and keep the zero-initialised defaults. */
+bool DecodeEncParams(const std::vector<uint8_t> &data, size_t &offset, DeviceStoreRecord &record)
+{
+    if (offset + K_UINT16_SIZE + K_UINT64_SIZE > data.size()) {
+        return false;
+    }
+    record.ediv = Get16(data, offset);
+    offset += K_UINT16_SIZE;
+    record.rand = Get64(data, offset);
+    offset += K_UINT64_SIZE;
+    record.hasEncParams = true;
+    return true;
+}
+
+/* v5 synthesized class of device; on encode it is written after the
+ * encryption parameters and before the identity block, so it is decoded
+ * in the same position below. Older files carry neither flag nor bytes. */
+bool DecodeCod(const std::vector<uint8_t> &data, size_t &offset, DeviceStoreRecord &record)
+{
+    if (offset + kUint32Size > data.size()) {
+        return false;
+    }
+    record.cod = Get32(data, offset);
+    offset += kUint32Size;
+    record.hasCod = true;
+    return true;
+}
+
+/* v3 identity block; v2 and older records simply carry no identity. */
+bool DecodeIdentity(const std::vector<uint8_t> &data, size_t &offset, DeviceStoreRecord &record)
+{
+    if (offset + BTIF_DEVICE_LINK_KEY_SIZE + BTIF_DEVICE_ADDRESS_SIZE + K_UINT8_SIZE > data.size()) {
+        return false;
+    }
+    if (memcpy_s(record.irk.data(), record.irk.size(), data.data() + offset, BTIF_DEVICE_LINK_KEY_SIZE) != EOK) {
+        return false;
+    }
+    offset += BTIF_DEVICE_LINK_KEY_SIZE;
+    if (memcpy_s(record.identityAddr.data(), record.identityAddr.size(), data.data() + offset,
+        BTIF_DEVICE_ADDRESS_SIZE) != EOK) {
+        return false;
+    }
+    offset += BTIF_DEVICE_ADDRESS_SIZE;
+    record.identityAddrType = data[offset++];
+    record.hasIdentity = true;
+    return true;
+}
+
+bool DecodeRecordHeader(
+    const std::vector<uint8_t> &data, size_t &offset, uint8_t version, uint8_t &flags, DeviceStoreRecord &record)
 {
     if (offset + BTIF_DEVICE_ADDRESS_SIZE + bluetooth::btif::kUint32Size > data.size()) {
         return false;
@@ -203,24 +378,36 @@ bool DecodeRecordHeader(const std::vector<uint8_t> &data, size_t &offset, uint8_
         }
         offset += BTIF_DEVICE_LINK_KEY_SIZE;
     }
+    if (version >= DEVICE_STORE_VERSION_V4 && (flags & FLAG_ENC_PARAMS) != 0 &&
+        !DecodeEncParams(data, offset, record)) {
+        return false;
+    }
+    if (version >= DEVICE_STORE_VERSION_V5 && (flags & FLAG_COD) != 0 && !DecodeCod(data, offset, record)) {
+        return false;
+    }
+    if (version >= DEVICE_STORE_VERSION_V3 && (flags & FLAG_IDENTITY) != 0 &&
+        !DecodeIdentity(data, offset, record)) {
+        return false;
+    }
     return true;
 }
 
-bool DecodeRecordBody(
-    const std::vector<uint8_t> &data, uint8_t version, uint8_t flags, size_t &offset, DeviceStoreRecord &record)
+bool DecodeName(const std::vector<uint8_t> &data, size_t &offset, DeviceStoreRecord &record)
 {
-    if (version == DEVICE_STORE_VERSION_V1 || (flags & FLAG_NAME) != 0) {
-        if (offset >= data.size()) {
-            return false;
-        }
-        uint8_t nameLength = data[offset++];
-        if (nameLength > BTIF_DEVICE_MAX_NAME || offset + nameLength > data.size()) {
-            return false;
-        }
-        record.name.assign(reinterpret_cast<const char *>(data.data() + offset), nameLength);
-        offset += nameLength;
+    if (offset >= data.size()) {
+        return false;
     }
+    uint8_t nameLength = data[offset++];
+    if (nameLength > BTIF_DEVICE_MAX_NAME || offset + nameLength > data.size()) {
+        return false;
+    }
+    record.name.assign(reinterpret_cast<const char *>(data.data() + offset), nameLength);
+    offset += nameLength;
+    return true;
+}
 
+bool DecodeUuids(const std::vector<uint8_t> &data, size_t &offset, DeviceStoreRecord &record)
+{
     if (offset >= data.size()) {
         return false;
     }
@@ -240,6 +427,55 @@ bool DecodeRecordBody(
     return true;
 }
 
+/* v6 PnP ID behind the tail flags byte; older files end at the uuids. */
+bool DecodeRecordTail(const std::vector<uint8_t> &data, size_t &offset, DeviceStoreRecord &record)
+{
+    if (offset >= data.size()) {
+        return false;
+    }
+    uint8_t flags2 = data[offset++];
+    if ((flags2 & FLAG_PNP) != 0) {
+        if (offset + K_UINT16_SIZE * PNP_ID_FIELD_COUNT > data.size()) {
+            return false;
+        }
+        record.pnpVendor = Get16(data, offset);
+        offset += K_UINT16_SIZE;
+        record.pnpProduct = Get16(data, offset);
+        offset += K_UINT16_SIZE;
+        record.pnpVersion = Get16(data, offset);
+        offset += K_UINT16_SIZE;
+        record.hasPnp = true;
+    }
+    if ((flags2 & FLAG_BONDED_SEQ) != 0) {
+        if (offset + kUint32Size > data.size()) {
+            return false;
+        }
+        record.bondedSeq = Get32(data, offset);
+        offset += kUint32Size;
+    }
+    record.authenticated = (flags2 & FLAG_AUTHENTICATED) != 0;
+    return true;
+}
+
+bool DecodeRecordBody(
+    const std::vector<uint8_t> &data, uint8_t version, uint8_t flags, size_t &offset, DeviceStoreRecord &record)
+{
+    if (version == DEVICE_STORE_VERSION_V1 || (flags & FLAG_NAME) != 0) {
+        if (!DecodeName(data, offset, record)) {
+            return false;
+        }
+    }
+
+    if (!DecodeUuids(data, offset, record)) {
+        return false;
+    }
+
+    if (version >= DEVICE_STORE_VERSION_V6 && !DecodeRecordTail(data, offset, record)) {
+        return false;
+    }
+    return true;
+}
+
 bool Decode(const std::vector<uint8_t> &data, std::vector<DeviceStoreRecord> &records)
 {
     if (data.size() < DEVICE_STORE_HEADER_SIZE ||
@@ -247,7 +483,9 @@ bool Decode(const std::vector<uint8_t> &data, std::vector<DeviceStoreRecord> &re
         return false;
     }
     const uint8_t version = data[4];
-    if (version != DEVICE_STORE_VERSION_V1 && version != DEVICE_STORE_VERSION) {
+    if (version != DEVICE_STORE_VERSION_V1 && version != DEVICE_STORE_VERSION_V2 &&
+        version != DEVICE_STORE_VERSION_V3 && version != DEVICE_STORE_VERSION_V4 &&
+        version != DEVICE_STORE_VERSION_V5 && version != DEVICE_STORE_VERSION) {
         return false;
     }
 
@@ -260,7 +498,7 @@ bool Decode(const std::vector<uint8_t> &data, std::vector<DeviceStoreRecord> &re
     for (size_t index = 0; index < count; index++) {
         DeviceStoreRecord record;
         uint8_t flags = 0;
-        if (!DecodeRecordHeader(data, offset, flags, record)) {
+        if (!DecodeRecordHeader(data, offset, version, flags, record)) {
             return false;
         }
         if (!DecodeRecordBody(data, version, flags, offset, record)) {
@@ -541,4 +779,85 @@ bool CoreDeviceStore::GetName(const RawAddress &address, std::string &name)
 void CoreDeviceStore::ForgetName(const RawAddress &address)
 {
     CoreForgetRemoteName(address);
+}
+
+/* Returns true when the cached class was added or updated. */
+static bool ApplyRemoteClass(
+    std::vector<bluetooth::btif::DeviceStoreRecord> &records, const RawAddress &address, uint32_t cod)
+{
+    for (auto &record : records) {
+        if (std::equal(record.address.begin(), record.address.end(), address.address)) {
+            if (!record.hasCod || record.cod != cod) {
+                record.hasCod = true;
+                record.cod = cod;
+                return true;
+            }
+            return false;
+        }
+    }
+    bluetooth::btif::DeviceStoreRecord record;
+    if (memcpy_s(record.address.data(), record.address.size(), address.address, RawAddress::kLength) != EOK) {
+        return false;
+    }
+    record.hasCod = true;
+    record.cod = cod;
+    records.push_back(record);
+    return true;
+}
+
+bool CoreDeviceStore::GetRemoteClass(const RawAddress &address, uint32_t &cod)
+{
+    std::array<uint8_t, BTIF_DEVICE_ADDRESS_SIZE> key = {};
+    if (memcpy_s(key.data(), key.size(), address.address, RawAddress::kLength) != EOK) {
+        return false;
+    }
+    CoreDeviceStoreLoad();
+    std::lock_guard<std::mutex> lock(::CoreDeviceStore::GetInstance().GetState().store.mutex);
+    auto it = ::CoreDeviceStore::GetInstance().GetState().store.records.find(bluetooth::btif::AddressKey(key));
+    if (it == ::CoreDeviceStore::GetInstance().GetState().store.records.end() || !it->second.hasCod) {
+        return false;
+    }
+    cod = it->second.cod;
+    return true;
+}
+
+void CoreDeviceStore::CacheRemoteClass(const RawAddress &address, uint32_t cod)
+{
+    if (cod == 0) {
+        return;
+    }
+    /* Front gate: a merged broadcast report repeats the peer's class on every
+     * advertisement; a single locked lookup replaces the full-table Snapshot
+     * copy this gate used to pay on the broadcast hot path. */
+    uint32_t cachedCod = 0;
+    if (GetRemoteClass(address, cachedCod) && cachedCod == cod) {
+        HILOGD("remote class unchanged, skip store update");
+        return;
+    }
+    bool changed = false;
+    (void)Update([&address, cod, &changed](std::vector<DeviceStoreRecord> &records) {
+        changed = ApplyRemoteClass(records, address, cod);
+    });
+    if (changed) {
+        HILOGI("cached remote class addr=%{public}s cod=0x%{public}x",
+            BtLogAnonAddr(address.ToString()).c_str(), cod);
+    }
+}
+
+std::vector<DeviceStoreRecord> CoreDeviceStore::FindByPnp(uint16_t vendor, uint16_t product, bool leBond)
+{
+    std::vector<DeviceStoreRecord> matches;
+    auto records = Snapshot();
+    for (const auto &record : records) {
+        if (!record.hasBond || !record.hasPnp || record.pnpVendor != vendor || record.pnpProduct != product) {
+            continue;
+        }
+        /* Same effective-transport rule as FindByPnp above: a dual-mode peer
+         * keeps one record per transport even with an identical PnP ID. */
+        if (record.hasIdentity != leBond) {
+            continue;
+        }
+        matches.push_back(record);
+    }
+    return matches;
 }

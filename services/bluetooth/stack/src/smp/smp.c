@@ -312,6 +312,9 @@ static void SMP_StartPairTask(void *context)
     LOG_DEBUG("%{public}s", __FUNCTION__);
     if (g_smpPairMng.state == SMP_STATE_PAIRING) {
         LOG_ERROR("It's already pairing state.");
+        /* Busy is a failure for this attempt; the tail then generates the
+         * pair-failed result so the upper layer is not left pairing forever. */
+        ret = SMP_ERR_INVAL_STATE;
     } else if (SMP_GetScOobMng()->state == SMP_STATE_SC_OOB_DATA_GENERATING) {
         LOG_ERROR("It's already SC OOB data generating state.");
         ret = SMP_ERR_INVAL_STATE;
@@ -458,7 +461,10 @@ int SMP_RemotePairRequestReply(
     if (ctx->accept) {
         (void)memcpy_s(&ctx->localAddr, sizeof(BtAddr), localAddr, sizeof(ctx->localAddr));
         (void)memcpy_s(&ctx->peerAddr, sizeof(BtAddr), peerAddr, sizeof(ctx->peerAddr));
-        (void)memcpy_s(&ctx->param, sizeof(BtAddr), param, sizeof(ctx->param));
+        if (memcpy_s(&ctx->param, sizeof(ctx->param), param, sizeof(ctx->param)) != EOK) {
+            MEM_MALLOC.free(ctx);
+            return SMP_ERR_INVAL_PARAM;
+        }
     }
     int ret = BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_SMP, SMP_RemotePairReqReplyTask, (void *)ctx);
     if (ret != SMP_SUCCESS) {
@@ -1577,6 +1583,11 @@ static void SMP_GenPairRetNormal(uint16_t handle, uint8_t status)
         }
         pairResult.localKeyDist = g_smpPairMng.local.keyDist;
         pairResult.peerKeyDist = g_smpPairMng.peer.keyDist;
+        if (SMP_PAIR_TYPE_SECURE_CONNECTION == g_smpPairMng.pairType) {
+            // SC 下 LTK 由 f5 双方各自派生，需恢复 ENC_KEY 位供上层保存本地/对端 LTK
+            pairResult.localKeyDist = pairResult.localKeyDist | SMP_KEY_DIST_BIT_ENC_KEY;
+            pairResult.peerKeyDist = pairResult.peerKeyDist | SMP_KEY_DIST_BIT_ENC_KEY;
+        }
         (void)memcpy_s(pairResult.localLTK, SMP_LTK_LEN, g_smpPairMng.local.LTK, SMP_LTK_LEN);
         pairResult.localEdiv = g_smpPairMng.local.masterIdEdiv;
         (void)memcpy_s(

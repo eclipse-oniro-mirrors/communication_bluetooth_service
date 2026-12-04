@@ -24,6 +24,8 @@ namespace btif {
 
 inline constexpr uint32_t kInquiryLength = 10;
 inline constexpr uint32_t kScanDutyDenominator = 2;
+/* Suppression window between device-found reports for the same advertiser. */
+inline constexpr uint32_t kBleDiscoveryDedupMs = 1000;
 inline constexpr uint32_t kLeScanIntervalMin = 0x0004;
 inline constexpr uint32_t kLeScanIntervalMax = 0x4000;
 inline constexpr uint32_t kLeScanWindowMin = 0x0004;
@@ -57,6 +59,8 @@ inline constexpr size_t kBitsPerByte = 8;
 inline constexpr uint8_t kByteMask = 0xFF;
 inline constexpr size_t kUint32Size = 4;
 inline constexpr int kNamePropertyCount = 2;
+/* BDADDR + NAME + CLASS_OF_DEVICE + TYPE_OF_DEVICE at most. */
+inline constexpr int kRemotePropertyCount = 4;
 inline constexpr uint32_t kLeConnectStartDelayUs = 300000;
 inline constexpr uint8_t kEirTypeShortenedLocalName = 0x08;
 inline constexpr uint8_t kEirTypeCompleteLocalName = 0x09;

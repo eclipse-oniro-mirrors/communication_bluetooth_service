@@ -1836,6 +1836,21 @@ bool BTM_IsControllerSupportLeExtendedAdvertising()
     return HciSupportLeExtendedAdvertising(g_leReadLocalSupportedFeaturesResult.leFeatures.raw);
 }
 
+bool BTM_IsControllerSupportLeSetExtendedScanParameters()
+{
+    return HciSupportLeSetExtendedScanParameters(g_readLocalSupportedCommandsResult.supportedCommands);
+}
+
+bool BTM_IsControllerSupportLeSetExtendedScanEnable()
+{
+    return HciSupportLeSetExtendedScanEnable(g_readLocalSupportedCommandsResult.supportedCommands);
+}
+
+bool BTM_IsControllerSupportLeExtendedCreateConnection()
+{
+    return HciSupportLeExtendedCreateConnection(g_readLocalSupportedCommandsResult.supportedCommands);
+}
+
 bool BTM_IsControllerSupportLeDataPacketLengthExtension()
 {
     return HciSupportLeDataPacketLengthExtension(g_leReadLocalSupportedFeaturesResult.leFeatures.raw);

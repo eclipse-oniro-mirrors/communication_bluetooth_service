@@ -89,6 +89,24 @@ static void GapFreeLeAuthenticationRequest(void *ctx)
     MEM_MALLOC.free(param);
 }
 
+/* 这些配对方式必须带一个供用户查看/确认的值；Just Works 与 Passkey Entry 不需要，
+ * 所以 GapAllocLeAuthenticationRequestValue 对它们返回 NULL 是正常结果，不是分配失败。
+ * 用同一个枚举集合来判定，避免两处列举再次漂移。 */
+static bool GapLeAuthenticationRequestHasValue(uint8_t pairMethod)
+{
+    switch (pairMethod) {
+        case SMP_PAIR_METHOD_PASSKEY_DISPLAY:
+        case SMP_PAIR_METHOD_NUMERIC_COMPARISON:
+        case SMP_PAIR_METHOD_OOB_LEGACY:
+        case SMP_PAIR_METHOD_OOB_SC_BOTH_SIDE_SEND_RECV:
+        case SMP_PAIR_METHOD_OOB_SC_LOCAL_SEND_PEER_RECV:
+        case SMP_PAIR_METHOD_OOB_SC_LOCAL_RECV_PEER_SEND:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static uint8_t *GapAllocLeAuthenticationRequestValue(uint8_t pairMethod, const uint8_t *displayValue)
 {
     uint8_t valueLength;
@@ -113,6 +131,10 @@ static uint8_t *GapAllocLeAuthenticationRequestValue(uint8_t pairMethod, const u
             return NULL;
     }
 
+    if (displayValue == NULL) {
+        return NULL;
+    }
+
     value = MEM_MALLOC.alloc(valueLength);
     if (value != NULL) {
         (void)memcpy_s(value, valueLength, displayValue, valueLength);
@@ -133,7 +155,10 @@ static void GapRecvLeAuthenticationRequest(uint16_t handle, uint8_t pairMethod, 
     smParam->handle = handle;
     smParam->pairMethod = pairMethod;
     smParam->displayValue = GapAllocLeAuthenticationRequestValue(pairMethod, displayValue);
-    if (smParam->displayValue == NULL && displayValue != NULL) {
+    /* 只有“需要展示值”的配对方式才把 NULL 视为分配失败。Just Works 时 SMP 会传一个非空
+     * 指针进来，但这里本来就不分配值，按旧判定会被误认为 Alloc error 并直接丢弃整条
+     * 确认请求，导致上层永远收不到确认通知，SC Just Works 只能等 30s 超时。 */
+    if (GapLeAuthenticationRequestHasValue(pairMethod) && smParam->displayValue == NULL) {
         MEM_MALLOC.free(smParam);
         LOG_ERROR("%{public}s: Alloc error.", __FUNCTION__);
         return;

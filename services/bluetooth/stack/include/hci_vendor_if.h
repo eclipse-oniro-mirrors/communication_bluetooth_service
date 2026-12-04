@@ -14,7 +14,7 @@
  */
 
 /**
- * @file hci_if.h
+ * @file hci_vendor_if.h
  *
  * @brief Interface of bluetooth hci vendor cmd
  *
@@ -31,9 +31,13 @@ extern "C" {
 
 #define HCI_COMMAND_OGF_VENDOR_SPECIFIC 0x3F
 
+struct Packet; /* forward declaration, avoid including packet.h here */
+
 typedef struct {
     void (*hciCommandCompleteEvent)(uint16_t opCode, const void *param, uint8_t paramLength, void *context);
     void (*hciVendorClosed)(void *context);
+    void (*hciCommandFailedEvent)(uint16_t opCode, uint8_t status, void *context);
+    void (*hciVendorSpecificEvent)(uint8_t subevent, const void *payload, uint8_t length, void *context);
 } HCIVendorEventCallback;
 
 /**
@@ -65,6 +69,17 @@ BTSTACK_API int HCIVIF_DeregisterVendorEventCallback(const HCIVendorEventCallbac
  */
 int BTSTACK_API HCIVIF_SendCmd(uint16_t opCode, const void *param, size_t paramLength);
 
+#ifdef BT_STACK_TEST
+/**
+ * @brief       Test-only hook for HCIVIF_SendCmd.
+ *              When set, all vendor commands sent through HCIVIF_SendCmd are
+ *              redirected to @p hook instead of the real HCI transport. Pass
+ *              NULL to restore the production path.
+ */
+typedef int (*HCIVIF_SendCmdHook)(uint16_t opCode, const void *param, size_t paramLength);
+void HCIVIF_SetSendCmdHook(HCIVIF_SendCmdHook hook);
+#endif
+
 /**
  * @brief       Receive a vendor commannd complete event
  *
@@ -73,6 +88,16 @@ int BTSTACK_API HCIVIF_SendCmd(uint16_t opCode, const void *param, size_t paramL
  * @param       paramLength         The event parameter length.
  */
 void HciEventOnVendorCommandComplete(uint16_t opCode, const void *param, uint8_t paramLength);
+
+/**
+ * @brief       Broadcast a vendor command failure (timeout, unknown command, etc.).
+ */
+void HciEventOnVendorCommandFailed(uint16_t opCode, uint8_t status);
+
+/**
+ * @brief       Dispatch a Vendor Specific Event (event code 0xFF).
+ */
+void HciEventOnVendorSpecificEvent(struct Packet *packet);
 
 /**
  * @brief       Initialize function for hci vendor cmd/event.

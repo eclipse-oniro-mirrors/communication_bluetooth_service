@@ -29,7 +29,7 @@ public:
     enum class Caller : uint8_t {
         NONE = 0,
         GATT = 1,
-        // Bit 1 is reserved for the removed discovery caller.
+        DISCOVERY = 0x02,
         FRAMEWORK = 0x04,
     };
 
@@ -54,6 +54,7 @@ public:
     bool NeedScan() const;
     uint8_t GetCallerMask() const;
     void SetGattParam(const Param &param);
+    void SetDiscoveryParam(const Param &param);
     OptimalParam GetOptimalParam() const;
 
 private:
@@ -61,6 +62,7 @@ private:
     uint16_t noCallerWindow_;
     uint8_t callers_ = 0;
     Param gatt_;
+    Param discovery_;
 };
 
 } // namespace btif

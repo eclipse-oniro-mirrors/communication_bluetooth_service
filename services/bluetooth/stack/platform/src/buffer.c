@@ -28,10 +28,6 @@ typedef struct Buffer {
 
 Buffer *BufferMalloc(uint32_t size)
 {
-    if (size == 0) {
-        return NULL;
-    }
-
     Buffer *buf = (Buffer *)calloc(1, (sizeof(Buffer) + size));
     if (buf == NULL) {
         return NULL;

@@ -1480,3 +1480,9 @@ void HciEventOnControllerBasebandCommandComplete(uint16_t opCode, const void *pa
         func(param, length);
     }
 }
+
+bool HciEventOnControllerBasebandHasCompleteHandler(uint16_t opCode)
+{
+    uint16_t ocf = GET_OCF(opCode);
+    return (ocf <= CONTROLLERBASEBAND_OCF_MAX) && (g_controllerBasebandCommandCompleteMap[ocf] != NULL);
+}

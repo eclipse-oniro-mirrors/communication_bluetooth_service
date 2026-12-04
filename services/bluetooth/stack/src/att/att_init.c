@@ -179,6 +179,7 @@ static void ATT_StartUp()
         return;
     }
 
+    AttLeSubscriberLockInit();
     AttAsyncProcess(ATT_StartUpAsync, ATT_StartUpAsyncDestroy, NULL);
 
     return;
@@ -266,6 +267,7 @@ static void ATT_Clearup()
 {
     LOG_INFO("%{public}s enter", __FUNCTION__);
 
+    AttLeSubscriberLockDeinit();
     return;
 }
 

@@ -114,6 +114,18 @@ typedef struct {
  * or assign each member explicitly. C++11/14/17 callers must use explicit per-member
  * assignment because designated initializers are only available from C++20 onward.
  */
+/* Secondary subscriber for the two events the BTIF advertiser needs but the
+ * service layer already owns the primary GapExAdvCallback slot. Handle is
+ * carried explicitly because the HCI Set Param Complete has no handle field. */
+typedef struct {
+    void (*exAdvSetParamResult)(uint8_t status, uint8_t advHandle, uint8_t selectTxPower, void *context);
+    void (*exAdvTerminatedAdvSet)(
+        uint8_t status, uint8_t advHandle, uint16_t connectionHandle, uint8_t completedNumber, void *context);
+    /* Delivered when the controller confirms removal of an advertising set.
+     * BTIF uses it to recycle the handle only after the command completes. */
+    void (*exAdvRemoveHandleResult)(uint8_t status, uint8_t advHandle, void *context);
+} GapExAdvRouterCallback;
+
 typedef struct {
     void (*exAdvSetRandAddrResult)(uint8_t status, void *context);
     void (*exAdvSetParamResult)(uint8_t status, uint8_t selectTxPower, void *context);
@@ -724,6 +736,18 @@ BTSTACK_API int GAPIF_LeExAdvGetMaxHandleNum(uint8_t *num);
 BTSTACK_API int GAPIF_RegisterExAdvCallback(const GapExAdvCallback *callback, void *context);
 
 /**
+ * @brief       Register the secondary extended-advertising router callback
+ * @details     Coexists with GAPIF_RegisterExAdvCallback; both subscribers
+ *              receive exAdvSetParamResult / exAdvTerminatedAdvSet.
+ */
+BTSTACK_API int GAPIF_RegisterExAdvRouterCallback(const GapExAdvRouterCallback *callback, void *context);
+
+/**
+ * @brief       Deregister the secondary extended-advertising router callback
+ */
+BTSTACK_API int GAPIF_DeregisterExAdvRouterCallback(void);
+
+/**
  * @brief       Deregister Extended advertising callback function
  * @return      @c BT_SUCCESS      : The function is executed successfully.
  *              @c otherwise        : The function is not executed successfully.
@@ -1287,6 +1311,38 @@ BTSTACK_API int GAPIF_RegisterLeConnCallback(const GapLeConnCallback *callback, 
  */
 BTSTACK_API int GAPIF_DeregisterLeConnCallback(void);
 
+/* Handle values returned by GAPIF_RegisterLeConnCallbackEx.
+ * Slot 0 is reserved for the legacy GAPIF_RegisterLeConnCallback entry point
+ * and is never issued by the Ex API. */
+#define GAP_LE_CONN_CALLBACK_EX_HANDLE_MIN 1U
+#define GAP_LE_CONN_CALLBACK_EX_HANDLE_INVALID 0xFFU
+
+/**
+ * @brief       Register an additional link layer control callback.
+ *              The stack holds a small fixed number of extra registrations
+ *              in addition to the legacy single-slot entry managed by
+ *              GAPIF_RegisterLeConnCallback / GAPIF_DeregisterLeConnCallback.
+ *              This lets independent modules (GATT client, GATT server)
+ *              each subscribe to the same set of HCI / L2CAP events without
+ *              overwriting one another.
+ * @param[in]   callback            link layer control callback
+ * @param[in]   context             link layer control callback context parameter
+ * @param[out]  handle              registration handle, used by
+ *                                  GAPIF_DeregisterLeConnCallbackEx
+ * @return      @c BT_SUCCESS      : A free slot was allocated.
+ *              @c BT_NO_MEMORY    : All Ex slots are occupied.
+ *              @c BT_BAD_PARAM    : callback or handle is NULL.
+ */
+BTSTACK_API int GAPIF_RegisterLeConnCallbackEx(const GapLeConnCallback *callback, void *context, uint8_t *handle);
+
+/**
+ * @brief       Deregister an Ex link layer control callback.
+ * @param[in]   handle              handle returned by GAPIF_RegisterLeConnCallbackEx
+ * @return      @c BT_SUCCESS      : The function is executed successfully.
+ *              @c otherwise        : The function is not executed successfully.
+ */
+BTSTACK_API int GAPIF_DeregisterLeConnCallbackEx(uint8_t handle);
+
 /**
  * @brief       Send Connection parameter update request
  * @param[in]   addr                target device address
@@ -1466,6 +1522,14 @@ BTSTACK_API int GAPIF_RegisterLeSecurityCallback(const GapLeSecurityCallback *ca
 BTSTACK_API int GAPIF_DeregisterLeSecurityCallback(void);
 
 /**
+ * @brief       Deregister BLE security callback by context
+ * @param[in]   context             BLE security callback context parameter
+ * @return      @c BT_SUCCESS      : The function is executed successfully.
+ *              @c otherwise        : The function is not executed successfully.
+ */
+BTSTACK_API int GAPIF_DeregisterLeSecurityCallbackByContext(void *context);
+
+/**
  * @brief       Respond remote encryption key of target device
  * @param[in]   addr                target device address
  * @param[in]   accept              accept or reject
@@ -1577,6 +1641,14 @@ BTSTACK_API int GAPIF_RegisterLePairCallback(const GapLePairCallback *callback, 
  *              @c otherwise        : The function is not executed successfully.
  */
 BTSTACK_API int GAPIF_DeregisterLePairCallback(void);
+
+/**
+ * @brief       Deregister BLE pair callback by context
+ * @param[in]   context             BLE pair callback context parameter
+ * @return      @c BT_SUCCESS      : The function is executed successfully.
+ *              @c otherwise        : The function is not executed successfully.
+ */
+BTSTACK_API int GAPIF_DeregisterLePairCallbackByContext(void *context);
 
 /**
  * @brief       Respond BLE pair feature request

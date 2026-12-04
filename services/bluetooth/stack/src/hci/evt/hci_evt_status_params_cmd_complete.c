@@ -227,3 +227,9 @@ void HciEventOnStatusParametersCommandComplete(uint16_t opCode, const void *para
         func(param, length);
     }
 }
+
+bool HciEventOnStatusParametersHasCompleteHandler(uint16_t opCode)
+{
+    uint16_t ocf = GET_OCF(opCode);
+    return (ocf <= STATUSPARAMETERS_OCF_MAX) && (g_statusParametersCommandCompleteMap[ocf] != NULL);
+}

@@ -56,15 +56,33 @@ void CoreBleScanPolicy::SetGattParam(const Param &param)
     gatt_ = param;
 }
 
+void CoreBleScanPolicy::SetDiscoveryParam(const Param &param)
+{
+    discovery_ = param;
+}
+
 CoreBleScanPolicy::OptimalParam CoreBleScanPolicy::GetOptimalParam() const
 {
     bool hasGatt = (HasCaller(Caller::GATT) || HasCaller(Caller::FRAMEWORK)) && gatt_.valid;
-    if (!hasGatt) {
+    if (!hasGatt && !HasCaller(Caller::DISCOVERY)) {
         return { defaultInterval_, noCallerWindow_, true };
     }
 
-    uint16_t window = std::min(gatt_.window, gatt_.interval);
-    return { gatt_.interval, window, gatt_.filterDuplicates };
+    if (hasGatt) {
+        /* A concurrent discovery session needs the scan responses, so the
+         * duplicate filter stays off whenever the discovery caller is active. */
+        bool filterDuplicates = gatt_.filterDuplicates && !HasCaller(Caller::DISCOVERY);
+        return { gatt_.interval, std::min(gatt_.window, gatt_.interval), filterDuplicates };
+    }
+    /* Discovery-only: low-duty parameters, duplicate filtering off so the
+     * scan responses survive for the ADV+SCAN_RSP merge. An invalid discovery
+     * param (never set) falls back to the no-caller constants verbatim,
+     * except the duplicate filter stays off - reopening it would starve the
+     * SCAN_RSP merge the discovery-only contract exists for. */
+    if (!discovery_.valid) {
+        return { defaultInterval_, noCallerWindow_, false };
+    }
+    return { discovery_.interval, std::min(discovery_.window, discovery_.interval), false };
 }
 
 } // namespace btif

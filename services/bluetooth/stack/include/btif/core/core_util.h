@@ -33,4 +33,15 @@ public:
 
 void CoreBootstrapNotifyDiscoveryState(bt_discovery_state_t state);
 
+/* Local adapter name (persisted by the adapter state).
+ * The GATT server uses it to build the default GAP Device Name attribute.
+ * CoreGetLocalDeviceName() keeps the historical const char* ABI; callers that
+ * need a stable snapshot should use CoreGetLocalDeviceNameCopy(). */
+/* Snapshot semantics: the thread_local cache is filled on FIRST call and never
+ * refreshed, so a rename on the same thread is not observed here. In-repo has
+ * zero callers of this ABI (GATT uses the Copy variant); a future caller that
+ * needs the live name must use CoreGetLocalDeviceNameCopy(). */
+const char *CoreGetLocalDeviceName();
+std::string CoreGetLocalDeviceNameCopy();
+
 #endif // BTIF_CORE_CORE_UTIL_H

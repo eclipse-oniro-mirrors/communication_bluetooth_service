@@ -18,6 +18,8 @@
 
 #include "btstack.h"
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -35,6 +37,24 @@ void BtmCloseAclConnectionByTransport(uint8_t transport);
 
 int BtmStartAutoConnection();
 int BtmStopAutoConnection();
+
+/* Unit D test hooks (create-command-family fallback lock). Only for the unit
+ * tests: production code touches the latch exclusively through
+ * BtmLeCreateMaybeLockExt. */
+bool BtmIsLeCreateExtOnlyForTest(void);
+void BtmSetLeCreateExtOnlyForTest(bool extOnly);
+void BtmResetLeCreateExtOnlyForTest(void);
+
+/* Malformed Command_Complete for LE_Create_Connection (no return parameters per
+ * Vol 4 Part E 7.8.12): carries the full watcher semantics (latch gate before the
+ * peer-addr-type marker is consumed, guarded retry). With this handler installed
+ * the hci layer no longer funnels the refusal to the connection-complete watcher,
+ * so this path is the primary one for CC-form controllers. When firmware fires
+ * both events for one rejection, only the retry slot flag is duplicate-safe; the
+ * later event's 0x0C teardown branch would destroy the CONNECTING record and
+ * whitelist entry the retry lives on (race registered: needs firmware
+ * double-fire evidence before a pending-retry-aware gate is added). */
+void BtmNotifyLeCreateCmdStatus(uint8_t status);
 
 #ifdef __cplusplus
 }

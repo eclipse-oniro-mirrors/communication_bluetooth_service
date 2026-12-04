@@ -113,6 +113,22 @@ int GAP_RegisterExAdvCallback(const GapExAdvCallback *callback, void *context);
 int GAP_DeregisterExAdvCallback(void);
 
 /**
+ * @brief       Register Extended advertising router callback function
+ * @param[in]   callback            Extended advertising router callback structure
+ * @param[in]   context             Extended advertising router callback context parameter
+ * @return      @c GAP_SUCCESS      : The function is executed successfully.
+ *              @c GAP_ERR_*        : The function is not executed successfully.
+ */
+int GAP_RegisterExAdvRouterCallback(const GapExAdvRouterCallback *callback, void *context);
+
+/**
+ * @brief       Deregister Extended advertising router callback function
+ * @return      @c GAP_SUCCESS      : The function is executed successfully.
+ *              @c GAP_ERR_*        : The function is not executed successfully.
+ */
+int GAP_DeregisterExAdvRouterCallback(void);
+
+/**
  * @brief       Set the random device address used by advertising.
  * @param[in]   advHandle           used to identify an advertising set (0x00-0xEF)
  * @param[in]   addr                random device address
@@ -912,6 +928,26 @@ int GAP_RegisterLeConnCallback(const GapLeConnCallback *callback, void *context)
 int GAP_DeregisterLeConnCallback(void);
 
 /**
+ * @brief       Register an additional link layer control callback.
+ *              Slot 0 is reserved for the legacy GAP_RegisterLeConnCallback
+ *              entry point; Ex slots start at GAP_LE_CONN_CALLBACK_EX_HANDLE_MIN.
+ * @param[in]   callback            link layer control callback
+ * @param[in]   context             link layer control callback context parameter
+ * @param[out]  handle              registration handle for GAP_DeregisterLeConnCallbackEx
+ * @return      @c GAP_SUCCESS      : A free slot was allocated.
+ *              @c GAP_ERR_*        : The function is not executed successfully.
+ */
+int GAP_RegisterLeConnCallbackEx(const GapLeConnCallback *callback, void *context, uint8_t *handle);
+
+/**
+ * @brief       Deregister an Ex link layer control callback.
+ * @param[in]   handle              handle returned by GAP_RegisterLeConnCallbackEx
+ * @return      @c GAP_SUCCESS      : The function is executed successfully.
+ *              @c GAP_ERR_*        : The function is not executed successfully.
+ */
+int GAP_DeregisterLeConnCallbackEx(uint8_t handle);
+
+/**
  * @brief       Register the LE power control callback.
  *              Receives the results of the LE power control operations, including the
  *              LE Enhanced Read Transmit Power Level, LE Path Loss Threshold and
@@ -972,6 +1008,14 @@ int GAP_RegisterLeSecurityCallback(const GapLeSecurityCallback *callback, void *
  *              @c GAP_ERR_*        : The function is not executed successfully.
  */
 int GAP_DeregisterLeSecurityCallback(void);
+
+/**
+ * @brief       Deregister BLE security callback by context
+ * @param[in]   context             BLE security callback context parameter
+ * @return      @c GAP_SUCCESS      : The function is executed successfully.
+ *              @c GAP_ERR_*        : The function is not executed successfully.
+ */
+int GAP_DeregisterLeSecurityCallbackByContext(void *context);
 
 /**
  * @brief       Respond remote encryption key of target device
@@ -1083,6 +1127,14 @@ int GAP_RegisterLePairCallback(const GapLePairCallback *callback, void *context)
  *              @c GAP_ERR_*        : The function is not executed successfully.
  */
 int GAP_DeregisterLePairCallback(void);
+
+/**
+ * @brief       Deregister BLE pair callback by context
+ * @param[in]   context             BLE pair callback context parameter
+ * @return      @c GAP_SUCCESS      : The function is executed successfully.
+ *              @c GAP_ERR_*        : The function is not executed successfully.
+ */
+int GAP_DeregisterLePairCallbackByContext(void *context);
 
 /**
  * @brief       Respond BLE pair feature request

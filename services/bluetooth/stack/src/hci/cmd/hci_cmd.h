@@ -44,14 +44,26 @@ void HciCloseCmd();
 
 void HciSetNumberOfHciCmd(uint8_t numberOfHciCmd);
 
-// returnParametersLength is the Complete event's return parameter length. Returns false when the
-// caller must not dispatch the Complete to the upper layers: it was absorbed as the late answer of
-// a timed-out command of the same opcode, no pending command of this opcode is tracked, or
-// returnParametersLength is 0. An empty return body is a Controller violation (Vol 4 Part E 4.5:
-// the Status shall always be returned) carrying no Status to dispatch, so the failure row of
-// opCode is invoked here instead with the original parameter block; the caller has no separate
-// empty-body branch. Returns true when a pending command matched and the body is non-empty.
-bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength);
+// Outcome of HciCmdOnCommandComplete, reported back to the event entry so its log line can
+// distinguish a controller event-form violation from an ordinary drop.
+typedef enum {
+    HCI_CC_RESULT_DISPATCHED = 0,      // matched a pending command; dispatch to upper layers
+    HCI_CC_RESULT_DROPPED,             // late/timed-out answer, no pending command, empty body,
+                                       // or success-status Complete for a no-handler opcode
+    HCI_CC_RESULT_FORM_VIOLATION,      // failing Complete for an opcode that has no Complete
+                                       // form (handled through the failure row, not dispatched)
+} HciCcHandleResult;
+
+// status is the Complete's first return parameter byte (Vol 4 Part E 7.7.14), 0xFF when the
+// body is empty. returnParametersLength is the Complete event's return parameter length.
+// Results other than HCI_CC_RESULT_DISPATCHED must not be dispatched to the upper layers:
+// DROPPED covers the late answer of a timed-out command of the same opcode, no pending command
+// of this opcode, returnParametersLength 0 (an empty body is a Controller violation, Vol 4
+// Part E 4.5: the Status shall always be returned, reported through the failure row), and a
+// success-status Complete for an opcode with no handler. FORM_VIOLATION covers a failing
+// Complete for an opcode whose spec defines no Command_Complete form (e.g. LE Create
+// Connection, Vol 4 Part E 7.8.12): the embedded Status is routed to the failure row instead.
+HciCcHandleResult HciCmdOnCommandComplete(uint16_t opCode, uint8_t status, uint8_t returnParametersLength);
 bool HciCmdOnCommandStatus(uint16_t opCode, uint8_t status);
 
 HciCmd *HciAllocCmd(uint16_t opCode, const void *param, size_t paramLength);

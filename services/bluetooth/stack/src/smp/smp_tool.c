@@ -1234,11 +1234,16 @@ int SMP_CryptographicH7(
 
 // BLUETOOTH SPECIFICATION Version 5.1 | Vol 3, Part H
 // 2.3.5,6,1 Remote public key validation (LE Secure Connections)
-// Validate a 64-byte P-256 public key (X || Y, each 32 bytes, big-endian): both
+// Validate a 64-byte P-256 public key (X || Y, each 32 bytes, little-endian): both
 // coordinates must be in [0, p), the point must not be at infinity, and it must
 // lie on the curve. The Host MUST validate the peer's public key before deriving
 // keys, regardless of whether the controller supports Remote Public Key
 // Validation (LE feature bit 27, Vol 6, Part B, 4.6.26).
+//
+// 字节序：SMP 在空口和内部都用 little-endian 存放 X||Y（见 SMP_GetPublicKeyX 取 X
+// 时的反转），而 BIGNUM/OpenSSL 按大端解释。若直接把空口数据喂给 BN_bin2bn，合法
+// 公钥会被算成曲线外的点，is_on_curve 恒为 0，配对必然以 Invalid Parameters 失败
+// （手机侧随后主动断开）。所以这里先把 X、Y 各反转回大端再解析。
 int SMP_ValidateP256PublicKey(const uint8_t *publicKey)
 {
     if (publicKey == NULL) {
@@ -1246,6 +1251,8 @@ int SMP_ValidateP256PublicKey(const uint8_t *publicKey)
     }
 
     int ret = BT_OPERATION_FAILED;
+    uint8_t xBe[SMP_PUBLICKEY_X_LEN] = {0};
+    uint8_t yBe[SMP_PUBLICKEY_Y_LEN] = {0};
     EC_GROUP *group = NULL;
     EC_POINT *point = NULL;
     BIGNUM *x = NULL;
@@ -1259,29 +1266,39 @@ int SMP_ValidateP256PublicKey(const uint8_t *publicKey)
             break;
         }
 
-        x = BN_bin2bn(publicKey, SMP_PUBLICKEY_X_LEN, NULL);
-        y = BN_bin2bn(publicKey + SMP_PUBLICKEY_X_LEN, SMP_PUBLICKEY_Y_LEN, NULL);
+        for (uint8_t i = 0; i < SMP_PUBLICKEY_X_LEN; i++) {
+            xBe[i] = publicKey[SMP_PUBLICKEY_X_LEN - 1 - i];
+            yBe[i] = publicKey[SMP_PUBLICKEY_X_LEN + SMP_PUBLICKEY_Y_LEN - 1 - i];
+        }
+
+        x = BN_bin2bn(xBe, SMP_PUBLICKEY_X_LEN, NULL);
+        y = BN_bin2bn(yBe, SMP_PUBLICKEY_Y_LEN, NULL);
         p = BN_new();
         if (x == NULL || y == NULL || p == NULL) {
+            LOG_ERROR("%{public}s: BIGNUM alloc failed", __FUNCTION__);
             break;
         }
 
         // Coordinates must be fully reduced (X < p, Y < p). The curve check below
         // cannot be trusted with out-of-range coordinates.
         if (EC_GROUP_get_curve(group, p, NULL, NULL, NULL) != 1) {
+            LOG_ERROR("%{public}s: EC_GROUP_get_curve failed", __FUNCTION__);
             break;
         }
         if (BN_cmp(x, p) >= 0 || BN_cmp(y, p) >= 0) {
+            LOG_ERROR("%{public}s: coordinate out of range", __FUNCTION__);
             break;
         }
 
         point = EC_POINT_new(group);
         if (point == NULL || EC_POINT_set_affine_coordinates(group, point, x, y, NULL) != 1) {
+            LOG_ERROR("%{public}s: EC_POINT_set_affine_coordinates failed", __FUNCTION__);
             break;
         }
 
         // Reject the point at infinity and any off-curve point.
         if (EC_POINT_is_at_infinity(group, point) == 1 || EC_POINT_is_on_curve(group, point, NULL) != 1) {
+            LOG_ERROR("%{public}s: point at infinity or off curve", __FUNCTION__);
             break;
         }
 

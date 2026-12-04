@@ -16,7 +16,9 @@
 #include "btm_acl.h"
 
 #include <securec.h>
+#include <stdatomic.h>
 
+#include "btif/common/bt_log_addr.h"
 #include "hci/hci.h"
 #include "hci/hci_le_controller_5_0.h"
 #include "hci/hci_le_controller_6_0.h"
@@ -35,11 +37,31 @@
 #include "btm_controller.h"
 #include "btm_inq_db.h"
 #include "btm_le_sec.h"
+#include "gap/gap_internal.h"
 #include "btm_thread.h"
 #include "btm_wl.h"
+#include "gap_le_if.h"
+#include "btif/core/core_ble_scanner_cif.h"
 
 #define STATUS_NONE 0
 #define STATUS_INITIALIZED 1
+
+/* Direct-create retry machinery (delay backoff, attempt budget, address
+ * book): formal build path. Default on; board-verified on 7885 (backoff
+ * restart after link loss). The macro is a debug-era compile-time switch kept
+ * in classic #ifdef form; the off path is not a supported configuration —
+ * no in-tree consumer builds it off and no peer system provides such a
+ * switch for this mechanism either. */
+#ifndef BTM_CONNECT_RETRY
+#define BTM_CONNECT_RETRY 1
+#endif
+/* Pairing relies on this prep suspending the scan around the create; the scan
+ * suspension call went away with the dm layer in the core restructure, so the
+ * prep currently cancels the initiator only. Re-adding a suspension hook is a
+ * board-verification item (7885 adaptation). */
+#define BTM_CONNECT_RETRY_DELAY_MS 800
+#define BTM_CONNECT_RETRY_MAX 5
+#define BTM_LE_CREATE_DEFER_MS 400
 
 #define IS_INITIALIZED() (g_status == STATUS_INITIALIZED)
 
@@ -59,6 +81,9 @@ typedef struct {
 } BtmAclCallbacksBlock;
 
 static List *g_aclList = NULL;
+/* Lock hierarchy: ABOVE g_autoConnectLock and g_lePairedDevicesLock
+ * (BTM_LeCancelConnect nests both under this lock) - never take it under
+ * either of them. */
 Mutex *g_aclListLock = NULL;  // shared with btm_acl_features.c
 static List *g_aclCallbackList = NULL;
 static Mutex *g_aclCallbackListLock = NULL;
@@ -81,7 +106,367 @@ static List *g_leConnectionCancelList = NULL;
 
 static Queue *g_leWhiteListPendingActionQueue;
 
+/* Lock hierarchy: MIDDLE layer. g_lePairedDevicesLock and g_aclListLock are
+ * above (taken before) this lock; g_whiteListLock is below (taken under it,
+ * see BtmUpdateWhiteList). All platform Mutex are PTHREAD_MUTEX_RECURSIVE -
+ * same-thread re-entry is fine, cross-thread reverse nesting ABBA-deadlocks.
+ * Never take g_lePairedDevicesLock/g_aclListLock while holding this lock. */
 Mutex *g_autoConnectLock = NULL;  // shared with btm_acl_dbaf.c
+
+/* Scan-arbiter preemption of the whitelist auto-reconnect. All fields guarded
+ * by g_autoConnectLock. */
+static uint32_t g_autoConnectSuspendCount = 0;
+static bool g_autoConnectDeferred = false;
+static bool g_autoConnectPending = false;
+
+#if BTM_CONNECT_RETRY
+static BtAddr g_retryAddr = {{0}, BT_PUBLIC_DEVICE_ADDRESS};
+static bool g_retryPending = false;
+static uint8_t g_retryCount = 0;
+static Alarm *g_retryTimer = NULL;
+static bool g_useDirectLeCreate = false;
+/* Whitelist auto-connect restart after a failed create is scheduled with
+ * backoff instead of issued inline (see BtmScheduleAutoConnRestartLocked). */
+static Alarm *g_autoConnRestartTimer = NULL;
+static uint8_t g_autoConnRestartCount = 0;
+/* True between a locally-issued LE create and its completion (or cancel
+ * complete). BtmSoftPrepLeCreate cancels only when set, so two connect owners
+ * cannot ping-pong cancels at event rate. */
+static bool g_leCreateInFlight = false;
+/* Filter Accept List create owner and bounded watchdog: a FAL create that
+ * never completes must hand the initiator back to the auto-connect scheduler. */
+static bool g_falCreatePending = false;
+static Alarm *g_falCreateWatchdogTimer = NULL;
+#define BTM_FAL_CREATE_TIMEOUT_MS 5000
+
+/* All retry/create state is owned by g_autoConnectLock. These helpers give API,
+ * HCI and alarm contexts one serialised way to read/write it; the platform
+ * mutex is recursive, so callers that already hold the lock stay safe. */
+static BtAddr BtmRetryGetAddr(void)
+{
+    BtAddr addr = {{0}, BT_PUBLIC_DEVICE_ADDRESS};
+    MutexLock(g_autoConnectLock);
+    addr = g_retryAddr;
+    MutexUnlock(g_autoConnectLock);
+    return addr;
+}
+
+static bool BtmRetryStart(const BtAddr *addr, uint8_t maxCount)
+{
+    bool started = false;
+    MutexLock(g_autoConnectLock);
+    if (!g_retryPending && g_retryCount < maxCount) {
+        if (addr != NULL) {
+            g_retryAddr = *addr;
+        }
+        g_retryPending = true;
+        g_retryCount++;
+        started = true;
+    }
+    MutexUnlock(g_autoConnectLock);
+    return started;
+}
+
+static void BtmRetrySetPending(bool pending)
+{
+    MutexLock(g_autoConnectLock);
+    g_retryPending = pending;
+    MutexUnlock(g_autoConnectLock);
+}
+
+static void BtmRetryResetCount(void)
+{
+    MutexLock(g_autoConnectLock);
+    g_retryCount = 0;
+    MutexUnlock(g_autoConnectLock);
+}
+
+/* BTM_LeConnect runs on btif threads while the Stack thread also touches the
+ * counter under g_autoConnectLock, so the reset must be serialized too. */
+static void BtmAutoConnRestartResetCount(void)
+{
+    MutexLock(g_autoConnectLock);
+    g_autoConnRestartCount = 0;
+    MutexUnlock(g_autoConnectLock);
+}
+
+static void BtmRetrySetDirect(bool direct)
+{
+    MutexLock(g_autoConnectLock);
+    g_useDirectLeCreate = direct;
+    MutexUnlock(g_autoConnectLock);
+}
+
+static bool BtmRetryIsDirect(void)
+{
+    bool direct = false;
+    MutexLock(g_autoConnectLock);
+    direct = g_useDirectLeCreate;
+    MutexUnlock(g_autoConnectLock);
+    return direct;
+}
+
+static uint8_t BtmRetryGetCount(void)
+{
+    uint8_t count = 0;
+    MutexLock(g_autoConnectLock);
+    count = g_retryCount;
+    MutexUnlock(g_autoConnectLock);
+    return count;
+}
+
+static void BtmLeCreateSetInFlight(bool inFlight)
+{
+    MutexLock(g_autoConnectLock);
+    g_leCreateInFlight = inFlight;
+    MutexUnlock(g_autoConnectLock);
+}
+
+static bool BtmLeCreateIsInFlight(void)
+{
+    bool inFlight = false;
+    MutexLock(g_autoConnectLock);
+    inFlight = g_leCreateInFlight;
+    MutexUnlock(g_autoConnectLock);
+    return inFlight;
+}
+
+/* 1c latch gate: Peer_Address_Type of the most recent create. NONE = no create
+ * or a whitelist-form create (peer type ignored by the controller). Only a 0x0C
+ * refusal on a plain 0x00/0x01 direct create counts for the legacy-family lock. */
+#define LE_CREATE_PEER_ADDR_TYPE_NONE 0xFF
+static uint8_t g_leCreatePeerAddrType = LE_CREATE_PEER_ADDR_TYPE_NONE;
+
+/* Direct create connection timeout, the exact shape of the peer stack's
+ * per-device direct-connect alarm (default 30s, board-overridable): a direct
+ * create that produces no completion event is canceled, the requester is
+ * failed through the cancel completion path, and the bonded device falls back
+ * to the whitelist auto-connect. Whitelist-form creates are not armed. */
+#ifndef LE_CREATE_CONN_TIMEOUT_MS
+#define LE_CREATE_CONN_TIMEOUT_MS 30000
+#endif
+#define BTM_LE_CREATE_CONN_TIMEOUT_MS LE_CREATE_CONN_TIMEOUT_MS
+static bool g_leCreateIdentityUpgraded = false;
+static bool g_lePlainRetryPending = false;
+static bool g_lePlainRetryActive = false;
+static atomic_uint g_leCreateGeneration = 0;
+static BtAddr g_leIdentityCreateAddr = {.addr = {0}, .type = BT_PUBLIC_DEVICE_ADDRESS};
+static Alarm *g_leIdentityFallbackTimer = NULL;
+
+/* Locked accessors for the create retry state above: written from the CC
+ * handlers, the create issue path and the (queue-converged) timeout tasks,
+ * so every access goes through g_autoConnectLock. */
+static bool BtmLeCreateIsIdentityUpgraded(void)
+{
+    bool upgraded = false;
+    MutexLock(g_autoConnectLock);
+    upgraded = g_leCreateIdentityUpgraded;
+    MutexUnlock(g_autoConnectLock);
+    return upgraded;
+}
+
+static void BtmLeCreateSetIdentityUpgraded(bool upgraded)
+{
+    MutexLock(g_autoConnectLock);
+    g_leCreateIdentityUpgraded = upgraded;
+    MutexUnlock(g_autoConnectLock);
+}
+
+static bool BtmLeCreateGetPlainRetryPending(void)
+{
+    bool pending = false;
+    MutexLock(g_autoConnectLock);
+    pending = g_lePlainRetryPending;
+    MutexUnlock(g_autoConnectLock);
+    return pending;
+}
+
+static void BtmLeCreateSetPlainRetryPending(bool pending)
+{
+    MutexLock(g_autoConnectLock);
+    g_lePlainRetryPending = pending;
+    MutexUnlock(g_autoConnectLock);
+}
+
+static bool BtmLeCreateGetPlainRetryActive(void)
+{
+    bool active = false;
+    MutexLock(g_autoConnectLock);
+    active = g_lePlainRetryActive;
+    MutexUnlock(g_autoConnectLock);
+    return active;
+}
+
+static void BtmLeCreateSetPlainRetryActive(bool active)
+{
+    MutexLock(g_autoConnectLock);
+    g_lePlainRetryActive = active;
+    MutexUnlock(g_autoConnectLock);
+}
+
+static uint8_t BtmLeCreateGetPeerAddrType(void)
+{
+    uint8_t peerAddrType = LE_CREATE_PEER_ADDR_TYPE_NONE;
+    MutexLock(g_autoConnectLock);
+    peerAddrType = g_leCreatePeerAddrType;
+    MutexUnlock(g_autoConnectLock);
+    return peerAddrType;
+}
+
+static void BtmLeCreateSetPeerAddrType(uint8_t peerAddrType)
+{
+    MutexLock(g_autoConnectLock);
+    g_leCreatePeerAddrType = peerAddrType;
+    MutexUnlock(g_autoConnectLock);
+}
+
+static BtAddr BtmLeCreateGetIdentityAddr(void)
+{
+    BtAddr addr = {.addr = {0}, .type = BT_PUBLIC_DEVICE_ADDRESS};
+    MutexLock(g_autoConnectLock);
+    addr = g_leIdentityCreateAddr;
+    MutexUnlock(g_autoConnectLock);
+    return addr;
+}
+
+static void BtmLeCreateSetIdentityAddr(const BtAddr *addr)
+{
+    MutexLock(g_autoConnectLock);
+    if (addr != NULL) {
+        g_leIdentityCreateAddr = *addr;
+    }
+    MutexUnlock(g_autoConnectLock);
+}
+
+/* Unit D: create-command-family fallback lock, the mirror image of
+ * g_leScanExtOnly (bt_dm_scan.cpp) for the scan pair. Some controllers reject
+ * the legacy LE Create Connection command (0x200D) with 0x0C Command
+ * Disallowed in every state (Vol 4, Part E, 7.8.12 gives no such refusal
+ * condition) while accepting the extended form (0x2043). Once observed the
+ * defect is a controller fact: the latch is sticky across HCI Reset, armed by
+ * the runtime fallback, and only cleared by the test hook. */
+static bool g_leCreateExtOnly = false;
+
+static void BtmLeCreateMaybeLockExt(void)
+{
+    if (!g_leCreateExtOnly && BTM_IsControllerSupportLeExtendedCreateConnection()) {
+        g_leCreateExtOnly = true;
+        LOG_WARN("LE create: legacy 0x200D disallowed (0x0C), locked to extended 0x2043");
+        LOG_WARN("LE create: this board wedges the legacy create");
+    }
+}
+
+bool BtmIsLeCreateExtOnlyForTest(void)
+{
+    return g_leCreateExtOnly;
+}
+
+void BtmSetLeCreateExtOnlyForTest(bool extOnly)
+{
+    g_leCreateExtOnly = extOnly;
+}
+
+void BtmResetLeCreateExtOnlyForTest(void)
+{
+    g_leCreateExtOnly = false;
+}
+
+static void BtmOnConnectRetryTimeout(void *context);
+static void BtmOnDeferredLeCreateTimeout(void *context);
+static void BtmSoftPrepLeCreate(void);
+static void BtmOnIdentityFallbackTimeout(void *context);
+static void BtmRetryLeCreatePlain(void);
+static void BtmScheduleAutoConnRestartLocked(void);
+static void BtmOnFalCreateWatchdog(void *context);
+static void BtmOnFalCreateWatchdogTask(void *context);
+static bool IsEqualAddr(const uint8_t addr1[BT_ADDRESS_SIZE], const uint8_t addr2[BT_ADDRESS_SIZE]);
+
+/* Vol 4, Part E, 7.8.12 allows a single pending LE create at a time: a slot
+ * already holding another peer's pending defer fails BT_ALREADY instead of
+ * silently superseding it. Slot write and timer arm are one lock step. */
+static int BtmRetryDeferArm(const BtAddr *addr)
+{
+    int result = BT_ALREADY;
+    MutexLock(g_autoConnectLock);
+    if (!g_retryPending ||
+        (memcmp(g_retryAddr.addr, addr->addr, BT_ADDRESS_SIZE) == 0 &&
+            g_retryAddr.type == addr->type)) {
+        g_retryAddr = *addr;
+        g_retryPending = true;
+        AlarmCancel(g_retryTimer);
+        AlarmSet(g_retryTimer, BTM_LE_CREATE_DEFER_MS, BtmOnDeferredLeCreateTimeout, NULL);
+        result = BT_SUCCESS;
+    }
+    MutexUnlock(g_autoConnectLock);
+    return result;
+}
+
+/* Diagnosis for a dropped deferred/soft-retry create. Grades the drop by cancel
+ * list membership, then scans the table: a CONNECTING record under another key
+ * is a retry-key mismatch (the owner reports its own outcome; this orphan task
+ * only logs); a same-key record already CONNECTED is the benign double-arm
+ * fast-connect path and stays LOG_DEBUG. */
+static void BtmDiagnoseDroppedRetryCreate(const BtAddr *retryAddr)
+{
+    char anonAddr[BT_LOG_ADDR_STR_LEN];
+    BtLogAnonAddrFormat(anonAddr, retryAddr->addr);
+
+    bool canceled = false;
+    MutexLock(g_leConnectionCancelLock);
+    ListNode *node = ListGetFirstNode(g_leConnectionCancelList);
+    while (node != NULL) {
+        BtAddr *entry = ListGetNodeData(node);
+        if (entry != NULL && entry->type == retryAddr->type && IsEqualAddr(entry->addr, retryAddr->addr)) {
+            canceled = true;
+            break;
+        }
+        node = ListGetNextNode(node);
+    }
+    MutexUnlock(g_leConnectionCancelLock);
+
+    if (canceled) {
+        LOG_INFO("%{public}s: dropped retry create, addr=%{public}s was canceled", __FUNCTION__, anonAddr);
+    } else {
+        LOG_ERROR("%{public}s: dropped retry create, no CONNECTING record for addr=%{public}s type=%{public}u",
+            __FUNCTION__, anonAddr, retryAddr->type);
+    }
+
+    MutexLock(g_aclListLock);
+    bool keyMismatch = false;
+    bool benignConnected = false;
+    char mismatchAddr[BT_LOG_ADDR_STR_LEN] = {0};
+    node = ListGetFirstNode(g_aclList);
+    while (node != NULL) {
+        BtmAclConnection *connection = ListGetNodeData(node);
+        if (connection->transport == TRANSPORT_LE_STACK) {
+            if (connection->state == CONNECTING) {
+                keyMismatch = true;
+                BtLogAnonAddrFormat(mismatchAddr, connection->addr.addr);
+                break;
+            }
+            if (IsEqualAddr(connection->addr.addr, retryAddr->addr)) {
+                benignConnected = true;
+            }
+        }
+        node = ListGetNextNode(node);
+    }
+    MutexUnlock(g_aclListLock);
+
+    if (keyMismatch) {
+        LOG_ERROR("%{public}s: retry key mismatch, slot addr=%{public}s but CONNECTING record addr=%{public}s",
+            __FUNCTION__, anonAddr, mismatchAddr);
+    } else if (benignConnected) {
+        LOG_DEBUG("%{public}s: same-key record already CONNECTED (fast double-arm), drop is benign", __FUNCTION__);
+    }
+}
+
+static void BtmOnLeCreateConnectionCancelComplete(const HciLeCreateConnectionCancelReturnParam *returnParam);
+static int BtmLeExtendedCreateConnectionDirect(const BtAddr *addr);
+static int BtmLeExtendedCreateConnectionDirect(const BtAddr *addr);
+static bool BtmHasBrAclInProgressUnlocked(void);
+static int BtmLeCreateConnectionDirect(const BtAddr *addr);
+static int BtmIssueLeCreate(const BtAddr *addr);
+#endif
 
 static BtmAclConnection *AllocAclConnection()
 {
@@ -153,6 +538,19 @@ static void BtmAclAllocRes()
 
     g_leWhiteListPendingActionQueue = QueueCreate(UINT16_MAX);
     g_autoConnectLock = MutexCreate();
+    /* New session: any suspend count left over from the previous one (e.g.
+     * the adapter was disabled inside a connect-prep inhibit window, where no
+     * scan-stop event ever planned the resume) would otherwise defer
+     * auto-connect at this enable until some later scan cycle. */
+    g_autoConnectSuspendCount = 0;
+    g_autoConnectDeferred = false;
+
+#if BTM_CONNECT_RETRY
+    g_retryTimer = AlarmCreate("BtmConnRetry", false);
+#endif
+    g_autoConnRestartTimer = AlarmCreate("BtmAutoConnRs", false);
+    g_falCreateWatchdogTimer = AlarmCreate("BtmFalCreateWd", false);
+    g_leIdentityFallbackTimer = AlarmCreate("BtmIdentFb", false);
 }
 
 void BtmInitAcl()
@@ -173,6 +571,20 @@ bool BtmAclIsInitialized(void)
 
 static void BtmAclFreeRes()
 {
+#if BTM_CONNECT_RETRY
+    /* Reset the retry slot before g_autoConnectLock is deleted below (7.8.12
+     * allows a single pending create): a defer pending across a BT off/on
+     * cycle would otherwise fail the first connect to another peer with
+     * BT_ALREADY. */
+    if (g_autoConnectLock != NULL) {
+        MutexLock(g_autoConnectLock);
+        g_retryPending = false;
+        g_retryCount = 0;
+        (void)memset_s(g_retryAddr.addr, BT_ADDRESS_SIZE, 0, BT_ADDRESS_SIZE);
+        g_retryAddr.type = BT_PUBLIC_DEVICE_ADDRESS;
+        MutexUnlock(g_autoConnectLock);
+    }
+#endif
     if (g_cleanupMutex != NULL) {
         MutexDelete(g_cleanupMutex);
         g_cleanupMutex = NULL;
@@ -220,6 +632,29 @@ static void BtmAclFreeRes()
     if (g_leWhiteListPendingActionQueue != NULL) {
         QueueDelete(g_leWhiteListPendingActionQueue, MEM_MALLOC.free);
         g_leWhiteListPendingActionQueue = NULL;
+    }
+
+#if BTM_CONNECT_RETRY
+    if (g_retryTimer != NULL) {
+        AlarmCancel(g_retryTimer);
+        AlarmDelete(g_retryTimer);
+        g_retryTimer = NULL;
+    }
+#endif
+    if (g_falCreateWatchdogTimer != NULL) {
+        AlarmCancel(g_falCreateWatchdogTimer);
+        AlarmDelete(g_falCreateWatchdogTimer);
+        g_falCreateWatchdogTimer = NULL;
+    }
+    if (g_autoConnRestartTimer != NULL) {
+        AlarmCancel(g_autoConnRestartTimer);
+        AlarmDelete(g_autoConnRestartTimer);
+        g_autoConnRestartTimer = NULL;
+    }
+    if (g_leIdentityFallbackTimer != NULL) {
+        AlarmCancel(g_leIdentityFallbackTimer);
+        AlarmDelete(g_leIdentityFallbackTimer);
+        g_leIdentityFallbackTimer = NULL;
     }
 }
 
@@ -300,6 +735,52 @@ static BtmAclConnection *BtmAclFindLeConnectionByAddr(const BtAddr *addr)
         connection = ListGetNodeData(node);
         if (connection->transport == TRANSPORT_LE_STACK) {
             if (IsEqualAddr(connection->addr.addr, addr->addr)) {
+                break;
+            }
+        }
+        connection = NULL;
+        node = ListGetNextNode(node);
+    }
+
+    return connection;
+}
+
+/* Normalize through the bond store, keeping the raw key when the lookup fails
+ * (unbonded peer). The paired identity is time-invariant, so both record keys
+ * normalize to the same identity for one bond. */
+static void BtmNormalizeAddrKeepRaw(const BtAddr *addr, BtAddr *norm)
+{
+    *norm = *addr;
+    BtAddr paired = *addr;
+    if (BTM_ConvertToPairedAddress(addr, &paired) == BT_SUCCESS) {
+        *norm = paired;
+    }
+}
+
+/* Connection-complete / cancel lookup: the caller's key (identity-normalized on
+ * the CC path, converted on the cancel path) may differ byte-wise from the raw
+ * record key written at BTM_LeConnect (route 2: the record keeps the caller's
+ * original key). Both record keys are normalized before a 6-octet compare; the
+ * type leg is deliberately dropped because the CC event type (0x00/0x01) can
+ * differ from the bond record type of the same identity. Normalized equality
+ * implies the same bond, so this can never match a different device. Caller
+ * must hold g_aclListLock. */
+static BtmAclConnection *BtmAclFindLeConnectionForLeCreateCompleteUnlocked(const BtAddr *ccAddr)
+{
+    BtmAclConnection *connection = NULL;
+
+    ListNode *node = ListGetFirstNode(g_aclList);
+    while (node != NULL) {
+        connection = ListGetNodeData(node);
+        if (connection->transport == TRANSPORT_LE_STACK) {
+            BtAddr norm = {{0}, BT_PUBLIC_DEVICE_ADDRESS};
+            BtmNormalizeAddrKeepRaw(&connection->addr, &norm);
+            bool matched = IsEqualAddr(norm.addr, ccAddr->addr);
+            if (!matched) {
+                BtmNormalizeAddrKeepRaw(&connection->lePeerAddr, &norm);
+                matched = IsEqualAddr(norm.addr, ccAddr->addr);
+            }
+            if (matched) {
                 break;
             }
         }
@@ -517,6 +998,7 @@ static void BtmNotifyConnectionComplete(const HciConnectionCompleteEventParam *e
     MutexUnlock(g_aclCallbackListLock);
 }
 
+/* Report an ACL connection completion to every registered upper layer callback. */
 NO_SANITIZE("cfi") static void BtmOnConnectionComplete(const HciConnectionCompleteEventParam *eventParam)
 {
     if (eventParam->linkType != HCI_LINK_TYPE_ACL ||
@@ -584,6 +1066,14 @@ static void BtmOnConnectionIndication(const HciConnectionIndicationEventParam *e
 
     BtmAclConnection *connection = AllocAclConnection();
     if (connection == NULL) {
+        /* No slot for an inbound connection: reject it instead of dropping the
+         * indication silently, so the peer learns the refusal immediately. */
+        LOG_WARN("%{public}s: alloc failed, rejecting inbound connection", __FUNCTION__);
+        HciRejectConnectionRequestParam rejectParam = {
+            .bdAddr = eventParam->bdAddr,
+            .reason = HCI_CONNECTION_REJECTED_DUE_TO_LIMITED_RESOURCES,
+        };
+        HCI_RejectConnectionRequest(&rejectParam);
         MutexUnlock(g_aclListLock);
         return;
     }
@@ -618,6 +1108,13 @@ static void BtmOnConnectionIndication(const HciConnectionIndicationEventParam *e
 
 static void BtmConvertAddressForConnection(BtAddr *addr)
 {
+    /* 7885 unit 3: a stale RPA input is not a bond key - translate it to the
+     * paired (identity) address first so the lookups below key correctly. */
+    BtAddr pairedAddr;
+    if (BTM_ConvertToPairedAddress(addr, &pairedAddr) == BT_SUCCESS) {
+        *addr = pairedAddr;
+    }
+
     bool localResolve = false;
     BtAddr address;
     if (BTM_IsControllerSupportLlPrivacy()) {
@@ -643,6 +1140,8 @@ static void BtmConvertAddressForConnection(BtAddr *addr)
 
 int BtmLeExtendedCreateConnection(uint8_t initiatorFilterPolicy)
 {
+    /* Whitelist form: peer type ignored by the controller (1c gate record). */
+    BtmLeCreateSetPeerAddrType(LE_CREATE_PEER_ADDR_TYPE_NONE);
     uint8_t ownAddressType = LOCAL_ADDR_TYPE_PUBLIC;
     if (BTM_GetOwnAddressType() == OWN_ADDRESS_TYPE_RANDOM) {
         ownAddressType = BTM_IsControllerSupportLlPrivacy() ? LOCAL_ADDR_TYPE_RPA_OR_RANDOM : LOCAL_ADDR_TYPE_RANDOM;
@@ -691,13 +1190,33 @@ int BtmLeExtendedCreateConnection(uint8_t initiatorFilterPolicy)
 
     MEM_MALLOC.free(sets);
 
+    if (result == BT_SUCCESS) {
+        BtmLeCreateSetInFlight(true);
+    }
     return result;
 }
 
 static int BtmStartAutoConnectionInternal()
 {
-    if (BTM_IsControllerSupportLeExtendedAdvertising()) {
-        return BtmLeExtendedCreateConnection(INITIATOR_FILTER_USE_WHITE_LIST);
+    if (g_autoConnectSuspendCount > 0) {
+        /* Scanning owns the radio: remember the request, re-arm on resume. */
+        g_autoConnectDeferred = true;
+        return BT_SUCCESS;
+    }
+#if BTM_CONNECT_RETRY
+    /* The white list (Filter Accept List) reconnect is a create like any other:
+     * a leftover initiator has to be cancelled first and the scan suspended
+     * while the command is posted (the arbiter hands the scan back when the
+     * suspension expires). Skipping this made an automatic reconnect fail
+     * whenever discovery or an application scan was running. */
+    BtmSoftPrepLeCreate();
+#endif
+    int result;
+    /* 7885 F7: the legacy whitelist create family is wedge-prone on the same
+     * firmware as the legacy direct create - the extended whitelist form is
+     * the latch-covered path whenever the controller can do 0x2043. */
+    if (g_leCreateExtOnly || BTM_IsControllerSupportLeExtendedCreateConnection()) {
+        result = BtmLeExtendedCreateConnection(INITIATOR_FILTER_USE_WHITE_LIST);
     } else {
         uint8_t ownAddressType = LOCAL_ADDR_TYPE_PUBLIC;
         if (BTM_GetOwnAddressType() == OWN_ADDRESS_TYPE_RANDOM) {
@@ -725,8 +1244,98 @@ static int BtmStartAutoConnectionInternal()
             .minimumCELength = LE_MINIMUM_CE_LENGTH_DEFAULT,
             .maximumCELength = LE_MAXIMUM_CE_LENGTH_DEFAULT,
         };
-        return HCI_LeCreateConnection(&param);
+        BtmLeCreateSetPeerAddrType(LE_CREATE_PEER_ADDR_TYPE_NONE);
+        result = HCI_LeCreateConnection(&param);
     }
+    if (result == BT_SUCCESS) {
+        g_autoConnectPending = true;
+        BtmLeCreateSetInFlight(true);
+        g_falCreatePending = true;
+        if (g_falCreateWatchdogTimer != NULL) {
+            AlarmCancel(g_falCreateWatchdogTimer);
+            AlarmSet(g_falCreateWatchdogTimer, BTM_FAL_CREATE_TIMEOUT_MS, BtmOnFalCreateWatchdog, NULL);
+        }
+    }
+    return result;
+}
+
+/* Backoff schedule for the post-failure whitelist auto-connect restart:
+ * 1s/2s/4s/8s, then 8s forever (shift capped at 3). An immediate inline restart makes the failure path
+ * oscillate with a concurrent direct create - each completion event re-issues
+ * the other side's create and the prep cancel ping-pongs at event rate. */
+static void BtmOnAutoConnRestartTimeoutTask(void *context)
+{
+    (void)context;
+    /* Snapshot outside g_autoConnectLock: BTM_IsLeConnectionPending takes
+     * g_aclListLock, and aclList -> autoConnect is an existing nesting edge
+     * (BTM_LeCancelConnect); reversing it here would ABBA-deadlock. */
+    bool directPending = BTM_IsLeConnectionPending();
+    MutexLock(g_autoConnectLock);
+    if (!directPending && BtmGetDeviceCountInWhiteList() > 0) {
+        (void)BtmStartAutoConnectionInternal();
+    } else {
+        LOG_INFO("%{public}s: auto-connect restart skipped directPending=%{public}d wl=%{public}u",
+            __FUNCTION__, directPending ? 1 : 0, BtmGetDeviceCountInWhiteList());
+    }
+    MutexUnlock(g_autoConnectLock);
+}
+
+/* See BtmOnIdentityFallbackTimeout: alarm callbacks converge to the Stack thread. */
+static void BtmOnAutoConnRestartTimeout(void *context)
+{
+    (void)context;
+    int postRet = BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_BTM, BtmOnAutoConnRestartTimeoutTask, NULL);
+    if (postRet != BT_SUCCESS) {
+        LOG_WARN("%{public}s: post auto-conn restart task failed %{public}d", __FUNCTION__, postRet);
+    }
+}
+
+static void BtmOnFalCreateWatchdogTask(void *context)
+{
+    (void)context;
+    MutexLock(g_autoConnectLock);
+    if (!g_falCreatePending) {
+        MutexUnlock(g_autoConnectLock);
+        return;
+    }
+    LOG_WARN("%{public}s: FAL create watchdog fired, restart auto-connect", __FUNCTION__);
+    g_falCreatePending = false;
+    BtmScheduleAutoConnRestartLocked();
+    MutexUnlock(g_autoConnectLock);
+}
+
+/* See BtmOnIdentityFallbackTimeout: alarm callbacks converge to the Stack
+ * processing queue, so state guarded beyond g_autoConnectLock stays safe
+ * when this path is extended. */
+static void BtmOnFalCreateWatchdog(void *context)
+{
+    (void)context;
+    int postRet = BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_BTM, BtmOnFalCreateWatchdogTask, NULL);
+    if (postRet != BT_SUCCESS) {
+        LOG_WARN("%{public}s: post FAL watchdog task failed %{public}d", __FUNCTION__, postRet);
+    }
+}
+
+/* Caller must hold g_autoConnectLock. */
+static void BtmScheduleAutoConnRestartLocked(void)
+{
+    if (g_autoConnRestartTimer == NULL) {
+        return;
+    }
+    /* Backoff schedule: 1s/2s/4s/8s, then 8s forever (shift capped at 3);
+     * the historic 10s clamp was unreachable at this point and is removed. */
+    uint32_t shift = g_autoConnRestartCount;
+    if (shift > 3) {
+        shift = 3;
+    }
+    uint32_t delay = 1000u << shift;
+    if (g_autoConnRestartCount < 4) {
+        g_autoConnRestartCount++;
+    }
+    AlarmCancel(g_autoConnRestartTimer);
+    AlarmSet(g_autoConnRestartTimer, delay, BtmOnAutoConnRestartTimeout, NULL);
+    LOG_INFO("%{public}s: auto-connect restart scheduled in %{public}ums (round %{public}u)",
+        __FUNCTION__, delay, g_autoConnRestartCount);
 }
 
 int BtmStartAutoConnection()
@@ -744,7 +1353,57 @@ int BtmStartAutoConnection()
 
 static int BtmStopAutoConnectionInternal(void)
 {
+    g_autoConnectPending = false;
     return HCI_LeCreateConnectionCancel();
+}
+
+/* Scan arbiter preemption. Suspend cancels a live create (the cancel complete
+ * arrives as a connection event); resume re-arms the deferred request. */
+int BTM_SuspendLeAutoConnect(void)
+{
+    MutexLock(g_autoConnectLock);
+    g_autoConnectSuspendCount++;
+    if (g_autoConnectPending) {
+        g_autoConnectDeferred = true;
+        (void)BtmStopAutoConnectionInternal();
+    }
+    MutexUnlock(g_autoConnectLock);
+    return BT_SUCCESS;
+}
+
+int BTM_ResumeLeAutoConnect(void)
+{
+    /* Snapshot outside g_autoConnectLock: BTM_IsLeConnectionPending takes
+     * g_aclListLock, and aclList -> autoConnect is an existing nesting edge;
+     * reversing it here would ABBA-deadlock. */
+    bool directPending = BTM_IsLeConnectionPending();
+    MutexLock(g_autoConnectLock);
+    if (g_autoConnectSuspendCount > 0) {
+        g_autoConnectSuspendCount--;
+    }
+    if (g_autoConnectSuspendCount == 0 && g_autoConnectDeferred) {
+        g_autoConnectDeferred = false;
+        /* A pending direct create owns the initiator: restarting the whitelist
+         * auto-connect here would cancel it (create prep cancels an in-flight
+         * create). The conn-complete failure path re-schedules auto-connect
+         * with backoff when the direct attempt ends without a connection. */
+        if (BtmGetDeviceCountInWhiteList() > 0 && !directPending &&
+            BtmStartAutoConnectionInternal() != BT_SUCCESS) {
+            /* Re-arm failed: keep it pending so a later resume retries. */
+            g_autoConnectDeferred = true;
+        }
+    }
+    MutexUnlock(g_autoConnectLock);
+    return BT_SUCCESS;
+}
+
+bool BTM_IsLeAutoConnectPending(void)
+{
+    bool pending;
+    MutexLock(g_autoConnectLock);
+    pending = g_autoConnectPending;
+    MutexUnlock(g_autoConnectLock);
+    return pending;
 }
 
 int BtmStopAutoConnection()
@@ -788,6 +1447,10 @@ static int BtmLeCreateConnection(const BtAddr *addr)
             if (!QueueEnqueue(g_leWhiteListPendingActionQueue, action)) {
                 MEM_MALLOC.free(action);
             }
+        } else {
+            /* Dropping the deferred add leaves the FAL out of sync with the bond
+             * database; surface it so the desync is diagnosable. */
+            LOG_WARN("%{public}s: pending add alloc failed, FAL desync", __FUNCTION__);
         }
         MutexUnlock(g_autoConnectLock);
         return BtmStopAutoConnectionInternal();
@@ -800,20 +1463,387 @@ static int BtmLeCreateConnection(const BtAddr *addr)
     }
 }
 
+#if BTM_CONNECT_RETRY
+/* A BR page in progress occupies the same controller create channel as LE
+ * create. Count CONNECTING as well as CONNECTED when the board quirk is
+ * enabled; default off preserves the historical behaviour. */
+#ifndef BR_PAGE_BLOCKS_LE_CREATE
+#define BR_PAGE_BLOCKS_LE_CREATE 0
+#endif
+static bool BtmHasBrAclInProgressUnlocked(void)
+{
+    ListNode *node = ListGetFirstNode(g_aclList);
+    while (node != NULL) {
+        BtmAclConnection *connection = (BtmAclConnection *)ListGetNodeData(node);
+        if (connection != NULL && connection->transport == TRANSPORT_BREDR_STACK &&
+            (connection->state == CONNECTED ||
+             (BR_PAGE_BLOCKS_LE_CREATE && connection->state == CONNECTING))) {
+            return true;
+        }
+        node = ListGetNextNode(node);
+    }
+    return false;
+}
+
+static int BtmLeCreateConnectionDirect(const BtAddr *addr)
+{
+    uint8_t ownAddressType = LOCAL_ADDR_TYPE_PUBLIC;
+    if (BTM_GetOwnAddressType() == OWN_ADDRESS_TYPE_RANDOM) {
+        ownAddressType =
+            BTM_IsControllerSupportLlPrivacy() ? LOCAL_ADDR_TYPE_RPA_OR_RANDOM : LOCAL_ADDR_TYPE_RANDOM;
+    }
+
+    uint8_t peerAddressType =
+        (addr->type == BT_PUBLIC_DEVICE_ADDRESS) ? PEER_ADDR_TYPE_PUBLIC : PEER_ADDR_TYPE_RANDOM;
+    BtmLeCreateSetPeerAddrType(peerAddressType);
+
+    HciLeCreateConnectionParam param = {
+        .leScanInterval = g_leScanInterval,
+        .leScanWindow = g_leScanWindow,
+        .initiatorFilterPolicy = INITIATOR_FILTER_NO_WHITE_LIST,
+        .peerAddressType = peerAddressType,
+        .peerAddress = {.raw = {0}},
+        .ownAddressType = ownAddressType,
+        .connIntervalMin = LE_CONN_INTERVAL_MIN_DEFAULT,
+        .connIntervalMax = LE_CONN_INTERVAL_MAX_DEFAULT,
+        .connLatency = LE_CONN_LATENCY_DEFAULT,
+        .supervisionTimeout = LE_SUPERVISION_TIMEOUT_DEFAULT,
+        .minimumCELength = LE_MINIMUM_CE_LENGTH_DEFAULT,
+        .maximumCELength = LE_MAXIMUM_CE_LENGTH_DEFAULT,
+    };
+    if (memcpy_s(param.peerAddress.raw, BT_ADDRESS_SIZE, addr->addr, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("%{public}s: copy peer address failed", __FUNCTION__);
+        return BT_OS_ERROR;
+    }
+
+    char anonAddr[BT_LOG_ADDR_STR_LEN];
+    BtLogAnonAddrFormat(anonAddr, addr->addr);
+    LOG_INFO("%{public}s: legacy DIRECT create peerType=%{public}u addr=%{public}s",
+        __FUNCTION__, peerAddressType, anonAddr);
+    int result = HCI_LeCreateConnection(&param);
+    if (result == BT_SUCCESS) {
+        BtmLeCreateSetInFlight(true);
+        /* Same direct-create timeout as the extended form. */
+        BtmLeCreateSetIdentityAddr(addr);
+        AlarmSet(g_leIdentityFallbackTimer, BTM_LE_CREATE_CONN_TIMEOUT_MS,
+            BtmOnIdentityFallbackTimeout, NULL);
+    }
+    return result;
+}
+
+static int BtmIssueLeCreate(const BtAddr *addr)
+{
+    if (BtmRetryIsDirect()) {
+        /* Unit D: the DIRECT selector picks the command form by the create lock
+         * (g_leCreateExtOnly). The legacy form stays the default and the
+         * send-failure fallback. */
+        if (g_leCreateExtOnly) {
+            char anonAddr[BT_LOG_ADDR_STR_LEN];
+            BtLogAnonAddrFormat(anonAddr, addr->addr);
+            LOG_WARN("create issue: extended direct addr=%{public}s type=%{public}u",
+                anonAddr, addr->type);
+            return BtmLeExtendedCreateConnectionDirect(addr);
+        }
+        char anonAddr[BT_LOG_ADDR_STR_LEN];
+        BtLogAnonAddrFormat(anonAddr, addr->addr);
+        LOG_WARN("create issue: legacy direct addr=%{public}s type=%{public}u",
+            anonAddr, addr->type);
+        return BtmLeCreateConnectionDirect(addr);
+    }
+    return BtmLeCreateConnection(addr);
+}
+
+/* Extended direct create body (0x2043, Vol 4 Part E 7.8.66) with an explicit
+ * peer address type; the identity lookup lives in the wrapper below so the
+ * plain fallback can force 0x00/0x01 without being re-upgraded. */
+static int BtmLeExtCreateConnectionDirectTyped(const BtAddr *addr, uint8_t peerAddressType)
+{
+    uint8_t ownAddressType = LOCAL_ADDR_TYPE_PUBLIC;
+    if (BTM_GetOwnAddressType() == OWN_ADDRESS_TYPE_RANDOM) {
+        ownAddressType =
+            BTM_IsControllerSupportLlPrivacy() ? LOCAL_ADDR_TYPE_RPA_OR_RANDOM : LOCAL_ADDR_TYPE_RANDOM;
+    }
+    HciLeConnectionParamSet set = {
+        .scanInterval = g_leScanInterval,
+        .scanWindow = g_leScanWindow,
+        .connIntervalMin = LE_CONN_INTERVAL_MIN_DEFAULT,
+        .connIntervalMax = LE_CONN_INTERVAL_MAX_DEFAULT,
+        .connLatency = LE_CONN_LATENCY_DEFAULT,
+        .supervisionTimeout = LE_SUPERVISION_TIMEOUT_DEFAULT,
+        .minimumCELength = LE_MINIMUM_CE_LENGTH_DEFAULT,
+        .maximumCELength = LE_MAXIMUM_CE_LENGTH_DEFAULT,
+    };
+    BtmLeCreateSetPeerAddrType(peerAddressType);
+    HciLeExtendedCreateConnectionParam param = {
+        .initiatingFilterPolicy = INITIATOR_FILTER_NO_WHITE_LIST,
+        .peerAddressType = peerAddressType,
+        .peerAddress = {.raw = {0}},
+        .ownAddressType = ownAddressType,
+        .initiatingPhys = LE_1M_PHY,
+        .sets = &set,
+    };
+    if (memcpy_s(param.peerAddress.raw, BT_ADDRESS_SIZE, addr->addr, BT_ADDRESS_SIZE) != EOK) {
+        LOG_ERROR("%{public}s: copy peer address failed", __FUNCTION__);
+        return BT_OS_ERROR;
+    }
+    char anonAddr[BT_LOG_ADDR_STR_LEN];
+    BtLogAnonAddrFormat(anonAddr, addr->addr);
+    LOG_INFO("%{public}s: extended direct create addr=%{public}s "
+             "peerType=%{public}u ownType=%{public}u",
+        __FUNCTION__, anonAddr, param.peerAddressType, ownAddressType);
+    int result = HCI_LeExtendedCreateConnection(&param);
+    if (result == BT_SUCCESS) {
+        BtmLeCreateSetInFlight(true);
+    }
+    return result;
+}
+
+/* Identity-form (7.8.66 0x02/0x03) create upgrade switch. Hardcoded on: a
+ * controller that rejects the identity types fails the create in place and the
+ * failure-event fallback retries in the plain form (BtmRetryLeCreatePlain), so
+ * no build-time escape hatch is needed today. Promote this to a build/runtime
+ * feature if a board ever has to skip the upgrade. */
+static bool g_leIdentityTypeUpgradeEnabled = true;
+
+/* Directed Extended Create Connection [v1]: the extended form of the legacy
+ * direct create, used when the create lock g_leCreateExtOnly is set (controller
+ * rejects the legacy 0x200D form at runtime).
+ * LE 1M only, same parameter defaults as the legacy direct form. */
+static int BtmLeExtendedCreateConnectionDirect(const BtAddr *addr)
+{
+    uint8_t peerAddressType =
+        (addr->type == BT_PUBLIC_DEVICE_ADDRESS) ? PEER_ADDR_TYPE_PUBLIC : PEER_ADDR_TYPE_RANDOM;
+    /* 7.8.66 Peer_Address_Type 0x02/0x03 (identity form): the controller matches
+     * advertisers by resolving their RPA against the resolving list, immune to
+     * peer RPA rotation. Lookup-driven - the bond identity is known
+     * from the paired-device list, not from the stored type byte. */
+    if (!g_leIdentityTypeUpgradeEnabled) {
+        LOG_WARN("create issue: identity upgrade disabled, type stays 0x%{public}02x", peerAddressType);
+    } else if (BtmIsLeBondIdentityAddress(addr)) {
+        peerAddressType = (addr->type == BT_PUBLIC_DEVICE_ADDRESS) ? PEER_ADDR_TYPE_PUBLIC_IDENTITY
+                                                                    : PEER_ADDR_TYPE_RANDOM_IDENTITY;
+        LOG_WARN("create issue: identity type upgraded to 0x%{public}02x", peerAddressType);
+    } else {
+        LOG_WARN("create issue: identity lookup miss, type stays 0x%{public}02x", peerAddressType);
+    }
+    int result = BtmLeExtCreateConnectionDirectTyped(addr, peerAddressType);
+    if (result == BT_SUCCESS) {
+        /* Arm the direct-create timeout for every direct create (the peer
+         * stack arms its per-device direct-connect alarm the same way; only
+         * the identity form additionally flags the upgrade for the
+         * failure-event fallback). */
+        BtmLeCreateSetIdentityUpgraded(peerAddressType > PEER_ADDR_TYPE_RANDOM);
+        BtmLeCreateSetIdentityAddr(addr);
+        AlarmSet(g_leIdentityFallbackTimer, BTM_LE_CREATE_CONN_TIMEOUT_MS,
+            BtmOnIdentityFallbackTimeout, NULL);
+    }
+    return result;
+}
+
+/* Create prep: cancel any leftover initiator, then suspend the scan for the
+ * command post (the arbiter hands the scan back when the suspension expires).
+ * No scan stop: no stack stops scanning before creating. */
+static void BtmSoftPrepLeCreate(void)
+{
+    /* A completion event is consumed long after its initiator command was
+     * issued. Generation pins the event to the create attempt that produced
+     * it, so a late failure cannot mark a newer plaintext retry. */
+    (void)atomic_fetch_add_explicit(&g_leCreateGeneration, 1U, memory_order_seq_cst);
+
+    /* Always cancel initiator (even if WL empty) - a leftover Extended Create
+     * pending is the usual cause of HCI 0x0C COMMAND_DISALLOWED. The scan is
+     * suspended rather than stopped: the arbiter hands it back to its owner when
+     * the suspension expires, so a create that never completes cannot cost the
+     * scan for the rest of the boot.
+     * The cancel is sent only when a create is actually in flight. An
+     * unconditional cancel lets a whitelist auto-restart and a concurrent
+     * direct create cancel each other at event rate; an idle initiator needs
+     * no cancel. */
+    if (BtmLeCreateIsInFlight()) {
+        (void)HCI_LeCreateConnectionCancel();
+    }
+    /* Bounded scan inhibit (was bt_dm_le_scan_inhibit, restored in the core
+     * scanner as BtifInhibitBleScan): 5s matches the dm-era
+     * BT_LE_SCAN_INHIBIT_CONNECT_MS. The scan re-evaluates and resumes itself
+     * on expiry, so a create that never completes cannot cost the scan. */
+    BtifInhibitBleScan(5000);
+}
+
+static void BtmOnIdentityFallbackTimeoutTask(void *context)
+{
+    (void)context;
+    if (!IS_INITIALIZED()) {
+        return;
+    }
+    /* Disable drops the LE module but not the stack: a pending create that
+     * never completed (and a cancel the firmware never answered) leaves the
+     * in-flight flag set, so the timer must not act while LE is down - the
+     * peer stacks cancel pending-create timers at teardown for the same
+     * reason (handler-thread-bound alarms). */
+    if (!GapIsLeEnable()) {
+        BtmLeCreateSetIdentityUpgraded(false);
+        BtmLeCreateSetPlainRetryPending(false);
+        return;
+    }
+    /* Direct create produced no completion event within the timeout (peer
+     * stack shape: cancel, fail the requester through the cancel completion,
+     * fall back to the whitelist auto-connect). The pending flag routes the
+     * two cancel-completion shapes (0x02 connection complete, or a failed
+     * cancel with no connection complete) to the whitelist instead of the
+     * failure-event plain retry. */
+    if (!BtmLeCreateIsInFlight()) {
+        return;
+    }
+    if (BtmLeCreateGetPlainRetryActive()) {
+        /* The plain retry is a direct create under the same timeout: it went
+         * silent too, so cancel it and land on the whitelist. */
+        LOG_ERROR("%{public}s: plain retry create silent, cancel + whitelist fallback", __FUNCTION__);
+        (void)HCI_LeCreateConnectionCancel();
+        return;
+    }
+    BtmLeCreateSetPlainRetryPending(true);
+    BtmLeCreateSetIdentityUpgraded(false);
+    LOG_ERROR("%{public}s: direct create silent, cancel + whitelist fallback", __FUNCTION__);
+    (void)HCI_LeCreateConnectionCancel();
+}
+
+/* Alarm callbacks run on the alarm thread; converge the HCI cancel and the
+ * scan inhibit onto the Stack thread, the stack's single execution context. */
+static void BtmOnIdentityFallbackTimeout(void *context)
+{
+    (void)context;
+    int postRet = BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_BTM, BtmOnIdentityFallbackTimeoutTask, NULL);
+    if (postRet != BT_SUCCESS) {
+        LOG_WARN("%{public}s: post identity-fallback task failed %{public}d", __FUNCTION__, postRet);
+    }
+}
+
+/* One plain-form retry for a failed identity-form create. The peer type is
+ * forced (no identity lookup), so the retry cannot be upgraded again;
+ * soft-prep reuses the shared leftover-cancel + scan-suspend post. When the
+ * retry cannot even be issued, the whitelist auto-connect is the fallback. */
+static void BtmRetryLeCreatePlain(void)
+{
+    BtmLeCreateSetPlainRetryPending(false);
+    BtmLeCreateSetIdentityUpgraded(false);
+    BtmLeCreateSetPeerAddrType(LE_CREATE_PEER_ADDR_TYPE_NONE);
+    BtmSoftPrepLeCreate();
+    BtAddr identityAddr = BtmLeCreateGetIdentityAddr();
+    const BtAddr *addr = &identityAddr;
+    int result;
+    if (g_leCreateExtOnly) {
+        uint8_t peerAddrType =
+            (addr->type == BT_PUBLIC_DEVICE_ADDRESS) ? PEER_ADDR_TYPE_PUBLIC : PEER_ADDR_TYPE_RANDOM;
+        result = BtmLeExtCreateConnectionDirectTyped(addr, peerAddrType);
+    } else {
+        result = BtmLeCreateConnectionDirect(addr);
+    }
+    if (result == BT_SUCCESS) {
+        BtmLeCreateSetPlainRetryActive(true);
+        /* The retry is a direct create too: same per-create timeout. */
+        AlarmSet(g_leIdentityFallbackTimer, BTM_LE_CREATE_CONN_TIMEOUT_MS,
+            BtmOnIdentityFallbackTimeout, NULL);
+        char anonAddr[BT_LOG_ADDR_STR_LEN];
+        BtLogAnonAddrFormat(anonAddr, addr->addr);
+        LOG_ERROR("plain retry create issued addr=%{public}s type=%{public}u",
+            anonAddr, addr->type);
+    } else {
+        LOG_ERROR("plain retry create issue failed, fall back to whitelist auto-connect");
+        (void)BtmStartAutoConnection();
+    }
+}
+
+/* A failed cancel means the controller had no create pending: no connection
+ * complete follows, so a pending watchdog fallback completes here - same
+ * whitelist destination as the 0x02 connection-complete path. A successful
+ * cancel is followed by a HCI_UNKNOWN_CONNECTION_IDENTIFIER connection
+ * complete, which the whitelist helper consumes instead. */
+static void BtmOnLeCreateConnectionCancelComplete(const HciLeCreateConnectionCancelReturnParam *returnParam)
+{
+    if (!GapIsLeEnable()) {
+        BtmLeCreateSetPlainRetryPending(false);
+        return;
+    }
+    if (returnParam->status != HCI_SUCCESS && BtmLeCreateGetPlainRetryPending()) {
+        BtmLeCreateSetPlainRetryPending(false);
+        (void)BtmStartAutoConnection();
+    }
+}
+
+static void BtmOnDeferredLeCreateTimeoutTask(void *context)
+{
+    (void)context;
+    LOG_INFO("%{public}s: deferred LE create after BR prep", __FUNCTION__);
+    BtAddr retryAddr = BtmRetryGetAddr();
+    BtmRetrySetPending(false);
+    /* The CONNECTING entry can be removed (e.g. canceled) while the defer
+     * timer is pending - never resurrect it with a fresh create. */
+    MutexLock(g_aclListLock);
+    BtmAclConnection *connection = BtmAclFindLeConnectionByAddr(&retryAddr);
+    bool stillConnecting = connection != NULL && connection->state == CONNECTING;
+    MutexUnlock(g_aclListLock);
+    if (!stillConnecting) {
+        /* Drop is terminal and report-free: the record owner (cancel path,
+         * completion event, teardown) carries the outcome. Diagnose only. */
+        BtmDiagnoseDroppedRetryCreate(&retryAddr);
+        return;
+    }
+    /* Issue with the converted key (find above used the raw record key == slot
+     * key, route 2): the FAL add/remove domain keeps the converted key. */
+    BtAddr cmdAddr = retryAddr;
+    BtmConvertAddressForConnection(&cmdAddr);
+    BtmSoftPrepLeCreate();
+    (void)BtmIssueLeCreate(&cmdAddr);
+}
+
+/* See BtmOnIdentityFallbackTimeout: alarm callbacks converge to the Stack thread. */
+static void BtmOnDeferredLeCreateTimeout(void *context)
+{
+    (void)context;
+    int postRet = BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_BTM, BtmOnDeferredLeCreateTimeoutTask, NULL);
+    if (postRet != BT_SUCCESS) {
+        LOG_WARN("%{public}s: post deferred create task failed %{public}d", __FUNCTION__, postRet);
+    }
+}
+#endif
+
 int BTM_LeConnect(const BtAddr *addr)
 {
     if (addr == NULL) {
         return BT_BAD_PARAM;
     }
+    char anonAddr[BT_LOG_ADDR_STR_LEN];
+    BtLogAnonAddrFormat(anonAddr, addr->addr);
+    LOG_INFO("%{public}s: entry addr=%{public}s type=%{public}u",
+        __FUNCTION__, anonAddr, addr->type);
 
     if (!IS_INITIALIZED()) {
         return BT_BAD_STATUS;
     }
 
+
     int result = BT_SUCCESS;
 
     BtAddr leAddr = *addr;
     BtmConvertAddressForConnection(&leAddr);
+
+#if BTM_CONNECT_RETRY
+    BtmSoftPrepLeCreate();
+    (void)BtmStopAutoConnection();
+    BtmRetryResetCount();
+    /* A dedicated direct connect supersedes auto-reconnect backoff: an
+     * upper-layer initiator is actively driving, so the restart timer
+     * restarts from the 1s base afterwards. */
+    BtmAutoConnRestartResetCount();
+    /* Always DIRECT for dedicated BTM_LeConnect — the DIRECT selector picks the
+     * command form (legacy/extended) via the create lock g_leCreateExtOnly; the
+     * whitelist form stays reserved for auto-reconnect. (The earlier "whitelist
+     * Extended returns 0x0C" justification was specific to the legacy-command
+     * wedge and is superseded by the Unit D latch.) */
+    BtmRetrySetDirect(true);
+#else
+    (void)BtmStopAutoConnection();
+#endif
 
     MutexLock(g_aclListLock);
 
@@ -824,9 +1854,38 @@ int BTM_LeConnect(const BtAddr *addr)
 
     BtmAclConnection *connection = BtmAclFindLeConnectionByAddr(addr);
     if (connection != NULL) {
-        if (connection->state != CONNECTING) {
+        if (connection->state == CONNECTED) {
+            /*
+             * ACL already up (typical right after LE pairing). Returning BT_BAD_STATUS
+             * made ATT/GATT fail immediately. Leave reuse to AttLeConnectProcess which
+             * completes ATT on the existing handle; still log here for diagnosis.
+             */
+            LOG_INFO("%{public}s: LE ACL already CONNECTED handle=0x%04X (upper layer should reuse)",
+                __FUNCTION__, connection->connectionHandle);
+            result = BT_BAD_STATUS;
+        } else if (connection->state != CONNECTING) {
             result = BT_BAD_STATUS;
         }
+#if BTM_CONNECT_RETRY
+        else {
+            /* Already CONNECTING (e.g. BT-on auto reconnect) — re-arm DIRECT create.
+             * Arm with the record (raw) key so the slot stays in the record-key
+             * domain (route 2; the conversion moves to the issue points). */
+            result = BtmRetryDeferArm(addr);
+            BtAddr slotKey = BtmRetryGetAddr();
+            if (result == BT_SUCCESS &&
+                (!IsEqualAddr(slotKey.addr, connection->addr.addr) || slotKey.type != connection->addr.type)) {
+                LOG_ERROR("%{public}s: retry slot key drifted from record key", __FUNCTION__);
+            }
+            MutexUnlock(g_aclListLock);
+            if (result != BT_SUCCESS) {
+                return result;
+            }
+            LOG_INFO("%{public}s: already CONNECTING — defer %{public}dms DIRECT LE create",
+                __FUNCTION__, BTM_LE_CREATE_DEFER_MS);
+            return BT_SUCCESS;
+        }
+#endif
     } else {
         connection = AllocAclConnection();
         if (connection != NULL) {
@@ -846,9 +1905,38 @@ int BTM_LeConnect(const BtAddr *addr)
             connection->lePeerAddr = leAddr;
 
             ListAddLast(g_aclList, connection);
+        } else {
+            /* No connection record: report the allocation failure instead of
+             * falling through to a success the caller will wait on forever. */
+            MutexUnlock(g_aclListLock);
+            return BT_NO_MEMORY;
         }
 
+#if BTM_CONNECT_RETRY
+        bool brUp = BtmHasBrAclInProgressUnlocked();
+        /* Arm with the record (raw) key: slot, record and all readers stay in
+         * one key domain; conversion happens at the issue points. */
+        result = BtmRetryDeferArm(addr);
+        BtAddr slotKey = BtmRetryGetAddr();
+        if (result == BT_SUCCESS &&
+            (!IsEqualAddr(slotKey.addr, connection->addr.addr) || slotKey.type != connection->addr.type)) {
+            LOG_ERROR("%{public}s: retry slot key drifted from record key", __FUNCTION__);
+        }
+        if (result != BT_SUCCESS && connection != NULL) {
+            /* Retry slot owned by another peer's pending defer: drop the entry
+             * registered above so it cannot dangle in CONNECTING. */
+            ListRemoveNode(g_aclList, connection);
+        }
+        MutexUnlock(g_aclListLock);
+        if (result != BT_SUCCESS) {
+            return result;
+        }
+        LOG_INFO("%{public}s: defer %{public}dms then DIRECT LE create (brAcl=%{public}d)",
+            __FUNCTION__, BTM_LE_CREATE_DEFER_MS, brUp ? 1 : 0);
+        return BT_SUCCESS;
+#else
         result = BtmLeCreateConnection(&leAddr);
+#endif
     }
 
     MutexUnlock(g_aclListLock);
@@ -925,7 +2013,9 @@ static int BtmLeExtendedCreateConnectionV2(const BtAddr *addr, uint8_t advertisi
     int result = HCI_LeExtendedCreateConnectionV2(&param);
 
     MEM_MALLOC.free(sets);
-
+    if (result == BT_SUCCESS) {
+        BtmLeCreateSetInFlight(true);
+    }
     return result;
 }
 
@@ -1063,12 +2153,16 @@ static void BtmRemoveAllConnectingLeConnection()
 }
 
 static void BtmUpdateLeConnectionOnConnectComplete(
-    const BtAddr *addr, uint8_t peerAddrType, const HciLeConnectionCompleteEventParam *eventParam)
+    const BtAddr *addr, uint8_t peerAddrType, const HciLeConnectionCompleteEventParam *eventParam,
+    bool retryScheduled)
 {
     MutexLock(g_aclListLock);
 
     if (eventParam->status == HCI_SUCCESS) {
-        BtmAclConnection *connection = BtmAclFindLeConnectionByAddr(addr);
+        /* ccAddr is identity-normalized by the caller; the record keeps the raw
+         * caller key, so the match must run on normalized keys (6 octets, type
+         * dropped - see the lookup's contract). */
+        BtmAclConnection *connection = BtmAclFindLeConnectionForLeCreateCompleteUnlocked(addr);
         if (connection != NULL) {
             connection->connectionHandle = eventParam->connectionHandle;
             connection->state = CONNECTED;
@@ -1105,6 +2199,8 @@ static void BtmUpdateLeConnectionOnConnectComplete(
         // Cancel. Do nothing.
     } else if (eventParam->status == HCI_CONNECTION_ALREADY_EXISTS) {
         // Already exists. Do nothing.
+    } else if (eventParam->status == HCI_COMMAND_DISALLOWED && retryScheduled) {
+        /* Soft-retry keeps CONNECTING + white-list; do not tear down. */
     } else {
         BtmRemoveAllConnectingLeConnection();
     }
@@ -1114,6 +2210,8 @@ static void BtmUpdateLeConnectionOnConnectComplete(
 
 NO_SANITIZE("cfi") static void BtmLeCancelConnectCallback(uint8_t status)
 {
+    /* The cancel completed: no create remains in flight. */
+    BtmLeCreateSetInFlight(false);
     MutexLock(g_leConnectionCancelLock);
 
     ListNode *node1 = ListGetFirstNode(g_leConnectionCancelList);
@@ -1258,6 +2356,24 @@ static void BtmGetLeConnectingAddr(BtAddr **addrList, uint8_t *addrCount)
     MutexUnlock(g_aclListLock);
 }
 
+bool BTM_IsLeConnectionPending(void)
+{
+    bool pending = false;
+    MutexLock(g_aclListLock);
+    ListNode *node = ListGetFirstNode(g_aclList);
+    while (node != NULL) {
+        BtmAclConnection *connection = ListGetNodeData(node);
+        if (connection != NULL && connection->transport == TRANSPORT_LE_STACK &&
+            connection->state == CONNECTING) {
+            pending = true;
+            break;
+        }
+        node = ListGetNextNode(node);
+    }
+    MutexUnlock(g_aclListLock);
+    return pending;
+}
+
 static bool IsZeroAddress(const uint8_t addr[BT_ADDRESS_SIZE])
 {
     bool isZeroAddress = true;
@@ -1271,9 +2387,9 @@ static bool IsZeroAddress(const uint8_t addr[BT_ADDRESS_SIZE])
 }
 
 static void BtmUpdateUpdateWhiteListOnLeConnectionComplete(
-    const BtAddr *addrList, const uint8_t addrCount, const HciLeConnectionCompleteEventParam *eventParam)
+    const BtAddr *addrList, const uint8_t addrCount, const HciLeConnectionCompleteEventParam *eventParam,
+    bool retryScheduled)
 {
-    MutexLock(g_autoConnectLock);
     BtAddr addr = {
         .addr = {0},
         .type = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC) ? BT_PUBLIC_DEVICE_ADDRESS
@@ -1281,42 +2397,221 @@ static void BtmUpdateUpdateWhiteListOnLeConnectionComplete(
     };
     (void)memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE);
 
+    /* 7885 W2: bond lookups before g_autoConnectLock - Add/Set/RemoveLePaired
+     * Device hold g_lePairedDevicesLock across BtmStop/StartAutoConnection, so
+     * a bond lookup under g_autoConnectLock would ABBA-deadlock. */
+    bool peerBonded = BtmIsLeBondedDevice(&addr);
+    uint8_t *bondedFlags = NULL;
+    if (addrList != NULL && addrCount > 0) {
+        bondedFlags = MEM_CALLOC.alloc(addrCount);
+        if (bondedFlags != NULL) {
+            for (uint8_t i = 0; i < addrCount; i++) {
+                bondedFlags[i] = BtmIsLeBondedDevice(&addrList[i]) ? 1 : 0;
+            }
+        }
+    }
+    /* Pending-direct-create gate, hoisted before g_autoConnectLock for the
+     * same ABBA reason as the bond lookups above. */
+    bool directPending = BTM_IsLeConnectionPending();
+
+    MutexLock(g_autoConnectLock);
+    /* Any LE connection complete (success, cancel, failure) terminates the
+     * outstanding create, including one cancelled by a scan suspension. */
+    g_autoConnectPending = false;
+    BtmLeCreateSetInFlight(false);
+    bool falPending = g_falCreatePending;
+    g_falCreatePending = false;
+    if (g_falCreateWatchdogTimer != NULL) {
+        AlarmCancel(g_falCreateWatchdogTimer);
+    }
+    bool identityUpgraded = g_leCreateIdentityUpgraded;
+    bool plainRetryPending = g_lePlainRetryPending;
+    bool plainRetryActive = g_lePlainRetryActive;
+    uint32_t createGeneration = atomic_load_explicit(&g_leCreateGeneration, memory_order_seq_cst);
+    BtAddr plainFormAddr = g_leIdentityCreateAddr;
+    g_leCreateIdentityUpgraded = false;
+    g_lePlainRetryPending = false;
+    if (plainRetryActive) {
+        g_lePlainRetryActive = false;
+    }
+    AlarmCancel(g_leIdentityFallbackTimer);
+    if (eventParam->status == HCI_SUCCESS) {
+        /* A completed connection proves the radio path works: reset backoff. */
+        g_autoConnRestartCount = 0;
+    }
+
     bool restartAutoConnection = false;
     if (eventParam->status == HCI_SUCCESS) {
-        uint8_t whiteListAddrType = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC)
-                                        ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
-                                        : WHITE_LIST_ADDRESS_TYPE_RANDOM;
-        restartAutoConnection = BtmIsDeviceInWhiteList(whiteListAddrType, &addr);
+        if (!peerBonded) {
+            uint8_t whiteListAddrType = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC)
+                                            ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
+                                            : WHITE_LIST_ADDRESS_TYPE_RANDOM;
+            restartAutoConnection = BtmIsDeviceInWhiteList(whiteListAddrType, &addr);
+        }
+        /* 7885 W2: a bonded peer keeps its FAL entry for auto reconnect and
+         * must not be re-created here - restart stays false. */
     } else if (eventParam->status == HCI_UNKNOWN_CONNECTION_IDENTIFIER) {
         restartAutoConnection = true;
     } else if (eventParam->status == HCI_CONNECTION_ALREADY_EXISTS) {
-        restartAutoConnection = true;
+        restartAutoConnection = !peerBonded;
     }
 
     BtmUpdateWhiteList();
 
     if ((eventParam->status == HCI_SUCCESS) || (eventParam->status == HCI_CONNECTION_ALREADY_EXISTS)) {
-        uint8_t addrType =
-            (addr.type == BT_PUBLIC_DEVICE_ADDRESS) ? WHITE_LIST_ADDRESS_TYPE_PUBLIC : WHITE_LIST_ADDRESS_TYPE_RANDOM;
-        BtmRemoveDeviceFromWhiteList(addrType, &addr);
+        if (!peerBonded) {
+            uint8_t addrType = (addr.type == BT_PUBLIC_DEVICE_ADDRESS) ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
+                                                                       : WHITE_LIST_ADDRESS_TYPE_RANDOM;
+            BtmRemoveDeviceFromWhiteList(addrType, &addr);
+        }
     } else if (eventParam->status == HCI_UNKNOWN_CONNECTION_IDENTIFIER) {
         // Cancel. Do nothing.
+    } else if (eventParam->status == HCI_COMMAND_DISALLOWED && retryScheduled) {
+        /* Keep white-list entry for soft LE create retry. A FAL create refusal
+         * returns the initiator to the bounded auto-connect scheduler. */
+        restartAutoConnection = falPending;
     } else {
         for (uint8_t i = 0; i < addrCount; i++) {
+            if (bondedFlags != NULL && bondedFlags[i] != 0) {
+                continue;   /* 7885 W2: bonded devices keep their FAL entry */
+            }
             uint8_t addrType = ((addrList + i)->type == BT_PUBLIC_DEVICE_ADDRESS) ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
                                                                                   : WHITE_LIST_ADDRESS_TYPE_RANDOM;
             BtmRemoveDeviceFromWhiteList(addrType, addrList + i);
         }
     }
 
-    if (BtmGetDeviceCountInWhiteList() > 0 && restartAutoConnection) {
-        BtmStartAutoConnection();
+    if (BtmGetDeviceCountInWhiteList() > 0 && restartAutoConnection && !directPending) {
+        /* Schedule with backoff instead of restarting inline; a pending
+         * direct create keeps the restart quiet until the timer re-checks. */
+        BtmScheduleAutoConnRestartLocked();
     }
     MutexUnlock(g_autoConnectLock);
+
+    /* BtmMarkLeBondPlainConnectOnly takes g_lePairedDevicesLock. Calling it
+     * under g_autoConnectLock would invert the hierarchy documented above. */
+    if (plainRetryActive && eventParam->status == HCI_SUCCESS &&
+        createGeneration == atomic_load_explicit(&g_leCreateGeneration, memory_order_seq_cst)) {
+        BtmMarkLeBondPlainConnectOnly(&plainFormAddr);
+    }
+
+    if (bondedFlags != NULL) {
+        MEM_CALLOC.free(bondedFlags);
+    }
+
+    /* Identity-form fallback: a pending flag (watchdog cancel completion) and
+     * a failed identity-form create are handled per the peer stack shape -
+     * the requester is failed and the bonded device falls back to the
+     * whitelist auto-connect. Only an actual failure event from an
+     * identity-form create gets the one plain-form retry (controller wedge
+     * workaround, armed only on the upgrade path). A failed plain retry is
+     * spent and also falls back to the whitelist. */
+    if (plainRetryActive) {
+        if (eventParam->status != HCI_SUCCESS) {
+            (void)BtmStartAutoConnection();
+        }
+    } else if (eventParam->status != HCI_SUCCESS) {
+        if (plainRetryPending) {
+            (void)BtmStartAutoConnection();
+        } else if (identityUpgraded && eventParam->status != HCI_UNKNOWN_CONNECTION_IDENTIFIER &&
+                   eventParam->status != HCI_COMMAND_DISALLOWED) {
+            BtmRetryLeCreatePlain();
+        }
+    }
+}
+
+/* Malformed-CC rejection path (F3). With this handler installed the hci layer treats
+ * the Command_Complete as handled and no longer funnels the refusal to the
+ * connection-complete watcher, so this path must carry the full watcher semantics:
+ * the latch gate runs on the current peer-addr-type marker before it is consumed.
+ * Both paths may fire for one rejection: the retry slot flag itself is not
+ * double-armed (g_retryPending-guarded), but the later event taking the 0x0C
+ * teardown branch would tear down the CONNECTING record and whitelist entry the
+ * retry lives on and raise a spurious failure callback - firmware double-fire
+ * is a real hazard, not a harmless duplicate. */
+void BtmNotifyLeCreateCmdStatus(uint8_t status)
+{
+    /* A malformed Command_Complete means the create was refused: the
+     * controller has no initiator pending. */
+    BtmLeCreateSetInFlight(false);
+    if (BtmLeCreateIsIdentityUpgraded()) {
+        /* Malformed-CC refusal of the identity-form create: no completion
+         * event will follow, so retry once in the plain form. The legacy-lock
+         * gate below is plain-form only and stays untouched. */
+        AlarmCancel(g_leIdentityFallbackTimer);
+        LOG_ERROR("%{public}s: malformed-CC refusal of identity-form create, plain retry", __FUNCTION__);
+        BtmRetryLeCreatePlain();
+        return;
+    }
+
+    BtAddr *addrList = NULL;
+    uint8_t addrCount = 0;
+    BtmGetLeConnectingAddr(&addrList, &addrCount);
+
+    /* Decide the soft-retry first: the 0x0C branch below keeps the CONNECTING
+     * records and white-list only when a retry is actually scheduled. */
+    bool scheduleRetry = false;
+#if BTM_CONNECT_RETRY
+    /* Slot write and timer arm share one critical section: an interleaved
+     * BTM_LeConnect defer must not kill this retry timer. */
+    if (status == HCI_COMMAND_DISALLOWED && addrList != NULL && addrCount > 0) {
+        MutexLock(g_autoConnectLock);
+        scheduleRetry = BtmRetryStart(&addrList[0], BTM_CONNECT_RETRY_MAX);
+        if (scheduleRetry) {
+            AlarmSet(g_retryTimer, BTM_CONNECT_RETRY_DELAY_MS, BtmOnConnectRetryTimeout, NULL);
+        }
+        MutexUnlock(g_autoConnectLock);
+    }
+#endif
+    if (BtmLeCreateGetPeerAddrType() <= PEER_ADDR_TYPE_RANDOM) {
+        if (status == HCI_COMMAND_DISALLOWED) {
+            /* Direct-create refusal of the plain form: lock the legacy create
+             * onto the extended form when the controller can do 0x2043. */
+            BtmLeCreateMaybeLockExt();
+        }
+    }
+    BtmLeCreateSetPeerAddrType(LE_CREATE_PEER_ADDR_TYPE_NONE);
+
+    if (scheduleRetry) {
+        LOG_WARN("%{public}s: COMMAND_DISALLOWED via malformed CC, soft-retry %{public}u/%{public}u",
+            __FUNCTION__, BtmRetryGetCount(), BTM_CONNECT_RETRY_MAX);
+        /* Timer armed where the slot was written; the prep only cancels the
+         * initiator and inhibits the scan here. */
+        BtmSoftPrepLeCreate();
+        if (addrList != NULL) {
+            MEM_CALLOC.free(addrList);
+        }
+        return;
+    }
+
+    /* Refusal with no retry scheduled (exhausted 0x0C, retry build disabled,
+     * or any non-0x0C status): carry the full watcher semantics of
+     * BtmOnLeConnectionComplete - tear down CONNECTING records, clean up the
+     * white-list and notify observers. A synthesized completion parameter
+     * (zero peer address, the refused status) drives the shared helpers. */
+    HciLeConnectionCompleteEventParam synthetic = {0};
+    synthetic.status = status;
+    BtAddr zeroAddr = {
+        .addr = {0},
+        .type = BT_PUBLIC_DEVICE_ADDRESS,
+    };
+    BtmUpdateLeConnectionOnConnectComplete(&zeroAddr, HCI_PEER_ADDR_TYPE_PUBLIC, &synthetic, false);
+    BtmUpdateUpdateWhiteListOnLeConnectionComplete(addrList, addrCount, &synthetic, false);
+    if (addrCount > 0) {
+        BtmOnLeConnectCallback(addrList, addrCount, status, 0, 0);
+    }
+    if (addrList != NULL) {
+        MEM_CALLOC.free(addrList);
+    }
 }
 
 static void BtmOnLeConnectionComplete(const HciLeConnectionCompleteEventParam *eventParam)
 {
+    char anonAddr[BT_LOG_ADDR_STR_LEN];
+    BtLogAnonAddrFormat(anonAddr, eventParam->peerAddress.raw);
+    LOG_INFO("%{public}s: status=0x%02x handle=0x%04x peer=%{public}s",
+        __FUNCTION__, eventParam->status, eventParam->connectionHandle,
+        anonAddr);
     uint8_t peerAddrType = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC) ? BT_PUBLIC_DEVICE_ADDRESS
                                                                                       : BT_RANDOM_DEVICE_ADDRESS;
 
@@ -1334,14 +2629,60 @@ static void BtmOnLeConnectionComplete(const HciLeConnectionCompleteEventParam *e
     uint8_t addrCount = 0;
     BtmGetLeConnectingAddr(&addrList, &addrCount);
 
-    BtmUpdateLeConnectionOnConnectComplete(&addr, peerAddrType, eventParam);
+    /* Decide the soft-retry first: the 0x0C branch below keeps the CONNECTING
+     * records and white-list only when a retry is actually scheduled. */
+    bool scheduleRetry = false;
+#if BTM_CONNECT_RETRY
+    /* Slot write and timer arm share one critical section: an interleaved
+     * BTM_LeConnect defer must not kill this retry timer. */
+    if (eventParam->status == HCI_COMMAND_DISALLOWED && addrList != NULL && addrCount > 0) {
+        MutexLock(g_autoConnectLock);
+        scheduleRetry = BtmRetryStart(&addrList[0], BTM_CONNECT_RETRY_MAX);
+        if (scheduleRetry) {
+            AlarmSet(g_retryTimer, BTM_CONNECT_RETRY_DELAY_MS, BtmOnConnectRetryTimeout, NULL);
+        }
+        MutexUnlock(g_autoConnectLock);
+    }
+#endif
+    BtmUpdateLeConnectionOnConnectComplete(&addr, peerAddrType, eventParam, scheduleRetry);
 
     if (eventParam->status == HCI_SUCCESS) {
         BtmLeReadRemoteFeatures(eventParam->connectionHandle);
         BtmLeSetDataLength(eventParam->connectionHandle);
+#if BTM_CONNECT_RETRY
+        BtmRetryResetCount();
+        BtmRetrySetPending(false);
+#endif
     }
 
-    BtmUpdateUpdateWhiteListOnLeConnectionComplete(addrList, addrCount, eventParam);
+    if (eventParam->status == HCI_COMMAND_DISALLOWED) {
+        /* Unit D: this completion carries a legacy 0x200D refusal - lock the
+         * direct create onto the extended form when the controller can do
+         * 0x2043 (idempotent when already locked). Production trigger: must
+         * stay outside the compile-gated retry block below. Only a 0x00/0x01 direct
+         * create refusal counts; identity-type and whitelist-form refusals
+         * leave the latch untouched (1c gate). */
+        if (BtmLeCreateGetPeerAddrType() <= PEER_ADDR_TYPE_RANDOM) {
+            BtmLeCreateMaybeLockExt();
+        }
+        BtmLeCreateSetPeerAddrType(LE_CREATE_PEER_ADDR_TYPE_NONE);
+    }
+
+#if BTM_CONNECT_RETRY
+    if (scheduleRetry) {
+        BtAddr retrySnapshot = BtmRetryGetAddr();
+        char anonAddr[BT_LOG_ADDR_STR_LEN];
+        BtLogAnonAddrFormat(anonAddr, retrySnapshot.addr);
+        LOG_WARN("%{public}s: COMMAND_DISALLOWED on LE_Create_Connection, soft-retry %{public}u/%{public}u "
+                 "addr=%{public}s",
+            __FUNCTION__, BtmRetryGetCount(), BTM_CONNECT_RETRY_MAX,
+            anonAddr);
+        /* Suspend only; the retry's create leaves from BtmOnConnectRetryTimeout. */
+        BtmSoftPrepLeCreate();
+    }
+#endif
+
+    BtmUpdateUpdateWhiteListOnLeConnectionComplete(addrList, addrCount, eventParam, scheduleRetry);
 
     switch (eventParam->status) {
         case HCI_SUCCESS:
@@ -1352,6 +2693,15 @@ static void BtmOnLeConnectionComplete(const HciLeConnectionCompleteEventParam *e
             break;
         case HCI_CONNECTION_ALREADY_EXISTS:
             break;
+        case HCI_COMMAND_DISALLOWED:
+#if BTM_CONNECT_RETRY
+            if (scheduleRetry) {
+                break; /* defer failure until soft-retries exhausted */
+            }
+#endif
+            BtmOnLeConnectCallback(
+                addrList, addrCount, eventParam->status, eventParam->connectionHandle, eventParam->role);
+            break;
         default:
             BtmOnLeConnectCallback(
                 addrList, addrCount, eventParam->status, eventParam->connectionHandle, eventParam->role);
@@ -1361,6 +2711,9 @@ static void BtmOnLeConnectionComplete(const HciLeConnectionCompleteEventParam *e
     if (addrList != NULL) {
         MEM_CALLOC.free(addrList);
     }
+
+    /* Scan-arbiter re-evaluation went away with the dm layer; the core scanner
+     * re-evaluates its own state on connection events. */
 }
 
 static void BtmUpdateLeConnectionOnEnhancedConnectComplete(
@@ -1430,12 +2783,16 @@ static void BtmAllocLeConnectionOnEnhancedConnectComplete(
 }
 
 static void BtmUpdateConnectionInfoOnLeEnhancedConnectionComplete(
-    const BtAddr *addr, uint8_t peerAddrType, const HciLeEnhancedConnectionCompleteEventParam *eventParam)
+    const BtAddr *addr, uint8_t peerAddrType, const HciLeEnhancedConnectionCompleteEventParam *eventParam,
+    bool retryScheduled)
 {
     MutexLock(g_aclListLock);
 
     if (eventParam->status == HCI_SUCCESS) {
-        BtmAclConnection *connection = BtmAclFindLeConnectionByAddr(addr);
+        /* ccAddr is identity-normalized by the caller; the record keeps the raw
+         * caller key, so the match must run on normalized keys (6 octets, type
+         * dropped - see the lookup's contract). */
+        BtmAclConnection *connection = BtmAclFindLeConnectionForLeCreateCompleteUnlocked(addr);
         if (connection != NULL) {
             BtmUpdateLeConnectionOnEnhancedConnectComplete(connection, peerAddrType, eventParam);
         } else {
@@ -1445,6 +2802,8 @@ static void BtmUpdateConnectionInfoOnLeEnhancedConnectionComplete(
         // Cancel. Do nothing.
     } else if (eventParam->status == HCI_CONNECTION_ALREADY_EXISTS) {
         // Already exists. Do nothing.
+    } else if (eventParam->status == HCI_COMMAND_DISALLOWED && retryScheduled) {
+        /* Soft-retry keeps CONNECTING + white-list; do not tear down. */
     } else {
         BtmRemoveAllConnectingLeConnection();
     }
@@ -1453,9 +2812,9 @@ static void BtmUpdateConnectionInfoOnLeEnhancedConnectionComplete(
 }
 
 static void BtmUpdateWhiteListOnLeEnhancedConnectionComplete(
-    const BtAddr *addrList, const uint8_t addrCount, const HciLeEnhancedConnectionCompleteEventParam *eventParam)
+    const BtAddr *addrList, const uint8_t addrCount, const HciLeEnhancedConnectionCompleteEventParam *eventParam,
+    bool retryScheduled)
 {
-    MutexLock(g_autoConnectLock);
     BtAddr addr = {
         .addr = {0},
         .type = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC) ? BT_PUBLIC_DEVICE_ADDRESS
@@ -1463,42 +2822,135 @@ static void BtmUpdateWhiteListOnLeEnhancedConnectionComplete(
     };
     (void)memcpy_s(addr.addr, BT_ADDRESS_SIZE, eventParam->peerAddress.raw, BT_ADDRESS_SIZE);
 
+    /* 7885 W2: bond lookups before g_autoConnectLock - Add/Set/RemoveLePaired
+     * Device hold g_lePairedDevicesLock across BtmStop/StartAutoConnection, so
+     * a bond lookup under g_autoConnectLock would ABBA-deadlock. */
+    bool peerBonded = BtmIsLeBondedDevice(&addr);
+    uint8_t *bondedFlags = NULL;
+    if (addrList != NULL && addrCount > 0) {
+        bondedFlags = MEM_CALLOC.alloc(addrCount);
+        if (bondedFlags != NULL) {
+            for (uint8_t i = 0; i < addrCount; i++) {
+                bondedFlags[i] = BtmIsLeBondedDevice(&addrList[i]) ? 1 : 0;
+            }
+        }
+    }
+    /* Pending-direct-create gate, hoisted before g_autoConnectLock for the
+     * same ABBA reason as the bond lookups above. */
+    bool directPending = BTM_IsLeConnectionPending();
+
+    MutexLock(g_autoConnectLock);
+    /* See BtmUpdateUpdateWhiteListOnLeConnectionComplete. */
+    g_autoConnectPending = false;
+    BtmLeCreateSetInFlight(false);
+    bool falPending = g_falCreatePending;
+    g_falCreatePending = false;
+    if (g_falCreateWatchdogTimer != NULL) {
+        AlarmCancel(g_falCreateWatchdogTimer);
+    }
+    bool identityUpgraded = g_leCreateIdentityUpgraded;
+    bool plainRetryPending = g_lePlainRetryPending;
+    bool plainRetryActive = g_lePlainRetryActive;
+    uint32_t createGeneration = atomic_load_explicit(&g_leCreateGeneration, memory_order_seq_cst);
+    BtAddr plainFormAddr = g_leIdentityCreateAddr;
+    g_leCreateIdentityUpgraded = false;
+    g_lePlainRetryPending = false;
+    if (plainRetryActive) {
+        g_lePlainRetryActive = false;
+    }
+    AlarmCancel(g_leIdentityFallbackTimer);
+    if (eventParam->status == HCI_SUCCESS) {
+        /* A completed connection proves the radio path works: reset backoff. */
+        g_autoConnRestartCount = 0;
+    }
+
     bool restartAutoConnection = false;
     if (eventParam->status == HCI_SUCCESS) {
-        uint8_t whiteListAddrType = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC)
-                                        ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
-                                        : WHITE_LIST_ADDRESS_TYPE_RANDOM;
-        restartAutoConnection = BtmIsDeviceInWhiteList(whiteListAddrType, &addr);
+        if (!peerBonded) {
+            uint8_t whiteListAddrType = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC)
+                                            ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
+                                            : WHITE_LIST_ADDRESS_TYPE_RANDOM;
+            restartAutoConnection = BtmIsDeviceInWhiteList(whiteListAddrType, &addr);
+        }
+        /* 7885 W2: a bonded peer keeps its FAL entry for auto reconnect and
+         * must not be re-created here - restart stays false. */
     } else if (eventParam->status == HCI_UNKNOWN_CONNECTION_IDENTIFIER) {
         restartAutoConnection = true;
     } else if (eventParam->status == HCI_CONNECTION_ALREADY_EXISTS) {
-        restartAutoConnection = true;
+        restartAutoConnection = !peerBonded;
     }
 
     BtmUpdateWhiteList();
 
     if ((eventParam->status == HCI_SUCCESS) || (eventParam->status == HCI_CONNECTION_ALREADY_EXISTS)) {
-        uint8_t addrType =
-            (addr.type == BT_PUBLIC_DEVICE_ADDRESS) ? WHITE_LIST_ADDRESS_TYPE_PUBLIC : WHITE_LIST_ADDRESS_TYPE_RANDOM;
-        BtmRemoveDeviceFromWhiteList(addrType, &addr);
+        if (!peerBonded) {
+            uint8_t addrType = (addr.type == BT_PUBLIC_DEVICE_ADDRESS) ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
+                                                                       : WHITE_LIST_ADDRESS_TYPE_RANDOM;
+            BtmRemoveDeviceFromWhiteList(addrType, &addr);
+        }
     } else if (eventParam->status == HCI_UNKNOWN_CONNECTION_IDENTIFIER) {
         // Cancel. Do nothing.
+    } else if (eventParam->status == HCI_COMMAND_DISALLOWED && retryScheduled) {
+        /* Keep white-list entry for soft LE create retry. A FAL create refusal
+         * returns the initiator to the bounded auto-connect scheduler. */
+        restartAutoConnection = falPending;
     } else {
         for (uint8_t i = 0; i < addrCount; i++) {
+            if (bondedFlags != NULL && bondedFlags[i] != 0) {
+                continue;   /* 7885 W2: bonded devices keep their FAL entry */
+            }
             uint8_t addrType = ((addrList + i)->type == BT_PUBLIC_DEVICE_ADDRESS) ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
                                                                                   : WHITE_LIST_ADDRESS_TYPE_RANDOM;
             BtmRemoveDeviceFromWhiteList(addrType, addrList + i);
         }
     }
 
-    if (BtmGetDeviceCountInWhiteList() > 0 && restartAutoConnection) {
-        BtmStartAutoConnectionInternal();
+    if (BtmGetDeviceCountInWhiteList() > 0 && restartAutoConnection && !directPending) {
+        /* Schedule with backoff instead of restarting inline; a pending
+         * direct create keeps the restart quiet until the timer re-checks. */
+        BtmScheduleAutoConnRestartLocked();
     }
     MutexUnlock(g_autoConnectLock);
+
+    /* BtmMarkLeBondPlainConnectOnly takes g_lePairedDevicesLock. Calling it
+     * under g_autoConnectLock would invert the hierarchy documented above. */
+    if (plainRetryActive && eventParam->status == HCI_SUCCESS &&
+        createGeneration == atomic_load_explicit(&g_leCreateGeneration, memory_order_seq_cst)) {
+        BtmMarkLeBondPlainConnectOnly(&plainFormAddr);
+    }
+
+    if (bondedFlags != NULL) {
+        MEM_CALLOC.free(bondedFlags);
+    }
+
+    /* Identity-form fallback: a pending flag (watchdog cancel completion) and
+     * a failed identity-form create are handled per the peer stack shape -
+     * the requester is failed and the bonded device falls back to the
+     * whitelist auto-connect. Only an actual failure event from an
+     * identity-form create gets the one plain-form retry (controller wedge
+     * workaround, armed only on the upgrade path). A failed plain retry is
+     * spent and also falls back to the whitelist. */
+    if (plainRetryActive) {
+        if (eventParam->status != HCI_SUCCESS) {
+            (void)BtmStartAutoConnection();
+        }
+    } else if (eventParam->status != HCI_SUCCESS) {
+        if (plainRetryPending) {
+            (void)BtmStartAutoConnection();
+        } else if (identityUpgraded && eventParam->status != HCI_UNKNOWN_CONNECTION_IDENTIFIER &&
+                   eventParam->status != HCI_COMMAND_DISALLOWED) {
+            BtmRetryLeCreatePlain();
+        }
+    }
 }
 
 static void BtmOnLeEnhancedConnectionComplete(const HciLeEnhancedConnectionCompleteEventParam *eventParam)
 {
+    char anonAddr[BT_LOG_ADDR_STR_LEN];
+    BtLogAnonAddrFormat(anonAddr, eventParam->peerAddress.raw);
+    LOG_INFO("%{public}s: status=0x%02x handle=0x%04x peer=%{public}s",
+        __FUNCTION__, eventParam->status, eventParam->connectionHandle,
+        anonAddr);
     uint8_t peerAddrType = (eventParam->peerAddressType == HCI_PEER_ADDR_TYPE_PUBLIC) ? BT_PUBLIC_DEVICE_ADDRESS
                                                                                       : BT_RANDOM_DEVICE_ADDRESS;
 
@@ -1516,14 +2968,58 @@ static void BtmOnLeEnhancedConnectionComplete(const HciLeEnhancedConnectionCompl
     uint8_t addrCount = 0;
     BtmGetLeConnectingAddr(&addrList, &addrCount);
 
-    BtmUpdateConnectionInfoOnLeEnhancedConnectionComplete(&addr, peerAddrType, eventParam);
+    /* Decide the soft-retry first: the 0x0C branch below keeps the CONNECTING
+     * records and white-list only when a retry is actually scheduled. */
+    bool scheduleRetry = false;
+#if BTM_CONNECT_RETRY
+    /* Slot write and timer arm share one critical section: an interleaved
+     * BTM_LeConnect defer must not kill this retry timer. */
+    if (eventParam->status == HCI_COMMAND_DISALLOWED && addrList != NULL && addrCount > 0) {
+        MutexLock(g_autoConnectLock);
+        scheduleRetry = BtmRetryStart(&addrList[0], BTM_CONNECT_RETRY_MAX);
+        if (scheduleRetry) {
+            AlarmSet(g_retryTimer, BTM_CONNECT_RETRY_DELAY_MS, BtmOnConnectRetryTimeout, NULL);
+        }
+        MutexUnlock(g_autoConnectLock);
+    }
+#endif
+    BtmUpdateConnectionInfoOnLeEnhancedConnectionComplete(&addr, peerAddrType, eventParam, scheduleRetry);
 
     if (eventParam->status == HCI_SUCCESS) {
         BtmLeReadRemoteFeatures(eventParam->connectionHandle);
         BtmLeSetDataLength(eventParam->connectionHandle);
+#if BTM_CONNECT_RETRY
+        BtmRetryResetCount();
+        BtmRetrySetPending(false);
+#endif
     }
 
-    BtmUpdateWhiteListOnLeEnhancedConnectionComplete(addrList, addrCount, eventParam);
+    if (eventParam->status == HCI_COMMAND_DISALLOWED) {
+        /* Unit D: idempotent lock trigger (extended-form refusal leaves the
+         * latch unchanged; legacy-form refusals arrive via the legacy handler).
+         * Production trigger: must stay outside the compile-gated retry block below.
+         * Only a 0x00/0x01 direct create refusal counts (1c gate). */
+        if (BtmLeCreateGetPeerAddrType() <= PEER_ADDR_TYPE_RANDOM) {
+            BtmLeCreateMaybeLockExt();
+        }
+        BtmLeCreateSetPeerAddrType(LE_CREATE_PEER_ADDR_TYPE_NONE);
+    }
+
+#if BTM_CONNECT_RETRY
+    if (scheduleRetry) {
+        BtAddr retrySnapshot = BtmRetryGetAddr();
+        char anonAddr[BT_LOG_ADDR_STR_LEN];
+        BtLogAnonAddrFormat(anonAddr, retrySnapshot.addr);
+        LOG_WARN("%{public}s: COMMAND_DISALLOWED on LE_Extended_Create_Connection, soft-retry %{public}u/%{public}u "
+                 "addr=%{public}s",
+            __FUNCTION__, BtmRetryGetCount(), BTM_CONNECT_RETRY_MAX,
+            anonAddr);
+        /* Suspend only; the retry's create leaves from BtmOnConnectRetryTimeout. */
+        BtmSoftPrepLeCreate();
+    }
+#endif
+
+    BtmUpdateWhiteListOnLeEnhancedConnectionComplete(addrList, addrCount, eventParam, scheduleRetry);
 
     switch (eventParam->status) {
         case HCI_SUCCESS:
@@ -1534,6 +3030,15 @@ static void BtmOnLeEnhancedConnectionComplete(const HciLeEnhancedConnectionCompl
             break;
         case HCI_CONNECTION_ALREADY_EXISTS:
             break;
+        case HCI_COMMAND_DISALLOWED:
+#if BTM_CONNECT_RETRY
+            if (scheduleRetry) {
+                break; /* defer failure until soft-retries exhausted */
+            }
+#endif
+            BtmOnLeConnectCallback(
+                addrList, addrCount, eventParam->status, eventParam->connectionHandle, eventParam->role);
+            break;
         default:
             BtmOnLeConnectCallback(
                 addrList, addrCount, eventParam->status, eventParam->connectionHandle, eventParam->role);
@@ -1543,6 +3048,9 @@ static void BtmOnLeEnhancedConnectionComplete(const HciLeEnhancedConnectionCompl
     if (addrList != NULL) {
         MEM_CALLOC.free(addrList);
     }
+
+    /* Scan-arbiter re-evaluation went away with the dm layer; the core scanner
+     * re-evaluates its own state on connection events. */
 }
 
 // BLUETOOTH SPECIFICATION Version 5.4 | Vol 4, Part E 7.7.65,10: the [v2]
@@ -1831,6 +3339,8 @@ int BTM_AclAddRef(uint16_t connectionHandle)
         } else {
             connection->refCount++;
             AlarmCancel(connection->timeoutTimer);
+            LOG_INFO("%{public}s handle:0x%04x ref:%{public}u", __FUNCTION__, connectionHandle,
+                connection->refCount);
         }
     } else {
         result = BT_BAD_PARAM;
@@ -1842,6 +3352,12 @@ int BTM_AclAddRef(uint16_t connectionHandle)
 
 void BtmReleaseConnection(BtmAclConnection *connection)
 {
+    /* 诊断：refCount 归零后本端会在这里主动发起 HCI_Disconnect，而 reason 用的就是
+     * HCI_REMOTE_USER_TERMINATED_CONNECTION(0x13) —— 与“对端主动断开”在 Disconnect
+     * Complete 事件里完全一致，单看 reason 无法区分断链方向。这里把发起方打出来。 */
+    LOG_INFO("%{public}s handle:0x%04x transport:%{public}u isInitiator:%{public}d ref:%{public}u",
+        __FUNCTION__, connection->connectionHandle, connection->transport,
+        connection->isInitiator ? 1 : 0, connection->refCount);
     if (connection->isInitiator) {
         connection->state = DISCONNECTING;
 
@@ -1874,7 +3390,14 @@ void BTM_AclRelease(uint16_t connectionHandle)
     MutexLock(g_aclListLock);
     BtmAclConnection *connection = BtmAclFindConnectionByHandle(connectionHandle);
     if (connection != NULL) {
+        /* 诊断：refCount 是无符号数，多释放一次会下溢成 0xFFFFFFFF，连接永远释放不掉；
+         * 打印递减前后的值，配合 BtmReleaseConnection 的日志即可还原“谁持有引用、谁断的链”。 */
+        if (connection->refCount == 0) {
+            LOG_WARN("%{public}s handle:0x%04x ref already 0, underflow", __FUNCTION__, connectionHandle);
+        }
         connection->refCount--;
+        LOG_INFO("%{public}s handle:0x%04x ref:%{public}u state:%{public}d", __FUNCTION__, connectionHandle,
+            connection->refCount, connection->state);
         if (connection->refCount == 0) {
             BtmReleaseConnection(connection);
         }
@@ -1931,6 +3454,8 @@ int BTM_GetLeConnectionAddress(uint16_t connectionHandle, BtAddr *localAddr, BtA
 
 static void BtmOnEncryptionChange(const HciEncryptionChangeEventParam *eventParam)
 {
+    LOG_WARN("btm: EncryptionChange handle=0x%{public}04x status=0x%{public}02x enc=%{public}d",
+        eventParam->connectionHandle, eventParam->status, eventParam->encryptionEnabled);
     if (eventParam->status != HCI_SUCCESS) {
         return;
     }
@@ -1983,6 +3508,67 @@ static void BtmAclOnCleanUpTimeout(void *parameter)
 {
     SemaphorePost(g_cleanupEvent);
 }
+
+#if BTM_CONNECT_RETRY
+static void BtmOnConnectRetryTimeoutTask(void *context)
+{
+    (void)context;
+    BtAddr retryAddr = BtmRetryGetAddr();
+    const uint8_t attempt = BtmRetryGetCount();
+    char anonAddr[BT_LOG_ADDR_STR_LEN];
+    BtLogAnonAddrFormat(anonAddr, retryAddr.addr);
+    LOG_WARN("%{public}s: soft-retry LE create for addr=%{public}s attempt=%{public}u "
+             "direct=%{public}d",
+        __FUNCTION__, anonAddr,
+        attempt, BtmRetryIsDirect() ? 1 : 0);
+
+    BtmRetrySetPending(false);
+
+    /* Never recreate a removed entry: a missing CONNECTING item means the
+     * attempt was canceled while the timer was pending. */
+    MutexLock(g_aclListLock);
+    bool aclFull = (ListGetSize(g_aclList) >= BTM_MAX_ACL);
+    BtmAclConnection *connection = aclFull ? NULL : BtmAclFindLeConnectionByAddr(&retryAddr);
+    bool retryTargetGone = connection == NULL;
+    if (connection != NULL && connection->state != CONNECTED) {
+        connection->state = CONNECTING;
+    }
+    MutexUnlock(g_aclListLock);
+    if (aclFull) {
+        BtmRetryResetCount();
+        BtmOnLeConnectCallback(&retryAddr, 1, BT_CONNECT_NUM_MAX, 0, 0);
+        return;
+    }
+    if (retryTargetGone) {
+        BtmRetryResetCount();
+        /* Drop is terminal and report-free: the record owner (cancel path,
+         * completion event, teardown) carries the outcome. Diagnose only. */
+        BtmDiagnoseDroppedRetryCreate(&retryAddr);
+        return;
+    }
+
+    /* COMMAND_DISALLOWED soft-retry must stay on DIRECT — never fall back to
+     * the whitelist form (Unit B reverted: the create leaves directly; the
+     * DIRECT selector itself issues the extended form on this controller). */
+    BtmRetrySetDirect(true);
+    /* Issue with the converted key (find above used the raw record key == slot
+     * key, route 2): the FAL add/remove domain keeps the converted key. */
+    BtAddr cmdAddr = retryAddr;
+    BtmConvertAddressForConnection(&cmdAddr);
+    BtmSoftPrepLeCreate();
+    (void)BtmIssueLeCreate(&cmdAddr);
+}
+
+/* See BtmOnIdentityFallbackTimeout: alarm callbacks converge to the Stack thread. */
+static void BtmOnConnectRetryTimeout(void *context)
+{
+    (void)context;
+    int postRet = BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_BTM, BtmOnConnectRetryTimeoutTask, NULL);
+    if (postRet != BT_SUCCESS) {
+        LOG_WARN("%{public}s: post connect retry task failed %{public}d", __FUNCTION__, postRet);
+    }
+}
+#endif
 
 void BtmCloseAclConnectionByTransport(uint8_t transport)
 {
@@ -2069,12 +3655,19 @@ int BTM_LeCancelConnect(const BtAddr *addr)
     }
 
     int reuslt = BT_SUCCESS;
+    bool canceledConnecting = false;
 
     MutexLock(g_aclListLock);
 
-    BtmAclConnection *connection = BtmAclFindLeConnectionByAddr(addr);
+    /* Normalize the cancel key like the CC path: a cancel may arrive under the
+     * identity or a stale RPA of the same bond while the record keeps the
+     * original connect key. Normalized equality implies the same bond. */
+    BtAddr normAddr = *addr;
+    BtmNormalizeAddrKeepRaw(addr, &normAddr);
+    BtmAclConnection *connection = BtmAclFindLeConnectionForLeCreateCompleteUnlocked(&normAddr);
     if (connection != NULL) {
         if (connection->state == CONNECTING) {
+            canceledConnecting = true;
             MutexLock(g_leConnectionCancelLock);
             BtAddr *cancelAddr = MEM_MALLOC.alloc(sizeof(BtAddr));
             if (cancelAddr != NULL) {
@@ -2091,6 +3684,8 @@ int BTM_LeCancelConnect(const BtAddr *addr)
                 if (!QueueEnqueue(g_leWhiteListPendingActionQueue, action)) {
                     MEM_MALLOC.free(action);
                 }
+            } else {
+                LOG_WARN("%{public}s: pending remove alloc failed, FAL desync", __FUNCTION__);
             }
 
             BtmStopAutoConnection();
@@ -2104,6 +3699,40 @@ int BTM_LeCancelConnect(const BtAddr *addr)
     }
 
     MutexUnlock(g_aclListLock);
+
+#if BTM_CONNECT_RETRY
+    if (canceledConnecting) {
+        /* The retry timer is a single global slot: cancel it only when the
+         * slot belongs to the canceled device. The slot arms with the record
+         * (raw) key (route 2); accept both the raw key and the normalized-key
+         * leg (both sides through the bond store) so a cancel under the
+         * identity or a stale RPA of the same bond still reaches the slot.
+         * The bond lookups must stay outside g_autoConnectLock: paired-device
+         * writers hold g_lePairedDevicesLock across auto-connect calls, so a
+         * lookup under g_autoConnectLock would ABBA-deadlock. The slot key is
+         * therefore snapshotted, normalized off-lock, and revalidated inside
+         * the match-and-cancel critical section. */
+        BtAddr cancelNormAddr = {{0}, BT_PUBLIC_DEVICE_ADDRESS};
+        BtmNormalizeAddrKeepRaw(addr, &cancelNormAddr);
+        MutexLock(g_autoConnectLock);
+        BtAddr retrySnapshot = g_retryAddr;
+        MutexUnlock(g_autoConnectLock);
+        BtAddr retryNormAddr = {{0}, BT_PUBLIC_DEVICE_ADDRESS};
+        BtmNormalizeAddrKeepRaw(&retrySnapshot, &retryNormAddr);
+        MutexLock(g_autoConnectLock);
+        bool slotUnchanged = memcmp(retrySnapshot.addr, g_retryAddr.addr, BT_ADDRESS_SIZE) == 0 &&
+            retrySnapshot.type == g_retryAddr.type;
+        bool slotMatch = slotUnchanged &&
+            ((memcmp(addr->addr, g_retryAddr.addr, BT_ADDRESS_SIZE) == 0 && addr->type == g_retryAddr.type) ||
+                (memcmp(cancelNormAddr.addr, retryNormAddr.addr, BT_ADDRESS_SIZE) == 0 &&
+                    cancelNormAddr.type == retryNormAddr.type));
+        if (slotMatch) {
+            AlarmCancel(g_retryTimer);
+            g_retryPending = false;
+        }
+        MutexUnlock(g_autoConnectLock);
+    }
+#endif
 
     return reuslt;
 }
@@ -2505,4 +4134,5 @@ static HciEventCallbacks g_hciEventCallbacks = {
     .leReadAllRemoteFeaturesComplete = BtmOnLeReadAllRemoteFeaturesComplete,
     .leEnhancedConnectionComplete = BtmOnLeEnhancedConnectionComplete,
     .leEnhancedConnectionCompleteV2 = BtmOnLeEnhancedConnectionCompleteV2,
+    .leCreateConnectionCancelComplete = BtmOnLeCreateConnectionCancelComplete,
 };

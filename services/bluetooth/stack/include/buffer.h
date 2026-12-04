@@ -39,10 +39,11 @@ extern "C" {
 typedef struct Buffer Buffer;
 
 /**
- * @brief Malloc new fixed size Buffer.
+ * @brief Malloc new fixed size Buffer. A size of 0 yields a valid zero-length
+ *        buffer (bare-PDU carrier); its data shall not be dereferenced.
  *
  * @param size Buffer size.
- * @return Buffer pointer.
+ * @return Buffer pointer, or NULL on allocation failure.
  * @since 1.0
  * @version 1.0
  */

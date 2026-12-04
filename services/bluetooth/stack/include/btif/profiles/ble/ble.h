@@ -26,4 +26,18 @@
 
 BleAdvertiserInterface *BtifGetBleAdvertiserInstance();
 
+/* Advertising SID is a 4-bit subfield (0-15, gap_le_if.h GapLeExAdvParam.advSid):
+ * clamp instead of failing so a misranged request degrades to the in-range value. */
+constexpr uint8_t BLE_ADVERTISING_SID_MAX = 0x0F;
+inline uint8_t BleAdvertiserClampAdvertisingSid(uint8_t sid)
+{
+    return (sid > BLE_ADVERTISING_SID_MAX) ? BLE_ADVERTISING_SID_MAX : sid;
+}
+
+/* S25 conservative tier: per-advertising-set Advertising SID pass-through channel.
+ * The framework AdvertiseParameters carries no SID field yet, so the stack records
+ * it per set until the contract tier lands; the default 0 keeps the historical
+ * behavior, and an unknown advertiserId is rejected. Returns bt_status_t. */
+int BtifBleAdvertiserSetAdvertisingSid(uint8_t advertiserId, uint8_t advertisingSid);
+
 #endif // BTIF_PROFILES_BLE_BLE_H

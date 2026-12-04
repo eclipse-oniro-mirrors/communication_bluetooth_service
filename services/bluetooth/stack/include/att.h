@@ -52,6 +52,14 @@ extern "C" {
 #define ATT_HANDLE_VALUE_INDICATION_ID 0x020C
 #define ATT_TRANSACTION_TIME_OUT_ID 0x020E
 
+/* The largest MTU this stack implementation accepts; clamp here so the
+ * Exchange MTU Response advertises the real capability (Vol 3 Part F 3.4.2,2).
+ * 247 is a deliberate design ceiling, not a fixed-buffer limit: the LE LL
+ * max PDU is 251 octets (Vol 6 Part B 2.4) minus the 4-octet L2CAP+ATT
+ * header. All buffers are dynamically sized; the clamp only bounds the
+ * worst-case PDU, trading peak throughput for bounded segmentation. */
+#define ATT_MTU_MAX_SIZE 247
+
 // server callback event id
 #define ATT_EXCHANGE_MTU_REQUEST_ID 0x0102
 #define ATT_FIND_INFORMATION_REQUEST_ID 0x0104
@@ -68,6 +76,10 @@ extern "C" {
 #define ATT_EXECUTE_WRITE_REQUEST_ID 0x0209
 #define ATT_HANDLE_VALUE_CONFIRMATION_ID 0x020D
 #define ATT_UNKNOW_OPCODE_ID 0x020F
+/* Server-side only: an indication failed before the confirmation transaction
+ * could start (peer already has one pending, packet build failed, or the
+ * queue rejected it). The framework reports this as the indication result. */
+#define ATT_INDICATION_SEND_FAILED_ID 0x0210
 
 // error response code
 #define ATT_INVALID_HANDLE 0x01
@@ -470,6 +482,26 @@ void BTSTACK_API ATT_ConnectRegister(AttConnectCallback connectBack, void *conte
  */
 void BTSTACK_API ATT_ConnectDeregister();
 
+/* Subscribe to LE connect/disconnect events. Duplicate (callback pair, context)
+ * registrations are dropped silently. Capacity is ATT_LE_CONNECT_SUBSCRIBER_MAX;
+ * an overflow registration is dropped with an error log - query
+ * ATT_LeConnectSubscriberCount() to observe the table state. */
+void BTSTACK_API ATT_LeConnectSubscribe(
+    void (*attLEConnectCompleted)(uint16_t connectHandle, AttLeConnectCallback *data, void *context),
+    void (*attLEDisconnectCompleted)(uint16_t connectHandle, AttLeDisconnectCallback *data, void *context),
+    void *context);
+
+/* Unsubscribe: removes the FIRST entry whose LE-connect-completed callback
+ * matches; context is NOT part of the match (asymmetric with subscribe by
+ * design). Registering the same callback with two contexts and unsubscribing
+ * once leaves the second entry registered. */
+void BTSTACK_API ATT_LeConnectUnsubscribe(
+    void (*attLEConnectCompleted)(uint16_t connectHandle, AttLeConnectCallback *data, void *context));
+
+/* Current number of LE connect subscribers (diagnostics for the table-full
+ * drop path of ATT_LeConnectSubscribe). */
+uint32_t BTSTACK_API ATT_LeConnectSubscriberCount(void);
+
 /**
  * @brief Gatt client register the send data callback to att.
  *
@@ -589,6 +621,19 @@ void BTSTACK_API ATT_FindByTypeValueResponse(
     uint16_t connectHandle, const AttHandleInfo *handleInfoList, uint16_t listNum);
 
 /**
+ * @brief Try to send a read by type request.
+ *
+ * @param1 connectHandle Indicates the connect handle.
+ * @param2 startHandle Indicates the first requested handle number.
+ * @param3 endHandle Indicates the last requested handle number.
+ * @param4 uuid Indicates the pointer to const 2 or 16 octet UUID.
+ * @return Returns <b>0</b> if the request was queued for transmission; returns a
+ *         non-zero error code immediately when it cannot be queued (the void
+ *         ATT_ReadByTypeRequest below silently drops on the same failure).
+ */
+int BTSTACK_API ATT_TryReadByTypeRequest(
+    uint16_t connectHandle, uint16_t startHandle, uint16_t endHandle, const BtUuid *uuid);
+/**
  * @brief Send a read by type request.
  *
  * @param1 connectHandle Indicates the connect handle.
@@ -611,6 +656,15 @@ void BTSTACK_API ATT_ReadByTypeResponse(
     uint16_t connectHandle, uint8_t length, const AttReadByTypeRspDataList *valueList, uint16_t attrValueNum);
 
 /**
+ * @brief Try to send a read request.
+ *
+ * @param1 connectHandle Indicates the connect handle.
+ * @param2 attHandle Indicates the handle of the attribute to be read.
+ * @return Returns <b>0</b> if the request was queued; non-zero on an immediate
+ *         failure (the void ATT_ReadRequest below silently drops).
+ */
+int BTSTACK_API ATT_TryReadRequest(uint16_t connectHandle, uint16_t attHandle);
+/**
  * @brief Send a read request.
  *
  * @param1 connectHandle Indicates the connect handle.
@@ -626,6 +680,16 @@ void BTSTACK_API ATT_ReadRequest(uint16_t connectHandle, uint16_t attHandle);
  */
 void BTSTACK_API ATT_ReadResponse(uint16_t connectHandle, const Buffer *attValue);
 
+/**
+ * @brief Try to send a read blob request.
+ *
+ * @param1 connectHandle Indicates the connect handle.
+ * @param2 attHandle Indicates the handle of the attribute to be read.
+ * @param3 offset Indicates the offset of the first octet to be read.
+ * @return Returns <b>0</b> if the request was queued; non-zero on an immediate
+ *         failure (the void ATT_ReadBlobRequest below silently drops).
+ */
+int BTSTACK_API ATT_TryReadBlobRequest(uint16_t connectHandle, uint16_t attHandle, uint16_t offset);
 /**
  * @brief Send a read blob request.
  *
@@ -681,6 +745,16 @@ void BTSTACK_API ATT_ReadByGroupTypeRequest(
 void BTSTACK_API ATT_ReadByGroupTypeResponse(
     uint16_t connectHandle, uint8_t length, const AttReadGoupAttributeData *serviceList, uint16_t serviceNum);
 
+/**
+ * @brief Try to send a write request.
+ *
+ * @param1 connectHandle Indicates the connect handle.
+ * @param2 attHandle Indicates the handle of the attribute to be written.
+ * @param3 attValue Indicates the pointer to the value to be written to the attribute.
+ * @return Returns <b>0</b> if the request was queued; non-zero on an immediate
+ *         failure (the void ATT_WriteRequest below silently drops).
+ */
+int BTSTACK_API ATT_TryWriteRequest(uint16_t connectHandle, uint16_t attHandle, const Buffer *attValue);
 /**
  * @brief Send a write request.
  *

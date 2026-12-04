@@ -36,6 +36,8 @@
 
 #include "platform/include/allocator.h"
 
+#define ATT_MTU_MIN_SIZE 23
+
 static AttServerSendDataCallback g_attServerSendDataCB;
 
 /* Resolve the connection a response targets. cid 0 keeps the legacy lookup: prefer the
@@ -131,8 +133,8 @@ void AttAssignMTU(uint16_t *mtu, AttConnectInfo *connect)
 {
     LOG_INFO("%{public}s enter", __FUNCTION__);
 
-    if (connect == NULL) {
-        LOG_INFO("%{public}s connect == NULL", __FUNCTION__);
+    if (mtu == NULL || connect == NULL) {
+        LOG_INFO("%{public}s invalid argument", __FUNCTION__);
         return;
     }
 
@@ -146,6 +148,12 @@ void AttAssignMTU(uint16_t *mtu, AttConnectInfo *connect)
         }
     } else {
         *mtu = connect->mtu;
+    }
+    if (*mtu > ATT_MTU_MAX_SIZE) {
+        *mtu = ATT_MTU_MAX_SIZE;
+    }
+    if (*mtu < ATT_MTU_MIN_SIZE) {
+        *mtu = ATT_MTU_MIN_SIZE;
     }
 
     return;
@@ -177,7 +185,7 @@ static void AttErrorResponseAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t) + STEP_FOUR);
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATT_ERRORRESPONSE_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = ERROR_RESPONSE;
@@ -252,7 +260,7 @@ static void AttExchangeMTUResponseAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t) + sizeof(exchangeMtuResPtr->mtu));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATTEXCHANGEMTURESPONSE_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = EXCHANGE_MTU_RESPONSE;
@@ -401,7 +409,7 @@ static void AttFindInformationResponseAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t) + sizeof(uint8_t) + inforDataLen);
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATTFINDINFORMATIONRESPONSE_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     AttFindInformationResponsePacketDataAssign(data, findInforPtr, dataLen);
@@ -482,7 +490,7 @@ static void AttFindByTypeValueResponseAsync(const void *context)
     Packet *packet = PacketMalloc(0, 0, sizeof(uint8_t) + handlesInforLen);
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATTFINDBYTYPEVALUERESPONSE_END;
     }
     uint8_t *data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = FIND_BY_TYPE_VALUE_RESPONSE;
@@ -550,16 +558,73 @@ static void AttReadByTypeResponseFree(ReadByTypeResponseAsync *readByTypeResAsyn
  *
  * @param context Indicates the pointer to context.
  */
+/* Vol 3 Part F 3.4.4,7: keep only the complete pairs that fit in ATT_MTU.
+ * False = abandon (caller reports bad param); signed math: MTU < 2 must not underflow. */
+static bool AttReadByTypeTruncateToMtu(ReadByTypeResponseAsync *ctx, uint16_t mtu, uint8_t *len, uint16_t *num)
+{
+    uint16_t valueNum = ctx->attReadByTypeRspContext.valueNum;
+    if (*len < STEP_TWO || *num == 0) {
+        return false;
+    }
+    int avail = (int)mtu - STEP_TWO;
+    if (avail <= 0) {
+        return false;
+    }
+    if ((int)*len * (int)*num > avail) {
+        *num = (uint16_t)(avail / *len);
+        if (*num == 0) {
+            return false;
+        }
+        /* Free the values of the pairs that are not sent (no leak on truncation). */
+        for (uint16_t releaseIdx = *num; releaseIdx < valueNum; releaseIdx++) {
+            MEM_MALLOC.free(ctx->attReadByTypeRspContext.valueList[releaseIdx].attributeValue);
+        }
+        /* AsyncFree releases valueList[0, valueNum): shrink it so the freed tail is not freed twice. */
+        ctx->attReadByTypeRspContext.valueNum = *num;
+    }
+    return true;
+}
+
+/* Copy one fixed-length pair (handle + value) into a payload buffer. */
+static bool AttReadByTypeCopyPair(Buffer *bufferPtr, const ReadByTypeResponseAsync *ctx, uint16_t index, uint8_t len)
+{
+    if (memcpy_s(BufferPtr(bufferPtr), BufferGetSize(bufferPtr),
+            &(ctx->attReadByTypeRspContext.valueList[index]), STEP_TWO) != EOK) {
+        return false;
+    }
+    if (len == STEP_TWO) {
+        return true; /* zero-length value: the pair is the bare handle */
+    }
+    return memcpy_s((uint8_t *)BufferPtr(bufferPtr) + STEP_TWO, BufferGetSize(bufferPtr) - STEP_TWO,
+        ctx->attReadByTypeRspContext.valueList[index].attributeValue, len - STEP_TWO) == EOK;
+}
+
+/* Opcode + length octet + num fixed-length pairs into the packet payload.
+ * False when a pair buffer cannot be allocated: the caller abandons the whole
+ * packet and answers Insufficient Resources instead of a half-filled table. */
+static bool AttReadByTypeAssemblePacket(Packet *packet, ReadByTypeResponseAsync *ctx, uint8_t len, uint16_t num)
+{
+    *(uint8_t *)BufferPtr(PacketContinuousPayload(packet)) = READ_BY_TYPE_RESPONSE;
+    *((uint8_t *)BufferPtr(PacketContinuousPayload(packet)) + 1) = len;
+    for (uint16_t index = 0; index < num; index++) {
+        Buffer *bufferPtr = BufferMalloc(len);
+        if (bufferPtr == NULL || !AttReadByTypeCopyPair(bufferPtr, ctx, index, len)) {
+            BufferFree(bufferPtr);
+            return false;
+        }
+        PacketPayloadAddLast(packet, bufferPtr);
+        BufferFree(bufferPtr);
+    }
+    return true;
+}
+
 static void AttReadByTypeResponseAsync(const void *context)
 {
     LOG_INFO("%{public}s enter", __FUNCTION__);
 
-    uint16_t index = 0;
-    uint16_t mtu = 0;
-
     ReadByTypeResponseAsync *readByTypeResAsyncPtr = (ReadByTypeResponseAsync *)context;
-    Buffer *bufferPtr = NULL;
     AttConnectInfo *connect = NULL;
+    uint16_t mtu = 0;
 
     uint8_t len = readByTypeResAsyncPtr->attReadByTypeRspContext.len;
     uint16_t num = readByTypeResAsyncPtr->attReadByTypeRspContext.valueNum;
@@ -570,8 +635,7 @@ static void AttReadByTypeResponseAsync(const void *context)
     }
 
     AttAssignMTU(&mtu, connect);
-
-    if ((len * num) > (mtu - STEP_TWO)) {
+    if (!AttReadByTypeTruncateToMtu(readByTypeResAsyncPtr, mtu, &len, &num)) {
         ServerCallbackBTBADPARAM(connect);
         goto ATT_READBYTYPERESPONSE_END;
     }
@@ -582,25 +646,20 @@ static void AttReadByTypeResponseAsync(const void *context)
     Packet *packet = PacketMalloc(0, 0, sizeof(uint8_t) + sizeof(len));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATT_READBYTYPERESPONSE_END;
     }
-    *(uint8_t *)BufferPtr(PacketContinuousPayload(packet)) = READ_BY_TYPE_RESPONSE;
-    *((uint8_t *)BufferPtr(PacketContinuousPayload(packet)) + 1) = len;
-
-    for (index = 0; index < num; index++) {
-        bufferPtr = BufferMalloc(len);
-        (void)memcpy_s(BufferPtr(bufferPtr),
-            BufferGetSize(bufferPtr),
-            &(readByTypeResAsyncPtr->attReadByTypeRspContext.valueList[index]),
-            STEP_TWO);
-        (void)memcpy_s((uint8_t *)BufferPtr(bufferPtr) + STEP_TWO,
-            BufferGetSize(bufferPtr) - STEP_TWO,
-            readByTypeResAsyncPtr->attReadByTypeRspContext.valueList[index].attributeValue,
-            len - STEP_TWO);
-        PacketPayloadAddLast(packet, bufferPtr);
-        BufferFree(bufferPtr);
+    if (!AttReadByTypeAssemblePacket(packet, readByTypeResAsyncPtr, len, num)) {
+        /* Vol 3 Part F §3.3: a mid-assembly allocation failure abandons the
+         * packet and answers Insufficient Resources (0x11), Handle In Error
+         * 0x0000; a half-filled table would be a malformed PDU. */
+        PacketFree(packet);
+        AttError err = {};
+        err.reqOpcode = READ_BY_TYPE_REQUEST;
+        err.attHandleInError = 0;
+        err.errorCode = ATT_INSUFFICIENT_RESOURECES;
+        ATT_ErrorResponseCid(readByTypeResAsyncPtr->connectHandle, readByTypeResAsyncPtr->cid, &err);
+        goto ATT_READBYTYPERESPONSE_END;
     }
-
     int ret = AttResponseSendData(connect, packet);
     ServerCallbackReturnValue(ret, connect);
     PacketFree(packet);
@@ -672,7 +731,7 @@ static void AttReadResponseAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATT_READRESPONSE_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = READ_RESPONSE;
@@ -756,7 +815,7 @@ static void AttReadBlobResponseAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATT_READBLOBRESPONSE_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = READ_BLOB_RESPONSE;
@@ -841,7 +900,7 @@ static void AttReadMultipleResponseAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATT_READMULTIPLERESPONSE_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = READ_MULTIPLE_RESPONSE;
@@ -914,18 +973,70 @@ void AttReadByGroupTypeResponseAsyncFree(ReadByGroupTypeResponseAsync *attReadBy
  *
  * @param context Indicates the pointer to context.
  */
+/* Vol 3 Part F 3.4.4,4: keep only the complete groups that fit in ATT_MTU.
+ * False = abandon (caller reports bad param). */
+static bool AttReadByGroupTruncateToMtu(ReadByGroupTypeResponseAsync *ctx, uint16_t mtu, uint8_t *len, uint16_t *num)
+{
+    if ((*len * *num) > (mtu - STEP_TWO)) {
+        uint16_t fitNum = (mtu - STEP_TWO) / *len;
+        if (fitNum == 0) {
+            return false;
+        }
+        /* Free the values of the groups that are not sent (no leak on truncation). */
+        for (uint16_t releaseIdx = fitNum; releaseIdx < *num; releaseIdx++) {
+            MEM_MALLOC.free(ctx->attReadGroupResContext.attributeData[releaseIdx].attributeValue);
+        }
+        *num = fitNum;
+    }
+    return true;
+}
+
+/* Copy one fixed-length group (handle range + value) into a payload buffer. */
+static bool AttReadByGroupCopyGroup(
+    Buffer *bufferNew, const ReadByGroupTypeResponseAsync *ctx, uint16_t index, uint8_t len)
+{
+    if (memcpy_s(BufferPtr(bufferNew), BufferGetSize(bufferNew),
+            &(ctx->attReadGroupResContext.attributeData[index]), STEP_FOUR) != EOK) {
+        return false;
+    }
+    return memcpy_s((uint8_t *)BufferPtr(bufferNew) + STEP_FOUR, BufferGetSize(bufferNew) - STEP_FOUR,
+        ctx->attReadGroupResContext.attributeData[index].attributeValue, len - STEP_FOUR) == EOK;
+}
+
+/* Opcode + length octet + num fixed-length groups into the packet payload.
+ * False when a group buffer cannot be allocated: the caller abandons the whole
+ * packet and answers Insufficient Resources instead of a half-filled list. */
+static bool AttReadByGroupAssemblePacket(Packet *packet, ReadByGroupTypeResponseAsync *ctx, uint8_t len, uint16_t num)
+{
+    *(uint8_t *)BufferPtr(PacketContinuousPayload(packet)) = READ_BY_GROUP_TYPE_RESPONSE;
+    *((uint8_t *)BufferPtr(PacketContinuousPayload(packet)) + 1) = len;
+    for (uint16_t index = 0; index < num; index++) {
+        Buffer *bufferNew = BufferMalloc(len);
+        if (bufferNew == NULL || !AttReadByGroupCopyGroup(bufferNew, ctx, index, len)) {
+            BufferFree(bufferNew);
+            return false;
+        }
+        PacketPayloadAddLast(packet, bufferNew);
+        BufferFree(bufferNew);
+    }
+    return true;
+}
+
 static void AttReadByGroupTypeResponseAsync(const void *context)
 {
     LOG_INFO("%{public}s enter", __FUNCTION__);
 
-    uint16_t index = 0;
+    ReadByGroupTypeResponseAsync *attReadByGroupResponseAsyncPtr = (ReadByGroupTypeResponseAsync *)context;
     AttConnectInfo *connect = NULL;
     uint16_t mtu = 0;
 
-    ReadByGroupTypeResponseAsync *attReadByGroupResponseAsyncPtr = (ReadByGroupTypeResponseAsync *)context;
-
     uint8_t len = attReadByGroupResponseAsyncPtr->attReadGroupResContext.length;
     uint16_t num = attReadByGroupResponseAsyncPtr->attReadGroupResContext.num;
+    /* An empty response must carry Length_of_each_Attribute_Data = 0; a stale
+     * non-zero length makes the peer discard the response (list terminated by length 0). */
+    if (num == 0) {
+        len = 0;
+    }
     connect = AttResponseResolveConnect(attReadByGroupResponseAsyncPtr->connectHandle,
         attReadByGroupResponseAsyncPtr->cid);
     if (connect == NULL) {
@@ -934,8 +1045,7 @@ static void AttReadByGroupTypeResponseAsync(const void *context)
     }
 
     AttAssignMTU(&mtu, connect);
-
-    if ((len * num) > (mtu - STEP_TWO)) {
+    if (!AttReadByGroupTruncateToMtu(attReadByGroupResponseAsyncPtr, mtu, &len, &num)) {
         ServerCallbackBTBADPARAM(connect);
         goto ATTREADBYGROUPTYPERESONSE_END;
     }
@@ -946,25 +1056,21 @@ static void AttReadByGroupTypeResponseAsync(const void *context)
     Packet *packet = PacketMalloc(0, 0, sizeof(uint8_t) + sizeof(len));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATTREADBYGROUPTYPERESONSE_END;
     }
-    *(uint8_t *)BufferPtr(PacketContinuousPayload(packet)) = READ_BY_GROUP_TYPE_RESPONSE;
-    *((uint8_t *)BufferPtr(PacketContinuousPayload(packet)) + 1) = len;
-
-    for (index = 0; index < num; index++) {
-        Buffer *bufferNew = BufferMalloc(len);
-        (void)memcpy_s(BufferPtr(bufferNew),
-            BufferGetSize(bufferNew),
-            &(attReadByGroupResponseAsyncPtr->attReadGroupResContext.attributeData[index]),
-            STEP_FOUR);
-        (void)memcpy_s(((uint8_t *)BufferPtr(bufferNew) + STEP_FOUR),
-            BufferGetSize(bufferNew) - STEP_FOUR,
-            attReadByGroupResponseAsyncPtr->attReadGroupResContext.attributeData[index].attributeValue,
-            len - STEP_FOUR);
-        PacketPayloadAddLast(packet, bufferNew);
-        BufferFree(bufferNew);
+    if (!AttReadByGroupAssemblePacket(packet, attReadByGroupResponseAsyncPtr, len, num)) {
+        /* Vol 3 Part F §3.3: a mid-assembly allocation failure abandons the
+         * packet and answers Insufficient Resources (0x11), Handle In Error
+         * 0x0000; a half-filled list would be a malformed PDU. */
+        PacketFree(packet);
+        AttError err = {};
+        err.reqOpcode = READ_BY_GROUP_TYPE_REQUEST;
+        err.attHandleInError = 0;
+        err.errorCode = ATT_INSUFFICIENT_RESOURECES;
+        ATT_ErrorResponseCid(attReadByGroupResponseAsyncPtr->connectHandle,
+            attReadByGroupResponseAsyncPtr->cid, &err);
+        goto ATTREADBYGROUPTYPERESONSE_END;
     }
-
     int ret = AttResponseSendData(connect, packet);
     ServerCallbackReturnValue(ret, connect);
     PacketFree(packet);
@@ -1040,7 +1146,7 @@ static void AttWriteResponseAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATTWRITERESPONSE_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = WRITE_RESPONSE;
@@ -1119,7 +1225,7 @@ static void AttPrepareWriteResponseAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t) + sizeof(prepareWriteResAsyncPtr->attReadBlobObj));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATTPREPAREWRITERESPONSE_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = PREPARE_WRITE_RESPONSE;
@@ -1199,7 +1305,7 @@ static void AttExecuteWriteResponseAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATTEXECUTEWRITERESPONSE_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = EXECUTE_WRITE_RESPONSE;
@@ -1284,7 +1390,7 @@ static void AttHandleValueNotificationAsync(const void *context)
     packet = PacketMalloc(0, 0, sizeof(uint8_t) + sizeof(uint16_t));
     if (packet == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        goto ATT_HANDLEVALUENOTIFICATION_END;
     }
     data = BufferPtr(PacketContinuousPayload(packet));
     data[0] = HANDLE_VALUE_NOTIFICATION;
@@ -1425,6 +1531,9 @@ static void AttHandleValueIndicationAsync(const void *context)
     connect = AttNtfIndResolveConnect(
         handleIndicationAsyncPtr->connectHandle, handleIndicationAsyncPtr->cid, true);
     if (connect == NULL) {
+        /* No live bearer: no upcall - the connect handle may already belong to
+         * a recycled slot, and a failure report on it would land on the wrong
+         * connection. The indication is silently dropped. */
         LOG_INFO("%{public}s connect == NULL and goto ATTHANDLEVALUEINDICATION_END", __FUNCTION__);
         goto ATTHANDLEVALUEINDICATION_END;
     }
@@ -1435,11 +1544,23 @@ static void AttHandleValueIndicationAsync(const void *context)
         LOG_INFO("%{public}s pending indication, reject, connectHandle = %hu", __FUNCTION__,
             connect->retGattConnectHandle);
         ServerCallbackReturnValue(BT_ALREADY, connect);
+        /* The rejected indication gets its own failure result; the pending
+         * one still owes the framework its confirmation outcome. */
+        AttServerCallbackDispatch(connect, ATT_INDICATION_SEND_FAILED_ID, NULL, NULL);
+        goto ATTHANDLEVALUEINDICATION_END;
+    }
+
+    /* Attribute handle 0x0000 is reserved: never build or send the PDU, so the
+     * armed handle and the stray-confirmation check (== 0x0000) stay equivalent. */
+    if (handleIndicationAsyncPtr->attHandle == 0x0000) {
+        AttServerCallbackDispatch(connect, ATT_INDICATION_SEND_FAILED_ID, NULL, NULL);
+        ServerCallbackReturnValue(BT_BAD_PARAM, connect);
         goto ATTHANDLEVALUEINDICATION_END;
     }
 
     packet = AttBuildIndicationPacket(handleIndicationAsyncPtr, connect->mtu);
     if (packet == NULL) {
+        AttServerCallbackDispatch(connect, ATT_INDICATION_SEND_FAILED_ID, NULL, NULL);
         goto ATTHANDLEVALUEINDICATION_END;
     }
 
@@ -1448,7 +1569,10 @@ static void AttHandleValueIndicationAsync(const void *context)
     ret = AttResponseSendData(connect, packet);
     if (ret == BT_SUCCESS) {
         connect->serverSendFlag = true;
+        connect->pendingIndicationHandle = handleIndicationAsyncPtr->attHandle;
         AttStartIndicationAlarm(connect);
+    } else {
+        AttServerCallbackDispatch(connect, ATT_INDICATION_SEND_FAILED_ID, NULL, NULL);
     }
     ServerCallbackReturnValue(ret, connect);
     PacketFree(packet);
@@ -1762,6 +1886,12 @@ void ATT_ReadByTypeResponseCid(uint16_t connectHandle, uint16_t cid, uint8_t len
 
     for (; index < attrValueNum; ++index) {
         attReadByTypeDataPtr[index].attHandle = valueList[index].attHandle;
+        if (length == STEP_TWO) {
+            /* Zero-length value: alloc(0)/memcpy_s(0) are error paths, and the
+             * free paths release every entry unconditionally - keep it NULL. */
+            attReadByTypeDataPtr[index].attributeValue = NULL;
+            continue;
+        }
         attReadByTypeDataPtr[index].attributeValue = MEM_MALLOC.alloc(length - STEP_TWO);
         if (attReadByTypeDataPtr[index].attributeValue == NULL) {
             LOG_WARN("point is null");
@@ -1859,11 +1989,9 @@ void ATT_ReadMultipleResponseCid(uint16_t connectHandle, uint16_t cid, const Buf
 {
     LOG_INFO("%{public}s enter,connectHandle = %hu, cid = %hu", __FUNCTION__, connectHandle, cid);
 
-    if (valueList == NULL) {
-        LOG_WARN("%{public}s: valueList is NULL", __FUNCTION__);
-        return;
-    }
-
+    /* A null valueList assembles into a bare opcode PDU: BufferRefMalloc(NULL)
+     * yields NULL and the async path treats a zero-size value as payload-free
+     * (Vol 3 Part F §3.4.4,8 Table 3.23 allows 0 to (ATT_MTU-1) octets). */
     Buffer *bufferPtr = NULL;
     ReadResponseAsync *readMultipleResAsyncPtr = NULL;
 

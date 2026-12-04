@@ -16,6 +16,7 @@
 #ifndef HCI_EVT_LINK_POLICY_CMD_COMPLETE_H
 #define HCI_EVT_LINK_POLICY_CMD_COMPLETE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -23,6 +24,8 @@ extern "C" {
 #endif
 
 void HciEventOnLinkPolicyCommandComplete(uint16_t opCode, const void *param, uint8_t length);
+
+bool HciEventOnLinkPolicyHasCompleteHandler(uint16_t opCode);
 
 #ifdef __cplusplus
 }

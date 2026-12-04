@@ -17,6 +17,7 @@
 
 #include <securec.h>
 
+#include "btif/common/bt_log_addr.h"
 #include "hci/hci.h"
 #include "platform/include/allocator.h"
 #include "platform/include/list.h"
@@ -24,6 +25,7 @@
 
 #include "btm.h"
 #include "btm_controller.h"
+#include "log.h"
 
 #define STATUS_NONE 0
 #define STATUS_INITIALIZED 1
@@ -36,6 +38,9 @@ typedef struct {
 } BtmWhiteListEntity;
 
 static List *g_whiteList = NULL;
+/* Lock hierarchy: LEAF lock - no outward nesting (HCI sends from here are
+ * non-blocking enqueues). Taken under g_autoConnectLock (BtmUpdateWhiteList)
+ * and under g_lePairedDevicesLock (7885 W1/F2). */
 static Mutex *g_whiteListLock = NULL;
 static uint8_t g_whiteListSize = 0;
 
@@ -126,6 +131,10 @@ int BtmAddDeviceToWhiteList(uint8_t addressType, const BtAddr *address)
     }
 
     if (ListGetSize(g_whiteList) >= g_whiteListSize) {
+        char anonAddr[BT_LOG_ADDR_STR_LEN];
+        BtLogAnonAddrFormat(anonAddr, address->addr);
+        LOG_ERROR("FAL full %{public}u/%{public}u, add dropped: type=%{public}u addr=%{public}s",
+            ListGetSize(g_whiteList), g_whiteListSize, addressType, anonAddr);
         MutexUnlock(g_whiteListLock);
         return BT_OPERATION_FAILED;
     }

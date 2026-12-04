@@ -29,6 +29,7 @@
 #include "log.h"
 
 #include "platform/include/allocator.h"
+#include "platform/include/mutex.h"
 
 #include "btm/btm_thread.h"
 
@@ -41,6 +42,49 @@ static AttServerDataCallbackCid g_attServerCallbackCid;
 static AttClientSendDataCallback g_attClientSendDataCB;
 static AttServerSendDataCallback g_attServerSendDataCB;
 static AttConnectedCallback g_attConnect;
+#define ATT_LE_CONNECT_SUBSCRIBER_MAX 4
+typedef struct {
+    void (*attLEConnectCompleted)(uint16_t connectHandle, AttLeConnectCallback *data, void *context);
+    void (*attLEDisconnectCompleted)(uint16_t connectHandle, AttLeDisconnectCallback *data, void *context);
+    void *context;
+} AttLeConnectSubscriber;
+static AttLeConnectSubscriber g_attLeSubscribers[ATT_LE_CONNECT_SUBSCRIBER_MAX];
+static uint32_t g_attLeSubscriberCount = 0;
+/* Writers and dispatchers both run on the ATT processing queue today; the
+ * lock guards the table against future off-queue dispatch callers. Dispatch
+ * snapshots under the lock and invokes callbacks outside it — a callback may
+ * subscribe/unsubscribe and the mutex is non-recursive. NULL-tolerant until
+ * init. */
+static Mutex *g_attLeSubscriberMutex = NULL;
+
+void AttLeSubscriberLockInit(void)
+{
+    if (g_attLeSubscriberMutex == NULL) {
+        g_attLeSubscriberMutex = MutexCreate();
+    }
+}
+
+void AttLeSubscriberLockDeinit(void)
+{
+    if (g_attLeSubscriberMutex != NULL) {
+        MutexDelete(g_attLeSubscriberMutex);
+        g_attLeSubscriberMutex = NULL;
+    }
+}
+
+static void AttLeSubscriberLock(void)
+{
+    if (g_attLeSubscriberMutex != NULL) {
+        MutexLock(g_attLeSubscriberMutex);
+    }
+}
+
+static void AttLeSubscriberUnlock(void)
+{
+    if (g_attLeSubscriberMutex != NULL) {
+        MutexUnlock(g_attLeSubscriberMutex);
+    }
+}
 #define FUNCTIONLIST 256
 recvDataFunction g_functionList[FUNCTIONLIST];
 
@@ -341,6 +385,7 @@ static void AttIndicationTimeOutAsync(const void *context)
     // then drop the bearer; a new bearer is needed for further indications.
     AttServerCallbackDispatch(connect, ATT_TRANSACTION_TIME_OUT_ID, NULL, NULL);
     connect->serverSendFlag = false;
+    connect->pendingIndicationHandle = 0x0000;
 
     AttDisconnectBearer(connect, indicationTimeOutPtr->connectHandle);
 
@@ -2385,6 +2430,173 @@ void ATT_ConnectDeregister()
     return;
 }
 
+typedef struct {
+    void (*attLEConnectCompleted)(uint16_t connectHandle, AttLeConnectCallback *data, void *context);
+    void (*attLEDisconnectCompleted)(uint16_t connectHandle, AttLeDisconnectCallback *data, void *context);
+    void *context;
+} AttLeConnectSubscriberAsyncParam;
+
+static void AttLeConnectSubscribeAsync(const void *context)
+{
+    LOG_INFO("%{public}s enter", __FUNCTION__);
+
+    AttLeConnectSubscriberAsyncParam *param = (AttLeConnectSubscriberAsyncParam *)context;
+    AttLeSubscriberLock();
+    for (uint32_t i = 0; i < g_attLeSubscriberCount; ++i) {
+        if (g_attLeSubscribers[i].attLEConnectCompleted == param->attLEConnectCompleted &&
+            g_attLeSubscribers[i].context == param->context) {
+            AttLeSubscriberUnlock();
+            MEM_MALLOC.free(param);
+            return;
+        }
+    }
+    if (g_attLeSubscriberCount < ATT_LE_CONNECT_SUBSCRIBER_MAX) {
+        g_attLeSubscribers[g_attLeSubscriberCount].attLEConnectCompleted = param->attLEConnectCompleted;
+        g_attLeSubscribers[g_attLeSubscriberCount].attLEDisconnectCompleted = param->attLEDisconnectCompleted;
+        g_attLeSubscribers[g_attLeSubscriberCount].context = param->context;
+        g_attLeSubscriberCount++;
+    } else {
+        LOG_WARN("%{public}s: subscriber table full (%{public}u), dropped", __FUNCTION__,
+            ATT_LE_CONNECT_SUBSCRIBER_MAX);
+    }
+    AttLeSubscriberUnlock();
+    MEM_MALLOC.free(param);
+}
+
+static void AttLeConnectSubscribeAsyncDestroy(const void *context)
+{
+    LOG_INFO("%{public}s enter", __FUNCTION__);
+
+    AttLeConnectSubscriberAsyncParam *param = (AttLeConnectSubscriberAsyncParam *)context;
+    MEM_MALLOC.free(param);
+}
+
+void ATT_LeConnectSubscribe(
+    void (*attLEConnectCompleted)(uint16_t connectHandle, AttLeConnectCallback *data, void *context),
+    void (*attLEDisconnectCompleted)(uint16_t connectHandle, AttLeDisconnectCallback *data, void *context),
+    void *context)
+{
+    LOG_INFO("%{public}s enter", __FUNCTION__);
+
+    AttLeConnectSubscriberAsyncParam *param = MEM_MALLOC.alloc(sizeof(AttLeConnectSubscriberAsyncParam));
+    if (param == NULL) {
+        LOG_ERROR("point to NULL");
+        return;
+    }
+    param->attLEConnectCompleted = attLEConnectCompleted;
+    param->attLEDisconnectCompleted = attLEDisconnectCompleted;
+    param->context = context;
+
+    AttAsyncProcess(AttLeConnectSubscribeAsync, AttLeConnectSubscribeAsyncDestroy, param);
+}
+
+typedef struct {
+    void (*attLEConnectCompleted)(uint16_t connectHandle, AttLeConnectCallback *data, void *context);
+} AttLeConnectUnsubscribeAsyncParam;
+
+static void AttLeConnectUnsubscribeAsync(const void *context)
+{
+    LOG_INFO("%{public}s enter", __FUNCTION__);
+
+    AttLeConnectUnsubscribeAsyncParam *param = (AttLeConnectUnsubscribeAsyncParam *)context;
+    AttLeSubscriberLock();
+    for (uint32_t i = 0; i < g_attLeSubscriberCount; ++i) {
+        if (g_attLeSubscribers[i].attLEConnectCompleted == param->attLEConnectCompleted) {
+            for (uint32_t j = i; j + 1 < g_attLeSubscriberCount; ++j) {
+                g_attLeSubscribers[j] = g_attLeSubscribers[j + 1];
+            }
+            g_attLeSubscriberCount--;
+            break;
+        }
+    }
+    AttLeSubscriberUnlock();
+    MEM_MALLOC.free(param);
+}
+
+static void AttLeConnectUnsubscribeAsyncDestroy(const void *context)
+{
+    LOG_INFO("%{public}s enter", __FUNCTION__);
+
+    AttLeConnectUnsubscribeAsyncParam *param = (AttLeConnectUnsubscribeAsyncParam *)context;
+    MEM_MALLOC.free(param);
+}
+
+void ATT_LeConnectUnsubscribe(
+    void (*attLEConnectCompleted)(uint16_t connectHandle, AttLeConnectCallback *data, void *context))
+{
+    LOG_INFO("%{public}s enter", __FUNCTION__);
+
+    AttLeConnectUnsubscribeAsyncParam *param = MEM_MALLOC.alloc(sizeof(AttLeConnectUnsubscribeAsyncParam));
+    if (param == NULL) {
+        LOG_ERROR("point to NULL");
+        return;
+    }
+    param->attLEConnectCompleted = attLEConnectCompleted;
+
+    AttAsyncProcess(AttLeConnectUnsubscribeAsync, AttLeConnectUnsubscribeAsyncDestroy, param);
+}
+
+uint32_t ATT_LeConnectSubscriberCount(void)
+{
+    uint32_t count = 0;
+    AttLeSubscriberLock();
+    count = g_attLeSubscriberCount;
+    AttLeSubscriberUnlock();
+    return count;
+}
+
+void AttDispatchLeConnectCompleted(uint16_t connectHandle, AttLeConnectCallback *data)
+{
+    /* Snapshot under the lock and invoke outside it: a callback may subscribe
+     * or unsubscribe (re-entrant lock would deadlock on the non-recursive mutex). */
+    AttLeConnectSubscriber snapshot[ATT_LE_CONNECT_SUBSCRIBER_MAX];
+    uint32_t count = 0;
+    AttLeSubscriberLock();
+    for (uint32_t i = 0; i < g_attLeSubscriberCount; ++i) {
+        if (g_attLeSubscribers[i].attLEConnectCompleted != NULL) {
+            snapshot[count++] = g_attLeSubscribers[i];
+        }
+    }
+    AttLeSubscriberUnlock();
+    for (uint32_t i = 0; i < count; ++i) {
+        snapshot[i].attLEConnectCompleted(connectHandle, data, snapshot[i].context);
+    }
+}
+
+void AttDispatchLeDisconnectedCompleted(uint16_t connectHandle, AttLeDisconnectCallback *data)
+{
+    /* Same contract as AttDispatchLeConnectCompleted: snapshot under the lock,
+     * invoke outside it (a callback may subscribe/unsubscribe). */
+    AttLeConnectSubscriber snapshot[ATT_LE_CONNECT_SUBSCRIBER_MAX];
+    uint32_t count = 0;
+    AttLeSubscriberLock();
+    for (uint32_t i = 0; i < g_attLeSubscriberCount; ++i) {
+        if (g_attLeSubscribers[i].attLEDisconnectCompleted != NULL) {
+            snapshot[count++] = g_attLeSubscribers[i];
+        }
+    }
+    AttLeSubscriberUnlock();
+    for (uint32_t i = 0; i < count; ++i) {
+        snapshot[i].attLEDisconnectCompleted(connectHandle, data, snapshot[i].context);
+    }
+}
+
+/* Send-completion failure of an armed indication (the caller has verified
+ * isIndication && serverSendFlag): release the pending-indication state and
+ * report the failure to the server exactly once. A failed indication never
+ * reaches the peer, so its confirmation will never arrive (Vol 3 Part F 3.3.3).
+ * One helper for all bearers: the three send-completion callbacks used to carry
+ * copies of this block and drifted apart. */
+static void AttSendFailClearPendingIndication(AttConnectInfo *connect)
+{
+    connect->serverSendFlag = false;
+    connect->pendingIndicationHandle = 0x0000;
+    if (connect->indicationAlarm != NULL) {
+        AlarmCancel(connect->indicationAlarm);
+    }
+    AttServerCallbackDispatch(connect, ATT_INDICATION_SEND_FAILED_ID, NULL, NULL);
+}
+
 static void AttBREDRSendRespCallbackAsync(const void *context)
 {
     LOG_INFO("%{public}s enter", __FUNCTION__);
@@ -2401,19 +2613,10 @@ static void AttBREDRSendRespCallbackAsync(const void *context)
 
     if (attBredrSendRspPtr->result != BT_SUCCESS) {
         LOG_WARN("L2CAP Send Resp error ,error code = %{public}d", attBredrSendRspPtr->result);
-        // The failed send must be the indication itself to clear the pending-indication
-        // state: a failure of a response (or error response) to an earlier request can be
-        // reported after a later indication was queued and serverSendFlag was set, so the
-        // flag alone cannot tell which send failed. The completion callback is selected per
-        // PDU type in AttResponseSendData, so isIndication identifies the failed PDU exactly;
-        // a failed indication send never reaches the peer, so its confirmation will never
-        // arrive and the flag plus confirmation alarm must be released (Vol 3 Part F 3.3.3).
-        // serverSendFlag is kept as an additional guard: only a pending indication can own it.
+        // Only a failed indication PDU may clear the pending-indication state; the
+        // completion callback is selected per PDU type, so isIndication identifies it.
         if (attBredrSendRspPtr->isIndication && connect->serverSendFlag) {
-            connect->serverSendFlag = false;
-            if (connect->indicationAlarm != NULL) {
-                AlarmCancel(connect->indicationAlarm);
-            }
+            AttSendFailClearPendingIndication(connect);
         }
     }
 
@@ -2511,14 +2714,9 @@ static void AttLeSendRespCallbackAsync(const void *context)
     if (attLeSendRspPtr->result != BT_SUCCESS) {
         LOG_WARN("L2CAP Send Resp error ,error code = %{public}d", attLeSendRspPtr->result);
         // Same as AttBREDRSendRespCallbackAsync: only the indication send itself may clear
-        // the pending-indication state (isIndication is selected per PDU type in
-        // AttResponseSendData); a failed response to an earlier request can be reported after
-        // a later indication was queued, so the flag alone cannot identify the failed PDU.
+        // the pending-indication state.
         if (attLeSendRspPtr->isIndication && connect->serverSendFlag) {
-            connect->serverSendFlag = false;
-            if (connect->indicationAlarm != NULL) {
-                AlarmCancel(connect->indicationAlarm);
-            }
+            AttSendFailClearPendingIndication(connect);
         }
     }
 
@@ -2607,14 +2805,9 @@ static void AttLeEattSendRespCallbackAsync(const void *context)
     if (eattCtx->result != BT_SUCCESS) {
         LOG_WARN("L2CAP Send Resp error, error code = %{public}d", eattCtx->result);
         // Same as AttBREDRSendRespCallbackAsync: only the indication send itself may clear
-        // the pending-indication state (isIndication is selected per PDU type in
-        // AttResponseSendData); a failed response to an earlier request can be reported after
-        // a later indication was queued, so the flag alone cannot identify the failed PDU.
+        // the pending-indication state.
         if (eattCtx->isIndication && connect->serverSendFlag) {
-            connect->serverSendFlag = false;
-            if (connect->indicationAlarm != NULL) {
-                AlarmCancel(connect->indicationAlarm);
-            }
+            AttSendFailClearPendingIndication(connect);
         }
     }
     if (g_attServerSendDataCB.attSendDataCB != NULL) {
@@ -2672,6 +2865,38 @@ static void AttLeEattSendIndicationCallback(uint16_t lcid, int result)
     return;
 }
 
+#ifdef BT_STACK_TEST
+static AttResponsePacketHook g_attResponsePacketHook = NULL;
+
+void AttSetResponsePacketHookForTest(AttResponsePacketHook hook)
+{
+    g_attResponsePacketHook = hook;
+}
+
+/* Mirrors the birth half of the static AttConnectInfoAddLe (att_connect.c) on the
+ * shared connect table; the clearing half is AttClearConnectInfo, already exported. */
+void AttConnectInfoAddLeForTest(const BtAddr *addr, uint16_t aclHandle)
+{
+    uint16_t index = 0;
+    AttConnectInfo *connect = NULL;
+    AttGetConnectInfoIndexByConnectHandle(0, &index, &connect);
+    if (connect == NULL) {
+        LOG_ERROR("%{public}s: no free slot", __FUNCTION__);
+        return;
+    }
+    connect->aclHandle = aclHandle;
+    connect->AttConnectID.lecid = LE_CID;
+    connect->retGattConnectHandle = index + 1;
+    connect->slotGeneration++;
+    connect->transportType = BT_TRANSPORT_LE;
+    connect->addr.type = addr->type;
+    connect->mtu = DEFAULTLEATTMTU;
+    if (memcpy_s(connect->addr.addr, ADDRESSLEN, addr->addr, ADDRESSLEN) != EOK) {
+        LOG_ERROR("%{public}s: addr copy failed", __FUNCTION__);
+    }
+}
+#endif
+
 /**
  * @brief call l2cap interface to send data.
  *
@@ -2690,6 +2915,12 @@ int AttResponseSendData(const AttConnectInfo *connect, const Packet *packet)
         ret = BT_BAD_PARAM;
         return ret;
     }
+
+#ifdef BT_STACK_TEST
+    if (g_attResponsePacketHook != NULL) {
+        g_attResponsePacketHook(connect->retGattConnectHandle, connect->AttConnectID.lecid, packet);
+    }
+#endif
 
     // The completion callback is selected per PDU type: only a failed send of the indication
     // itself may clear the pending-indication state, while a failed response (or error

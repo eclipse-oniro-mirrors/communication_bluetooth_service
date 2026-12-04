@@ -33,6 +33,7 @@ enum {
     SUPPORTED_CMDS_OCTET_29 = 29,
     SUPPORTED_CMDS_OCTET_34 = 34,
     SUPPORTED_CMDS_OCTET_35 = 35,
+    SUPPORTED_CMDS_OCTET_37 = 37,
     SUPPORTED_CMDS_OCTET_38 = 38,
     SUPPORTED_CMDS_OCTET_39 = 39,
     SUPPORTED_CMDS_OCTET_41 = 41,
@@ -103,6 +104,23 @@ static inline int HciSupportLeWriteRfPathCompensation(const uint8_t *cmds)
 static inline int HciSupportLeReadPhy(const uint8_t *cmds)
 {
     return !!HciGetCommandFlag(cmds, SUPPORTED_CMDS_OCTET_35, SUPPORTED_CMDS_BIT_4);
+}
+
+static inline int HciSupportLeSetExtendedScanParameters(const uint8_t *cmds)
+{
+    return !!HciGetCommandFlag(cmds, SUPPORTED_CMDS_OCTET_37, SUPPORTED_CMDS_BIT_5);
+}
+
+static inline int HciSupportLeSetExtendedScanEnable(const uint8_t *cmds)
+{
+    return !!HciGetCommandFlag(cmds, SUPPORTED_CMDS_OCTET_37, SUPPORTED_CMDS_BIT_6);
+}
+
+// Vol 4, Part E 6.27: octet 37 bit 7 is HCI_LE_Extended_Create_Connection [v1]
+// (verified against the 6.0 command table; same bit Linux masks as 0x80).
+static inline int HciSupportLeExtendedCreateConnection(const uint8_t *cmds)
+{
+    return !!HciGetCommandFlag(cmds, SUPPORTED_CMDS_OCTET_37, SUPPORTED_CMDS_BIT_7);
 }
 
 // BLUETOOTH SPECIFICATION Version 5.2 | Vol 4, Part E

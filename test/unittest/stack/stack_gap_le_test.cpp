@@ -21,6 +21,7 @@
 #include <mutex>
 
 #include "btm.h"
+#include "btm/btm_wl.h"
 #include "gap_le_if.h"
 #include "hci/hci.h"
 #include "hci/hci_error.h"
@@ -1081,6 +1082,42 @@ HWTEST_F(StackGapLeTest, StackGapLe_EnhancedTransmitterTest_00100, TestSize.Leve
         GTEST_SKIP() << "controller does not support LE Enhanced Transmitter Test";
     }
     EXPECT_EQ(result.status, HCI_SUCCESS);
+}
+
+/* Batch-rebuild fixture: public address with no identity address, so the FAL
+ * entry is keyed by addr and no resolving-list interaction is involved. */
+static BtmLePairedDevice MakeRebuildPairedDevice(uint8_t seed)
+{
+    BtmLePairedDevice device = {};
+    device.addr.type = BT_PUBLIC_DEVICE_ADDRESS;
+    for (uint8_t i = 0; i < BT_ADDRESS_SIZE; i++) {
+        device.addr.addr[i] = static_cast<uint8_t>(0x40 + seed * 0x10 + i);
+    }
+    return device;
+}
+
+/*
+ * S19/X1: BTM_SetLePairedDevices rebuilds must clear the Filter Accept List
+ * before the merge loop re-adds the kept bonds. The FAL is a persistent table
+ * (programmed at bond time, armed at auto-connect time), so skipping the clear
+ * would leave ghost auto-connect entries for deleted bonds.
+ */
+HWTEST_F(StackGapLeTest, StackGapLe_BatchRebuildClearsFilterAcceptList_00100, TestSize.Level1)
+{
+    BtmLePairedDevice deviceA = MakeRebuildPairedDevice(1);
+    BtmLePairedDevice deviceB = MakeRebuildPairedDevice(2);
+
+    BTM_AddLePairedDevice(&deviceA);
+    BTM_AddLePairedDevice(&deviceB);
+    EXPECT_EQ(BtmGetDeviceCountInWhiteList(), 2);
+
+    /* Reduced-set rebuild: FAL must match the kept bond exactly. */
+    BTM_SetLePairedDevices(&deviceB, 1);
+    EXPECT_EQ(BtmGetDeviceCountInWhiteList(), 1);
+
+    /* Empty rebuild: everything, FAL included, is gone. */
+    BTM_SetLePairedDevices(nullptr, 0);
+    EXPECT_EQ(BtmGetDeviceCountInWhiteList(), 0);
 }
 } // namespace Bluetooth
 } // namespace OHOS

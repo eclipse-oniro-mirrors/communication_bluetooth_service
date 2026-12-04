@@ -15,164 +15,175 @@
 
 #include "btif/profiles/gatt/gatt.h"
 
+#include "btif/profiles/gatt/gatt_internal.h"
+#include "gatt/gatt_client_discovery.h"
+#include "gatt/gatt_client_manager.h"
+#include "hardware/bt_gatt_client.h"
+#include "log.h"
+
+#include <utility>
+#include <vector>
+
+using OHOS::bluetooth::GattClientDiscovery;
+using OHOS::bluetooth::GattClientManager;
+
 namespace {
 
 static bt_status_t BtifGattClientRegisterClient(const bluetooth::Uuid& uuid, bool eatt_support)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().Register(uuid, eatt_support);
 }
 
 static bt_status_t BtifGattClientUnregisterClient(int client_if)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().Unregister(client_if);
 }
 
 static bt_status_t BtifGattClientConnect(int client_if, const RawAddress& bd_addr, bool is_direct, int transport,
     bool opportunistic, int initiating_phys)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().Connect(
+        client_if, bd_addr, is_direct, transport, opportunistic, initiating_phys);
 }
 
-static bt_status_t BtifGattClientDisconnect(int client_if, const RawAddress& bd_addr, int connId)
+static bt_status_t BtifGattClientDisconnect(int client_if, const RawAddress& bd_addr, int conn_id)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().Disconnect(client_if, bd_addr, conn_id);
 }
 
 static bt_status_t BtifGattClientRefresh(int client_if, const RawAddress& bd_addr)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    (void)client_if;
+    (void)bd_addr;
+    return BT_STATUS_UNSUPPORTED;
 }
 
-static bt_status_t BtifGattClientSearchService(int connId, const bluetooth::Uuid* filter_uuid)
+static bt_status_t BtifGattClientSearchService(int conn_id, const bluetooth::Uuid* filter_uuid)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientDiscovery::GetInstance().SearchService(conn_id, filter_uuid);
 }
 
 static void BtifGattClientBtifGattcDiscoverServiceByUuid(int connId, const bluetooth::Uuid& uuid)
 {
-    // Stub: the stack API for this profile is not wired up yet.
+    (void)connId;
+    (void)uuid;
 }
 
-static bt_status_t BtifGattClientReadCharacteristic(int connId, uint16_t handle, int auth_req)
+static bt_status_t BtifGattClientReadCharacteristic(int conn_id, uint16_t handle, int auth_req)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().ReadCharacteristic(conn_id, handle, auth_req);
 }
 
-static bt_status_t BtifGattClientReadUsingCharacteristicUuid(int connId, const bluetooth::Uuid& uuid, uint16_t s_handle,
-    uint16_t e_handle, int auth_req)
+static bt_status_t BtifGattClientReadUsingCharacteristicUuid(int conn_id, const bluetooth::Uuid& uuid,
+    uint16_t s_handle, uint16_t e_handle, int auth_req)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().ReadUsingCharUuid(conn_id, uuid, s_handle, e_handle, auth_req);
 }
 
-static bt_status_t BtifGattClientWriteCharacteristic(int connId, uint16_t handle, int write_type, int auth_req,
+static bt_status_t BtifGattClientWriteCharacteristic(int conn_id, uint16_t handle, int write_type, int auth_req,
     std::vector<uint8_t> value)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().WriteCharacteristic(conn_id, handle, write_type, auth_req,
+        std::move(value));
 }
 
-static bt_status_t BtifGattClientReadDescriptor(int connId, uint16_t handle, int auth_req)
+static bt_status_t BtifGattClientReadDescriptor(int conn_id, uint16_t handle, int auth_req)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().ReadDescriptor(conn_id, handle, auth_req);
 }
 
-static bt_status_t BtifGattClientWriteDescriptor(int connId, uint16_t handle, int auth_req, std::vector<uint8_t> value)
+static bt_status_t BtifGattClientWriteDescriptor(int conn_id, uint16_t handle, int auth_req,
+    std::vector<uint8_t> value)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().WriteDescriptor(conn_id, handle, auth_req, std::move(value));
 }
 
-static bt_status_t BtifGattClientExecuteWrite(int connId, int execute)
+static bt_status_t BtifGattClientExecuteWrite(int conn_id, int execute)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().ExecuteWrite(conn_id, execute);
 }
 
 static bt_status_t BtifGattClientRegisterForNotification(int client_if, const RawAddress& bd_addr, uint16_t handle)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().RegisterForNotification(client_if, bd_addr, handle);
 }
 
 static bt_status_t BtifGattClientDeregisterForNotification(int client_if, const RawAddress& bd_addr, uint16_t handle)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().DeregisterForNotification(client_if, bd_addr, handle);
 }
 
 static bt_status_t BtifGattClientReadRemoteRssi(int client_if, const RawAddress& bd_addr)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().ReadRemoteRssi(client_if, bd_addr);
 }
 
 static int BtifGattClientGetDeviceType(const RawAddress& bd_addr)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    (void)bd_addr;
+    return 0;
 }
 
-static bt_status_t BtifGattClientConfigureMtu(int connId, int mtu)
+static bt_status_t BtifGattClientConfigureMtu(int conn_id, int mtu)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().ConfigureMtu(conn_id, mtu);
 }
 
 static bt_status_t BtifGattClientConnParameterUpdate(const RawAddress& bd_addr, int min_interval, int max_interval,
     int latency, int timeout, uint16_t min_ce_len, uint16_t max_ce_len)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().ConnParameterUpdate(
+        bd_addr, min_interval, max_interval, latency, timeout, min_ce_len, max_ce_len);
 }
 
 static bt_status_t BtifGattClientSetPreferredPhy(const RawAddress& bd_addr, uint8_t tx_phy, uint8_t rx_phy,
     uint16_t phy_options)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().SetPreferredPhy(bd_addr, tx_phy, rx_phy, phy_options);
 }
 
 static bt_status_t BtifGattClientReadPhy(const RawAddress& bd_addr,
-    std::function<void(uint8_t tx_phy, uint8_t rx_phy, uint8_t status)> cb)
+    // Must match btgatt_client_interface_t::read_phy in
+    // stack_interface/include/hardware/bt_gatt_client.h (std::function),
+    // same type as the GattReadPhyCallback used internally.
+    std::function<void(uint8_t tx_phy, uint8_t rx_phy, uint8_t status)> callback)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientManager::GetInstance().ReadPhy(bd_addr, callback);
 }
 
 static bt_status_t BtifGattClientTestCommand(int command, const btgatt_test_params_t& params)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    (void)command;
+    (void)params;
+    return BT_STATUS_UNSUPPORTED;
 }
 
-static bt_status_t BtifGattClientGetGattDb(int connId)
+static bt_status_t BtifGattClientGetGattDb(int conn_id)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return GattClientDiscovery::GetInstance().GetGattDb(conn_id);
 }
 
 static bt_status_t BtifGattClientRegisterConnStateCb()
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BT_STATUS_SUCCESS;
 }
 
 static bt_status_t BtifGattClientDeregisterConnStateCb()
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BT_STATUS_SUCCESS;
 }
 
 } // namespace
+
+/* Idempotent setup hook called by BtifGattInit (gatt_common.cpp) before the
+ * framework issues the first GattClientRegister. Registers ATT/GAP/BTM callbacks. */
+void BtifGattClientEnable()
+{
+    GattClientManager::GetInstance().RegisterAttClientCallbacks();
+    GattClientManager::GetInstance().RegisterGapConnCallback();
+    GattClientManager::GetInstance().RegisterBtmAclCallbacks();
+    HILOGI("BtifGattClientEnable: ready");
+}
 
 const btgatt_client_interface_t *BtifGetGattClientInterface()
 {

@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "hardware/bluetooth.h"
 #include "types/raw_address.h"
@@ -36,6 +37,12 @@ public:
     static void OnUnpaired(const RawAddress &address);
     static void LoadStore();
     static void ReportCachedUuids();
+    /* Merge externally learned service UUIDs (LE advertising evidence) into
+     * the persistent per-device cache. Persists only when the merge actually
+     * added something, so a hot advertising path does not rewrite the file on
+     * every report. The boot replay in ReportCachedUuids then hands the
+     * evidence to the service layer before any fresh discovery can run. */
+    static void CacheRemoteUuids(const RawAddress &address, const std::vector<bluetooth::Uuid> &uuids);
     static void Cleanup();
 
 private:

@@ -15,6 +15,7 @@
 
 #include "btm_le_sec.h"
 
+#include "btif/common/bt_log_addr.h"
 #include "hci/hci.h"
 #include "platform/include/allocator.h"
 #include "platform/include/list.h"
@@ -24,6 +25,9 @@
 #include "btm.h"
 #include "btm_acl.h"
 #include "btm_controller.h"
+#include "btm_wl.h"
+
+#include "log.h"
 
 #define STATUS_NONE 0
 #define STATUS_INITIALIZED 1
@@ -34,10 +38,17 @@ typedef struct {
     BtmLePairedDevice pairedInfo;
     BtAddr currentAddr;
     bool inResolvingList;
+    /* Set after an identity-form create wedged and the plain-form retry
+     * connected: skip the identity upgrade for this bond from then on. */
+    bool plainConnectOnly;
 } BtmLePairedDeviceBlock;
 
 static BtmKey g_localIdentityResolvingKey;
 static List *g_lePairedDevices = NULL;
+/* Lock hierarchy: this is a TOP-level lock. It nests outward into
+ * g_autoConnectLock (BtmStop/StartAutoConnection) and g_whiteListLock (7885
+ * W1/F2 FAL edits) - both fine. Never take it under those locks: the
+ * conn-complete handlers do bond lookups before taking g_autoConnectLock. */
 static Mutex *g_lePairedDevicesLock = NULL;
 static uint8_t g_resolvingListSize = 0;
 static uint8_t g_deviceCountInResolvingList = 0;
@@ -55,6 +66,7 @@ static BtmLePairedDeviceBlock *BtmAllocLePairedDeviceBlock(const BtmLePairedDevi
         block->pairedInfo = *device;
         block->currentAddr = device->addr;
         block->inResolvingList = false;
+        block->plainConnectOnly = false;
     }
     return block;
 }
@@ -237,6 +249,9 @@ void BtmCloseLeSecurity()
 
 void BtmStartLeSecurity()
 {
+    /* Precondition: BtmStopLeSecurity has released every paired-device block, so
+     * the record list is empty here; record state such as inResolvingList never
+     * survives a disable/enable cycle. */
     g_resolvingListSize = 0;
     if (BTM_IsControllerSupportLlPrivacy()) {
         uint8_t resolvingListSize = 0;
@@ -246,6 +261,7 @@ void BtmStartLeSecurity()
         }
 
         HCI_LeClearResolvingList();
+        g_deviceCountInResolvingList = 0;
         BtmEnableAddressResolution();
     }
 
@@ -259,6 +275,8 @@ void BtmStopLeSecurity()
     MutexUnlock(g_lePairedDevicesLock);
 }
 
+static void BtmAddOrMergeLePairedDeviceLocked(const BtmLePairedDevice *device);
+
 void BTM_SetLePairedDevices(const BtmLePairedDevice *pairedDevices, uint16_t count)
 {
     if (!IS_INITIALIZED()) {
@@ -270,35 +288,21 @@ void BTM_SetLePairedDevices(const BtmLePairedDevice *pairedDevices, uint16_t cou
     BtmStopAutoConnection();
 
     ListClear(g_lePairedDevices);
+    g_deviceCountInResolvingList = 0;
 
     if (BTM_IsControllerSupportLlPrivacy()) {
         BtmDisableAddressResolution();
         HCI_LeClearResolvingList();
     }
 
-    BtmLePairedDeviceBlock *block = NULL;
+    /* Batch-rebuild symmetric with the single-delete path (7885 F2/W1): the
+     * Filter Accept List is a persistent table programmed at bond time, so a
+     * rebuild must clear it before the merge loop re-adds each kept bond's
+     * entry; otherwise deleted bonds leave ghost auto-connect entries. */
+    BtmClearWhiteList();
+
     for (uint16_t i = 0; i < count; i++) {
-        block = BtmAllocLePairedDeviceBlock(pairedDevices + i);
-        if (block == NULL) {
-            continue;
-        }
-
-        ListAddLast(g_lePairedDevices, block);
-
-        if (IsZeroAddress(block->pairedInfo.remoteIdentityAddress.addr)) {
-            block->inResolvingList = false;
-            continue;
-        }
-
-        if (BTM_IsControllerSupportLlPrivacy() && g_deviceCountInResolvingList < g_resolvingListSize) {
-            BtmAddToResolvingList(pairedDevices + i);
-            block->inResolvingList = true;
-            g_deviceCountInResolvingList++;
-
-            if (BtmIsControllerSupportedLeSetPrivacyMode()) {
-                BtmSetPrivacyMode(pairedDevices + i);
-            }
-        }
+        BtmAddOrMergeLePairedDeviceLocked(pairedDevices + i);
     }
 
     if (BTM_IsControllerSupportLlPrivacy()) {
@@ -308,6 +312,105 @@ void BTM_SetLePairedDevices(const BtmLePairedDevice *pairedDevices, uint16_t cou
     BtmStartAutoConnection();
 
     MutexUnlock(g_lePairedDevicesLock);
+}
+
+/* Unit 1 merge core (7885): identity-keyed dedup shared by BTM_AddLePairedDevice
+ * and BTM_SetLePairedDevices. Caller holds g_lePairedDevicesLock and owns the
+ * batch stop/start and address-resolution toggles. Never notifies bond state -
+ * merges must stay silent (duplicated ghost records collapse into one block). */
+static void BtmAddOrMergeLePairedDeviceLocked(const BtmLePairedDevice *device)
+{
+    BtmLePairedDeviceBlock *block = NULL;
+    bool identityHit = false;
+    bool addrHit = false;
+    bool isNew = false;
+
+    if (!IsZeroAddress(device->remoteIdentityAddress.addr)) {
+        block = BtmFindLePairedDeviceBlockByRemoteIdentityAddress(&device->remoteIdentityAddress);
+        if (block != NULL) {
+            identityHit = true;
+        } else {
+            block = BtmFindLePairedDeviceBlockByAddress(&device->addr);
+            addrHit = (block != NULL);
+        }
+    } else {
+        block = BtmFindLePairedDeviceBlockByAddress(&device->addr);
+        addrHit = (block != NULL);
+    }
+
+    if (block == NULL) {
+        block = BtmAllocLePairedDeviceBlock(device);
+        if (block == NULL) {
+            return;
+        }
+        ListAddLast(g_lePairedDevices, block);
+        isNew = true;
+    } else {
+        bool inResolvingList = block->inResolvingList;
+        /* A re-pair that rotates the identity address or IRK must first drop the
+         * controller-side entries of the old identity (FAL/RL key by peer
+         * identity, HCI 7.8.17/7.8.39); the refresh below then reprograms the
+         * new identity through the normal add paths. */
+        bool identityChanged = !IsZeroAddress(block->pairedInfo.remoteIdentityAddress.addr) &&
+            (memcmp(block->pairedInfo.remoteIdentityAddress.addr, device->remoteIdentityAddress.addr,
+                BT_ADDRESS_SIZE) != 0 ||
+            block->pairedInfo.remoteIdentityAddress.type != device->remoteIdentityAddress.type ||
+            memcmp(block->pairedInfo.remoteIdentityResolvingKey.key, device->remoteIdentityResolvingKey.key,
+                sizeof(BtmKey)) != 0);
+        if (identityChanged) {
+            if (block->inResolvingList) {
+                BtmRemoveFromResolvingList(&block->pairedInfo);
+                g_deviceCountInResolvingList--;
+            }
+            BtAddr oldFal = block->pairedInfo.addr;
+            if (!IsZeroAddress(block->pairedInfo.remoteIdentityAddress.addr)) {
+                oldFal = block->pairedInfo.remoteIdentityAddress;
+            }
+            uint8_t oldFalType = (oldFal.type == BT_PUBLIC_DEVICE_ADDRESS) ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
+                                                                          : WHITE_LIST_ADDRESS_TYPE_RANDOM;
+            BtmRemoveDeviceFromWhiteList(oldFalType, &oldFal);
+        }
+        /* Full refresh (latest address, IRK, keys). */
+        block->pairedInfo = *device;
+        block->currentAddr = device->addr;
+        block->inResolvingList = identityChanged ? false : inResolvingList;
+    }
+
+    /* 7885 W1: mirror the bond into the Filter Accept List for auto reconnect.
+     * FAL carries the identity address (LL privacy pairing, Core 6.0 Vol 6
+     * Part B 4.3.4): the controller resolves the peer RPA before FAL match.
+     * Duplicate (BT_BAD_STATUS) is the idempotent-success case; a full FAL
+     * (BT_OPERATION_FAILED) degrades this device to directed reconnect. */
+    BtAddr falAddress = block->pairedInfo.addr;
+    if (!IsZeroAddress(block->pairedInfo.remoteIdentityAddress.addr)) {
+        falAddress = block->pairedInfo.remoteIdentityAddress;
+    }
+    uint8_t falAddressType =
+        (falAddress.type == BT_PUBLIC_DEVICE_ADDRESS) ? WHITE_LIST_ADDRESS_TYPE_PUBLIC : WHITE_LIST_ADDRESS_TYPE_RANDOM;
+    int falResult = BtmAddDeviceToWhiteList(falAddressType, &falAddress);
+    if (falResult == BT_OPERATION_FAILED) {
+        char anonAddr[BT_LOG_ADDR_STR_LEN];
+        BtLogAnonAddrFormat(anonAddr, falAddress.addr);
+        LOG_WARN("7885 FAL full, device degrades to directed reconnect addr=%{public}s",
+            anonAddr);
+    }
+
+    if (IsZeroAddress(block->pairedInfo.remoteIdentityAddress.addr)) {
+        block->inResolvingList = false;
+        return;
+    }
+    if (block->inResolvingList) {
+        return;
+    }
+    if (!BTM_IsControllerSupportLlPrivacy() || g_deviceCountInResolvingList >= g_resolvingListSize) {
+        return;
+    }
+    BtmAddToResolvingList(&block->pairedInfo);
+    block->inResolvingList = true;
+    g_deviceCountInResolvingList++;
+    if (BtmIsControllerSupportedLeSetPrivacyMode()) {
+        BtmSetPrivacyMode(&block->pairedInfo);
+    }
 }
 
 void BTM_AddLePairedDevice(const BtmLePairedDevice *device)
@@ -322,39 +425,26 @@ void BTM_AddLePairedDevice(const BtmLePairedDevice *device)
 
     MutexLock(g_lePairedDevicesLock);
 
-    BtmLePairedDeviceBlock *block = BtmAllocLePairedDeviceBlock(device);
-    if (block == NULL) {
-        MutexUnlock(g_lePairedDevicesLock);
-        return;
-    }
-    ListAddLast(g_lePairedDevices, block);
-
-    bool addToResolvingList = false;
-    if (IsZeroAddress(block->pairedInfo.remoteIdentityAddress.addr)) {
-        addToResolvingList = false;
-    } else {
-        if (g_deviceCountInResolvingList < g_resolvingListSize) {
-            addToResolvingList = true;
-        }
-    }
-
-    if (addToResolvingList && BTM_IsControllerSupportLlPrivacy()) {
-        BtmStopAutoConnection();
-
+    BtmStopAutoConnection();
+    if (BTM_IsControllerSupportLlPrivacy()) {
         BtmDisableAddressResolution();
-
-        BtmAddToResolvingList(device);
-        block->inResolvingList = true;
-        g_deviceCountInResolvingList++;
-
-        if (BtmIsControllerSupportedLeSetPrivacyMode()) {
-            BtmSetPrivacyMode(device);
-        }
-
-        BtmEnableAddressResolution();
-
-        BtmStartAutoConnection();
     }
+
+    int devicesBefore = ListGetSize(g_lePairedDevices);
+    BtmAddOrMergeLePairedDeviceLocked(device);
+
+    if (BTM_IsControllerSupportLlPrivacy()) {
+        BtmEnableAddressResolution();
+    }
+    BtmStartAutoConnection();
+
+    char anonAddr[BT_LOG_ADDR_STR_LEN];
+    BtLogAnonAddrFormat(anonAddr, device->addr.addr);
+    LOG_WARN("add-paired merged=%{public}d devices=%{public}u resolvingUsed=%{public}u/%{public}u "
+             "addr=%{public}s",
+        (ListGetSize(g_lePairedDevices) == devicesBefore) ? 1 : 0,
+        ListGetSize(g_lePairedDevices), g_deviceCountInResolvingList, g_resolvingListSize,
+        anonAddr);
 
     MutexUnlock(g_lePairedDevicesLock);
 }
@@ -371,6 +461,10 @@ void BTM_RemoveLePairedDevice(const BtAddr *addr)
 
     MutexLock(g_lePairedDevicesLock);
 
+    /* 7885 F2/W1-symmetric FAL removal. The stop/start pair mirrors the Add and
+     * Set paths: HCI 7.8.16 forbids FAL edits while an initiator filter policy
+     * using the FAL has a create pending. */
+    BtmStopAutoConnection();
     if (BTM_IsControllerSupportLlPrivacy()) {
         BtmDisableAddressResolution();
     }
@@ -381,12 +475,20 @@ void BTM_RemoveLePairedDevice(const BtAddr *addr)
             BtmRemoveFromResolvingList(&block->pairedInfo);
             g_deviceCountInResolvingList--;
         }
+        BtAddr falAddress = block->pairedInfo.addr;
+        if (!IsZeroAddress(block->pairedInfo.remoteIdentityAddress.addr)) {
+            falAddress = block->pairedInfo.remoteIdentityAddress;
+        }
+        uint8_t falAddressType = (falAddress.type == BT_PUBLIC_DEVICE_ADDRESS) ? WHITE_LIST_ADDRESS_TYPE_PUBLIC
+                                                                               : WHITE_LIST_ADDRESS_TYPE_RANDOM;
+        BtmRemoveDeviceFromWhiteList(falAddressType, &falAddress);
         ListRemoveNode(g_lePairedDevices, block);
     }
 
     if (BTM_IsControllerSupportLlPrivacy()) {
         BtmEnableAddressResolution();
     }
+    BtmStartAutoConnection();
 
     MutexUnlock(g_lePairedDevicesLock);
 }
@@ -661,6 +763,67 @@ bool BTM_IsDeviceInResolvingList(const BtAddr *addr)
     MutexUnlock(g_lePairedDevicesLock);
 
     return inResolvingList;
+}
+
+bool BtmIsLeBondIdentityAddress(const BtAddr *addr)
+{
+    if (addr == NULL || !IS_INITIALIZED()) {
+        return false;
+    }
+
+    MutexLock(g_lePairedDevicesLock);
+
+    BtmLePairedDeviceBlock *block = BtmFindLePairedDeviceBlockByAddress(addr);
+    if (block == NULL) {
+        block = BtmFindLePairedDeviceBlockByRemoteIdentityAddress(addr);
+    }
+    /* A bond that already fell back to the plain form stays plain: the
+     * identity-form create is known to wedge for this peer. */
+    bool isIdentity = (block != NULL) && !block->plainConnectOnly &&
+                      !IsZeroAddress(block->pairedInfo.remoteIdentityAddress.addr) &&
+                      block->inResolvingList;
+
+    MutexUnlock(g_lePairedDevicesLock);
+
+    return isIdentity;
+}
+
+void BtmMarkLeBondPlainConnectOnly(const BtAddr *addr)
+{
+    if (addr == NULL || !IS_INITIALIZED()) {
+        return;
+    }
+
+    MutexLock(g_lePairedDevicesLock);
+
+    BtmLePairedDeviceBlock *block = BtmFindLePairedDeviceBlockByAddress(addr);
+    if (block == NULL) {
+        block = BtmFindLePairedDeviceBlockByRemoteIdentityAddress(addr);
+    }
+    if (block != NULL) {
+        block->plainConnectOnly = true;
+    }
+
+    MutexUnlock(g_lePairedDevicesLock);
+}
+
+bool BtmIsLeBondedDevice(const BtAddr *addr)
+{
+    if (addr == NULL || !IS_INITIALIZED()) {
+        return false;
+    }
+
+    MutexLock(g_lePairedDevicesLock);
+
+    BtmLePairedDeviceBlock *block = BtmFindLePairedDeviceBlockByAddress(addr);
+    if (block == NULL) {
+        block = BtmFindLePairedDeviceBlockByRemoteIdentityAddress(addr);
+    }
+    bool bonded = (block != NULL);
+
+    MutexUnlock(g_lePairedDevicesLock);
+
+    return bonded;
 }
 
 int BTM_ConvertToPairedAddress(const BtAddr *addr, BtAddr *pairedAddress)

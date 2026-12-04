@@ -297,6 +297,7 @@ typedef struct {
 typedef struct {
     uint8_t status;
     uint8_t id;
+    bool responseSent;
 } LeConnParamUpdateReq;
 
 typedef struct {
@@ -320,6 +321,10 @@ typedef struct {
     bool remoteSigningExists;
     LeSignKey localSigningInfo;
     LeSignKey remoteSigningInfo;
+    /* First-responder-wins latch: chained callback slots may both answer a
+     * key-request/feature-request event; only the first reply reaches SMP. */
+    bool encKeyReqAnswered;
+    bool pairFeatureReqAnswered;
 } LeDeviceInfo;
 
 typedef struct {

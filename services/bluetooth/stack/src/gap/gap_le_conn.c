@@ -28,6 +28,7 @@
 #include "btm.h"
 #include "btm/btm_controller.h"
 #include "btm/btm_thread.h"
+#include "hci/hci_error.h"
 
 #ifdef GAP_LE_SUPPORT
 
@@ -36,11 +37,28 @@ typedef struct {
     void *context;
 } LeConnUpdateCallback;
 
-static LeConnUpdateCallback g_leConnUpdateCallback;
+// Total number of callback slots. Slot 0 is reserved for the legacy
+// GAP_RegisterLeConnCallback / GAP_DeregisterLeConnCallback entry points
+// (preserving the historical "last writer wins" semantics for existing
+// callers). Slots [1, GAP_LE_CONN_CALLBACK_MAX) are allocated by
+// GAP_RegisterLeConnCallbackEx for independent subscribers (e.g. GATT
+// client and GATT server, which would otherwise overwrite each other
+// when both subscribe to PHY / connection-update events).
+#define GAP_LE_CONN_CALLBACK_MAX 4
+
+typedef struct {
+    LeConnUpdateCallback entry;
+    // True iff some function pointer inside the callback struct is non-NULL.
+    // We track this separately to avoid a memcmp on every dispatch.
+    bool inUse;
+} LeConnUpdateSlot;
+
+static LeConnUpdateSlot g_leConnUpdateSlots[GAP_LE_CONN_CALLBACK_MAX];
 static Mutex *g_leConnUpdateCallbackMutex = NULL;
 // Number of in-flight callbacks for the connection-update callback group.
-// Incremented while the inner mutex is held in the getter, decremented by the
-// caller after the callback returns. Deinit spins until this reaches zero.
+// Incremented once per active slot while the inner mutex is held in the
+// getter, decremented once per slot after the user callback returns.
+// Deinit spins until the total reaches zero.
 static int32_t g_leConnUpdateCallbackRef = 0;
 
 // Protects creation/destruction of the callback mutexes and concurrent reads of
@@ -95,15 +113,20 @@ int GAP_RegisterLeConnCallback(const GapLeConnCallback *callback, void *context)
     }
 
     MutexLock(mutex);
+    // Legacy API owns slot 0 unconditionally. Overwriting whatever is there
+    // preserves the historical "last writer wins" semantics that existing
+    // callers (including tests using LeConnCallbackGuard) depend on.
     if (callback == NULL) {
-        (void)memset_s(&g_leConnUpdateCallback.callback,
-            sizeof(g_leConnUpdateCallback.callback),
-            0x00,
-            sizeof(g_leConnUpdateCallback.callback));
+        if (memset_s(&g_leConnUpdateSlots[0].entry, sizeof(g_leConnUpdateSlots[0].entry),
+                0x00, sizeof(g_leConnUpdateSlots[0].entry)) != EOK) {
+            LOG_ERROR("%{public}s: clear conn update slot failed", __FUNCTION__);
+        }
+        g_leConnUpdateSlots[0].inUse = false;
     } else {
-        g_leConnUpdateCallback.callback = *callback;
+        g_leConnUpdateSlots[0].entry.callback = *callback;
+        g_leConnUpdateSlots[0].entry.context = context;
+        g_leConnUpdateSlots[0].inUse = true;
     }
-    g_leConnUpdateCallback.context = context;
     MutexUnlock(mutex);
     MutexUnlock(g_leCallbackLifecycleMutex);
     return GAP_SUCCESS;
@@ -128,11 +151,96 @@ int GAP_DeregisterLeConnCallback(void)
     }
 
     MutexLock(mutex);
-    (void)memset_s(&g_leConnUpdateCallback.callback,
-        sizeof(g_leConnUpdateCallback.callback),
-        0x00,
-        sizeof(g_leConnUpdateCallback.callback));
-    g_leConnUpdateCallback.context = NULL;
+    if (memset_s(&g_leConnUpdateSlots[0].entry, sizeof(g_leConnUpdateSlots[0].entry),
+            0x00, sizeof(g_leConnUpdateSlots[0].entry)) != EOK) {
+        LOG_ERROR("%{public}s: clear conn update slot failed", __FUNCTION__);
+    }
+    g_leConnUpdateSlots[0].inUse = false;
+    MutexUnlock(mutex);
+    MutexUnlock(g_leCallbackLifecycleMutex);
+    return GAP_SUCCESS;
+}
+
+int GAP_RegisterLeConnCallbackEx(const GapLeConnCallback *callback, void *context, uint8_t *handle)
+{
+    if (handle == NULL) {
+        return GAP_ERR_INVAL_PARAM;
+    }
+    *handle = GAP_LE_CONN_CALLBACK_EX_HANDLE_INVALID;
+    if (callback == NULL) {
+        return GAP_ERR_INVAL_PARAM;
+    }
+
+    Mutex *lifecycleMutex = __atomic_load_n(&g_leCallbackLifecycleMutex, __ATOMIC_ACQUIRE);
+    if (lifecycleMutex == NULL) {
+        return GAP_ERR_OUT_OF_RES;
+    }
+
+    MutexLock(lifecycleMutex);
+    if (g_leCallbackDeinitInProgress) {
+        MutexUnlock(g_leCallbackLifecycleMutex);
+        return GAP_ERR_OUT_OF_RES;
+    }
+    Mutex *mutex = g_leConnUpdateCallbackMutex;
+    if (mutex == NULL) {
+        MutexUnlock(g_leCallbackLifecycleMutex);
+        return GAP_ERR_OUT_OF_RES;
+    }
+
+    // Ex slots start at GAP_LE_CONN_CALLBACK_EX_HANDLE_MIN. Slot 0 belongs
+    // to the legacy single-register API.
+    int allocatedSlot = -1;
+    MutexLock(mutex);
+    for (int i = GAP_LE_CONN_CALLBACK_EX_HANDLE_MIN; i < GAP_LE_CONN_CALLBACK_MAX; ++i) {
+        if (!g_leConnUpdateSlots[i].inUse) {
+            allocatedSlot = i;
+            break;
+        }
+    }
+    if (allocatedSlot < 0) {
+        MutexUnlock(mutex);
+        MutexUnlock(lifecycleMutex);
+        return GAP_ERR_OUT_OF_RES;
+    }
+    g_leConnUpdateSlots[allocatedSlot].entry.callback = *callback;
+    g_leConnUpdateSlots[allocatedSlot].entry.context = context;
+    g_leConnUpdateSlots[allocatedSlot].inUse = true;
+    MutexUnlock(mutex);
+    MutexUnlock(lifecycleMutex);
+
+    *handle = (uint8_t)allocatedSlot;
+    return GAP_SUCCESS;
+}
+
+int GAP_DeregisterLeConnCallbackEx(uint8_t handle)
+{
+    // Slot 0 is the legacy entry point and must not be removed via Ex.
+    if (handle < GAP_LE_CONN_CALLBACK_EX_HANDLE_MIN || handle >= GAP_LE_CONN_CALLBACK_MAX) {
+        return GAP_ERR_INVAL_PARAM;
+    }
+
+    Mutex *lifecycleMutex = __atomic_load_n(&g_leCallbackLifecycleMutex, __ATOMIC_ACQUIRE);
+    if (lifecycleMutex == NULL) {
+        return GAP_ERR_OUT_OF_RES;
+    }
+
+    MutexLock(lifecycleMutex);
+    if (g_leCallbackDeinitInProgress) {
+        MutexUnlock(g_leCallbackLifecycleMutex);
+        return GAP_ERR_OUT_OF_RES;
+    }
+    Mutex *mutex = g_leConnUpdateCallbackMutex;
+    if (mutex == NULL) {
+        MutexUnlock(g_leCallbackLifecycleMutex);
+        return GAP_ERR_OUT_OF_RES;
+    }
+
+    MutexLock(mutex);
+    if (memset_s(&g_leConnUpdateSlots[handle].entry, sizeof(g_leConnUpdateSlots[handle].entry),
+            0x00, sizeof(g_leConnUpdateSlots[handle].entry)) != EOK) {
+        LOG_ERROR("%{public}s: clear conn update slot failed", __FUNCTION__);
+    }
+    g_leConnUpdateSlots[handle].inUse = false;
     MutexUnlock(mutex);
     MutexUnlock(g_leCallbackLifecycleMutex);
     return GAP_SUCCESS;
@@ -156,48 +264,52 @@ static int GapLeConnectionUpdate(uint16_t handle, const GapLeConnectionParameter
 // The context pointer returned by the getters is owned by the upper layer and must remain valid
 // until the callback is deregistered and all in-flight events have been delivered.
 // The lifecycle mutex is only held during lookup; it is released before the callback runs.
-static bool GapLeConnUpdateCallbackGet(GapLeConnCallback *callback, void **context)
+//
+// Fill `out` with snapshots of every active slot and bump the in-flight ref count once per
+// snapshot so Deinit waits for the slowest handler before tearing the mutex down. Returns the
+// number of snapshots written (0 when no slot is active, on bad parameters, on a transient
+// lifecycle error, or while Deinit is in progress). Callers must invoke
+// GapLeConnUpdateCallbackRelease exactly that many times after dispatching each snapshot to its
+// handler; when the function returns 0, no Release is needed and the loop body must not run.
+static int GapLeConnUpdateCallbackGetAll(GapLeConnCallback *out, void **contexts, int maxOut)
 {
-    if (callback == NULL || context == NULL) {
-        if (callback != NULL) {
-            (void)memset_s(callback, sizeof(*callback), 0x00, sizeof(*callback));
-        }
-        if (context != NULL) {
-            *context = NULL;
-        }
-        return false;
+    if (out == NULL || contexts == NULL || maxOut <= 0) {
+        return 0;
     }
 
     Mutex *lifecycleMutex = __atomic_load_n(&g_leCallbackLifecycleMutex, __ATOMIC_ACQUIRE);
     if (lifecycleMutex == NULL) {
-        (void)memset_s(callback, sizeof(*callback), 0x00, sizeof(*callback));
-        *context = NULL;
-        return false;
+        return 0;
     }
 
     MutexLock(lifecycleMutex);
     if (g_leCallbackDeinitInProgress) {
         MutexUnlock(g_leCallbackLifecycleMutex);
-        (void)memset_s(callback, sizeof(*callback), 0x00, sizeof(*callback));
-        *context = NULL;
-        return false;
+        return 0;
     }
 
     Mutex *mutex = g_leConnUpdateCallbackMutex;
     if (mutex == NULL) {
         MutexUnlock(g_leCallbackLifecycleMutex);
-        (void)memset_s(callback, sizeof(*callback), 0x00, sizeof(*callback));
-        *context = NULL;
-        return false;
+        return 0;
     }
 
+    int n = 0;
     MutexLock(mutex);
-    *callback = g_leConnUpdateCallback.callback;
-    *context = g_leConnUpdateCallback.context;
-    (void)__atomic_fetch_add(&g_leConnUpdateCallbackRef, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < GAP_LE_CONN_CALLBACK_MAX && n < maxOut; ++i) {
+        if (!g_leConnUpdateSlots[i].inUse) {
+            continue;
+        }
+        out[n] = g_leConnUpdateSlots[i].entry.callback;
+        contexts[n] = g_leConnUpdateSlots[i].entry.context;
+        n++;
+    }
+    if (n > 0) {
+        (void)__atomic_fetch_add(&g_leConnUpdateCallbackRef, n, __ATOMIC_SEQ_CST);
+    }
     MutexUnlock(mutex);
     MutexUnlock(g_leCallbackLifecycleMutex);
-    return true;
+    return n;
 }
 
 static void GapLeConnUpdateCallbackRelease(void)
@@ -208,6 +320,34 @@ static void GapLeConnUpdateCallbackRelease(void)
             EventSet(event);
         }
     }
+}
+
+// Single-slot variant kept for the 6.0 frame-space update path. It snapshots the first active
+// registration (the legacy slot is visited first, preserving the pre-refactor "one connection
+// update callback" behaviour) and takes exactly one in-flight reference, so the caller must
+// call GapLeConnUpdateCallbackRelease() once after dispatching the snapshot. When no slot is
+// active, on bad parameters, or while Deinit is in progress, the outputs are zeroed and false
+// is returned (no Release is needed in that case).
+static bool GapLeConnUpdateCallbackGet(GapLeConnCallback *callback, void **context)
+{
+    if (callback == NULL || context == NULL) {
+        return false;
+    }
+
+    if (memset_s(callback, sizeof(*callback), 0x00, sizeof(*callback)) != EOK) {
+        return false;
+    }
+    *context = NULL;
+
+    GapLeConnCallback snapshots[1];
+    void *snapshotContexts[1] = {NULL};
+    if (GapLeConnUpdateCallbackGetAll(snapshots, snapshotContexts, 1) <= 0) {
+        return false;
+    }
+
+    *callback = snapshots[0];
+    *context = snapshotContexts[0];
+    return true;
 }
 
 void GapOnLeConnectionUpdateCompleteEvent(const HciLeConnectionUpdateCompleteEventParam *eventParam)
@@ -235,16 +375,17 @@ void GapOnLeConnectionUpdateCompleteEvent(const HciLeConnectionUpdateCompleteEve
     }
 
     if (deviceInfo != NULL) {
-        GapLeConnCallback callback;
-        void *context = NULL;
-        if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-            if (callback.leConnectionUpdateComplete) {
-                callback.leConnectionUpdateComplete(eventParam->status,
+        GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+        void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+        int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+        for (int i = 0; i < n; ++i) {
+            if (callbacks[i].leConnectionUpdateComplete) {
+                callbacks[i].leConnectionUpdateComplete(eventParam->status,
                     &addr,
                     eventParam->connInterval,
                     eventParam->connLatency,
                     eventParam->supervisionTimeout,
-                    context);
+                    contexts[i]);
             }
             GapLeConnUpdateCallbackRelease();
         }
@@ -340,6 +481,20 @@ void GapLeRemoteConnectionParameterRequestReplyComplete(
     }
 }
 
+/* Vol 4 Part E §7.8.32 legal-range gate shared by the auto-accept path and the
+ * subscriber reply path: intervalMin <= intervalMax, each within the HCI field
+ * ranges, and the supervision timeout must exceed (1 + latency) * intervalMax
+ * / 4 (Vol 6 Part B 4.20). Pure predicate - the callers own the response. */
+static bool GapLeConnParamSanityOk(uint16_t intervalMin, uint16_t intervalMax, uint16_t latency, uint16_t timeout)
+{
+    if (intervalMin > intervalMax || intervalMin < 0x0006 || intervalMax > 0x0C80 ||
+        latency > 0x01F3 || timeout < 0x000A || timeout > 0x0C80) {
+        return false;
+    }
+    uint32_t minTimeout = ((uint32_t)latency + 1U) * (uint32_t)intervalMax / 4U;
+    return (uint32_t)timeout > minTimeout;
+}
+
 void GapOnLeRemoteConnectionParameterRequestEvent(const HciLeRemoteConnectionParameterRequestEventParam *eventParam)
 {
     BtAddr addr = {0};
@@ -358,6 +513,7 @@ void GapOnLeRemoteConnectionParameterRequestEvent(const HciLeRemoteConnectionPar
             if (deviceInfo->paramUpdateReq != NULL) {
                 deviceInfo->paramUpdateReq->status = GAP_LE_CONN_PARAM_UPDATE_RECV_HCI;
                 deviceInfo->paramUpdateReq->id = 0x00;
+                deviceInfo->paramUpdateReq->responseSent = false;
             } else {
                 doReject = true;
             }
@@ -369,24 +525,43 @@ void GapOnLeRemoteConnectionParameterRequestEvent(const HciLeRemoteConnectionPar
     if (doReject) {
         GapLeRemoteConnectionParameterRequestNegativeReply(eventParam->connectionHandle, HCI_UNSPECIFIED_ERROR);
     } else {
-        GapLeConnCallback callback;
-        void *context = NULL;
-        if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-            if (callback.leConnectionParameterReq) {
-                callback.leConnectionParameterReq(&addr,
+        /* Default policy when no subscriber registered a handler: accept the
+         * parameter update when the requested values are within the legal
+         * range, otherwise the peer host may abort its service discovery
+         * after a rejected update (status 31) and disconnect. */
+        GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+        void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+        int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+        bool handled = false;
+        for (int i = 0; i < n; ++i) {
+            if (callbacks[i].leConnectionParameterReq) {
+                callbacks[i].leConnectionParameterReq(&addr,
                     eventParam->intervalMin,
                     eventParam->intervalMax,
                     eventParam->latency,
                     eventParam->timeout,
-                    context);
-            } else {
-                GapLeRemoteConnectionParameterRequestNegativeReply(
-                    eventParam->connectionHandle, HCI_UNSPECIFIED_ERROR);
+                    contexts[i]);
+                handled = true;
             }
             GapLeConnUpdateCallbackRelease();
-        } else {
-            GapLeRemoteConnectionParameterRequestNegativeReply(
-                eventParam->connectionHandle, HCI_UNSPECIFIED_ERROR);
+        }
+        if (!handled) {
+            if (GapLeConnParamSanityOk(eventParam->intervalMin, eventParam->intervalMax,
+                    eventParam->latency, eventParam->timeout)) {
+                GapLeConnectionParameter connParam = {
+                    .connIntervalMin = eventParam->intervalMin,
+                    .connIntervalMax = eventParam->intervalMax,
+                    .connLatency = eventParam->latency,
+                    .timeout = eventParam->timeout,
+                    .minCeLen = 0,
+                    .maxCeLen = 0,
+                };
+                GapLeRemoteConnectionParameterRequestReply(eventParam->connectionHandle, &connParam);
+            } else {
+                /* §7.8.32 Reason: 0x3B is the only defined rejection value. */
+                GapLeRemoteConnectionParameterRequestNegativeReply(
+                    eventParam->connectionHandle, HCI_UNACCEPTABLE_CONNECTION_PARAMETERS);
+            }
         }
     }
 }
@@ -447,16 +622,35 @@ int GAP_LeConnectionParameterRsp(const BtAddr *addr, uint8_t accept, const GapLe
     if (deviceInfo == NULL || deviceInfo->paramUpdateReq == NULL) {
         return GAP_ERR_INVAL_STATE;
     }
+    /* Multiple subscribers may each decide on the same request. The HCI/L2CAP
+     * reply accepts only one answer, so the first responder wins. */
+    if (deviceInfo->paramUpdateReq->responseSent) {
+        return GAP_ERR_INVAL_STATE;
+    }
 
     if (accept == GAP_ACCEPT) {
         if (connParam == NULL) {
             return GAP_ERR_INVAL_PARAM;
         }
-        return GapAcceptConnectionParameterUpdate(deviceInfo, connParam);
+        if (!GapLeConnParamSanityOk(connParam->connIntervalMin, connParam->connIntervalMax,
+                connParam->connLatency, connParam->timeout)) {
+            return GAP_ERR_INVAL_PARAM;
+        }
+        /* Arm the latch only on a successful dispatch, same contract as the
+         * GAP_Le*KeyRsp answer latches: a failed reply must stay retryable. */
+        int ret = GapAcceptConnectionParameterUpdate(deviceInfo, connParam);
+        if (ret == GAP_SUCCESS) {
+            deviceInfo->paramUpdateReq->responseSent = true;
+        }
+        return ret;
     }
 
     if (accept == GAP_NOT_ACCEPT) {
-        return GapRejectConnectionParameterUpdate(deviceInfo);
+        int ret = GapRejectConnectionParameterUpdate(deviceInfo);
+        if (ret == GAP_SUCCESS) {
+            deviceInfo->paramUpdateReq->responseSent = true;
+        }
+        return ret;
     }
 
     return GAP_ERR_INVAL_PARAM;
@@ -529,11 +723,12 @@ void GapLeSetHostChannelClassificationComplete(const HciLeSetHostChannelClassifi
         return;
     }
 
-    GapLeConnCallback callback;
-    void *context = NULL;
-    if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-        if (callback.leSetHostChannelClassificationResult) {
-            callback.leSetHostChannelClassificationResult(param->status, context);
+    GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+    void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+    int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+    for (int i = 0; i < n; ++i) {
+        if (callbacks[i].leSetHostChannelClassificationResult) {
+            callbacks[i].leSetHostChannelClassificationResult(param->status, contexts[i]);
         }
         GapLeConnUpdateCallbackRelease();
     }
@@ -579,11 +774,12 @@ void GapLeReadChannelMapComplete(const HciLeReadChannelMapReturnParam *param)
     }
 
     if (deviceInfo != NULL) {
-        GapLeConnCallback callback;
-        void *context = NULL;
-        if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-            if (callback.leReadChannelMapResult) {
-                callback.leReadChannelMapResult(param->status, &addr, channelMap, context);
+        GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+        void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+        int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+        for (int i = 0; i < n; ++i) {
+            if (callbacks[i].leReadChannelMapResult) {
+                callbacks[i].leReadChannelMapResult(param->status, &addr, channelMap, contexts[i]);
             }
             GapLeConnUpdateCallbackRelease();
         }
@@ -805,6 +1001,7 @@ void GapReceiveL2capParameterUpdateReq(
             if (deviceInfo->paramUpdateReq != NULL) {
                 deviceInfo->paramUpdateReq->status = GAP_LE_CONN_PARAM_UPDATE_RECV_L2CAP;
                 deviceInfo->paramUpdateReq->id = id;
+                deviceInfo->paramUpdateReq->responseSent = false;
             } else {
                 doReject = true;
             }
@@ -816,21 +1013,23 @@ void GapReceiveL2capParameterUpdateReq(
     if (doReject) {
         GapLeConnectionParameterUpdateRsp(aclHandle, id, L2CAP_LE_CONNECTION_PARAMETERS_REJECTED);
     } else {
-        GapLeConnCallback callback;
-        void *context = NULL;
-        if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-            if (callback.leConnectionParameterReq) {
-                callback.leConnectionParameterReq(&addr,
+        GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+        void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+        int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+        bool handled = false;
+        for (int i = 0; i < n; ++i) {
+            if (callbacks[i].leConnectionParameterReq) {
+                callbacks[i].leConnectionParameterReq(&addr,
                     param->connIntervalMin,
                     param->connIntervalMax,
                     param->connLatency,
                     param->supervisionTimeout,
-                    context);
-            } else {
-                GapLeConnectionParameterUpdateRsp(aclHandle, id, L2CAP_LE_CONNECTION_PARAMETERS_REJECTED);
+                    contexts[i]);
+                handled = true;
             }
             GapLeConnUpdateCallbackRelease();
-        } else {
+        }
+        if (!handled) {
             GapLeConnectionParameterUpdateRsp(aclHandle, id, L2CAP_LE_CONNECTION_PARAMETERS_REJECTED);
         }
     }
@@ -847,12 +1046,13 @@ void GapReceiveL2capParameterUpdateRsp(uint16_t aclHandle, uint16_t result, void
     }
 
     if (result == L2CAP_LE_CONNECTION_PARAMETERS_REJECTED) {
-        GapLeConnCallback callback;
-        void *context = NULL;
-        if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-            if (callback.leConnectionUpdateComplete) {
-                callback.leConnectionUpdateComplete(
-                    GAP_STATUS_FAILED, &addr, 0, 0, 0, context);
+        GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+        void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+        int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+        for (int i = 0; i < n; ++i) {
+            if (callbacks[i].leConnectionUpdateComplete) {
+                callbacks[i].leConnectionUpdateComplete(
+                    GAP_STATUS_FAILED, &addr, 0, 0, 0, contexts[i]);
             }
             GapLeConnUpdateCallbackRelease();
         }
@@ -1031,11 +1231,12 @@ void GapLeReadPhyComplete(const HciLeReadPhyReturnParam *param)
         connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByHandle, (void *)&param->connectionHandle);
     if (deviceInfo == NULL) {
         LOG_WARN("%{public}s: device not found, handle:0x%04x", __FUNCTION__, param->connectionHandle);
-        GapLeConnCallback callback;
-        void *context = NULL;
-        if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-            if (callback.leReadPhyResult) {
-                callback.leReadPhyResult(GAP_STATUS_FAILED, NULL, 0, 0, context);
+        GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+        void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+        int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+        for (int i = 0; i < n; ++i) {
+            if (callbacks[i].leReadPhyResult) {
+                callbacks[i].leReadPhyResult(GAP_STATUS_FAILED, NULL, 0, 0, contexts[i]);
             }
             GapLeConnUpdateCallbackRelease();
         }
@@ -1045,12 +1246,13 @@ void GapLeReadPhyComplete(const HciLeReadPhyReturnParam *param)
     BtAddr addr = {0};
     (void)memcpy_s(&addr, sizeof(BtAddr), &deviceInfo->addr, sizeof(BtAddr));
 
-    GapLeConnCallback callback;
-    void *context = NULL;
-    if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-        if (callback.leReadPhyResult) {
-            callback.leReadPhyResult(
-                param->status, &addr, param->txPhy, param->rxPhy, context);
+    GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+    void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+    int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+    for (int i = 0; i < n; ++i) {
+        if (callbacks[i].leReadPhyResult) {
+            callbacks[i].leReadPhyResult(
+                param->status, &addr, param->txPhy, param->rxPhy, contexts[i]);
         }
         GapLeConnUpdateCallbackRelease();
     }
@@ -1063,11 +1265,12 @@ void GapLeSetDefaultPhyComplete(const HciLeSetDefaultPhyReturnParam *param)
         return;
     }
 
-    GapLeConnCallback callback;
-    void *context = NULL;
-    if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-        if (callback.leSetDefaultPhyResult) {
-            callback.leSetDefaultPhyResult(param->status, context);
+    GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+    void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+    int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+    for (int i = 0; i < n; ++i) {
+        if (callbacks[i].leSetDefaultPhyResult) {
+            callbacks[i].leSetDefaultPhyResult(param->status, contexts[i]);
         }
         GapLeConnUpdateCallbackRelease();
     }
@@ -1082,11 +1285,12 @@ void GapLeSetPhyComplete(const HciLeSetPhyReturnParam *param)
 
     LOG_INFO("%{public}s: status:0x%02x", __FUNCTION__, param->status);
 
-    GapLeConnCallback callback;
-    void *context = NULL;
-    if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-        if (callback.leSetPhyResult) {
-            callback.leSetPhyResult(param->status, context);
+    GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+    void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+    int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+    for (int i = 0; i < n; ++i) {
+        if (callbacks[i].leSetPhyResult) {
+            callbacks[i].leSetPhyResult(param->status, contexts[i]);
         }
         GapLeConnUpdateCallbackRelease();
     }
@@ -1114,12 +1318,13 @@ void GapOnLePhyUpdateCompleteEvent(const HciLePhyUpdateCompleteEventParam *event
     BtAddr addr = {0};
     (void)memcpy_s(&addr, sizeof(BtAddr), &deviceInfo->addr, sizeof(BtAddr));
 
-    GapLeConnCallback callback;
-    void *context = NULL;
-    if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-        if (callback.lePhyUpdateComplete) {
-            callback.lePhyUpdateComplete(eventParam->status, &addr, eventParam->txPhy,
-                eventParam->rxPhy, context);
+    GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+    void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+    int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+    for (int i = 0; i < n; ++i) {
+        if (callbacks[i].lePhyUpdateComplete) {
+            callbacks[i].lePhyUpdateComplete(eventParam->status, &addr, eventParam->txPhy,
+                eventParam->rxPhy, contexts[i]);
         }
         GapLeConnUpdateCallbackRelease();
     }
@@ -1245,11 +1450,12 @@ void GapLeSetDataLengthComplete(const HciLeSetDataLengthReturnParam *param)
         connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByHandle, (void *)&param->connectionHandle);
     if (deviceInfo == NULL) {
         LOG_WARN("%{public}s: device not found, handle:0x%04x", __FUNCTION__, param->connectionHandle);
-        GapLeConnCallback callback;
-        void *context = NULL;
-        if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-            if (callback.leSetDataLengthResult) {
-                callback.leSetDataLengthResult(GAP_STATUS_FAILED, NULL, context);
+        GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+        void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+        int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+        for (int i = 0; i < n; ++i) {
+            if (callbacks[i].leSetDataLengthResult) {
+                callbacks[i].leSetDataLengthResult(GAP_STATUS_FAILED, NULL, contexts[i]);
             }
             GapLeConnUpdateCallbackRelease();
         }
@@ -1259,11 +1465,12 @@ void GapLeSetDataLengthComplete(const HciLeSetDataLengthReturnParam *param)
     BtAddr addr = {0};
     (void)memcpy_s(&addr, sizeof(BtAddr), &deviceInfo->addr, sizeof(BtAddr));
 
-    GapLeConnCallback callback;
-    void *context = NULL;
-    if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-        if (callback.leSetDataLengthResult) {
-            callback.leSetDataLengthResult(param->status, &addr, context);
+    GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+    void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+    int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+    for (int i = 0; i < n; ++i) {
+        if (callbacks[i].leSetDataLengthResult) {
+            callbacks[i].leSetDataLengthResult(param->status, &addr, contexts[i]);
         }
         GapLeConnUpdateCallbackRelease();
     }
@@ -1295,13 +1502,14 @@ void GapOnLeDataLengthChangeEvent(const HciLeDataLengthChangeEventParam *eventPa
              eventParam->connectionHandle, eventParam->maxTxOctets, eventParam->maxTxTime, eventParam->maxRxOctets,
              eventParam->maxRxTime);
 
-    GapLeConnCallback callback;
-    void *context = NULL;
-    if (GapLeConnUpdateCallbackGet(&callback, &context)) {
-        if (callback.leDataLengthChange) {
-            callback.leDataLengthChange(&addr, eventParam->maxTxOctets, eventParam->maxTxTime,
+    GapLeConnCallback callbacks[GAP_LE_CONN_CALLBACK_MAX];
+    void *contexts[GAP_LE_CONN_CALLBACK_MAX];
+    int n = GapLeConnUpdateCallbackGetAll(callbacks, contexts, GAP_LE_CONN_CALLBACK_MAX);
+    for (int i = 0; i < n; ++i) {
+        if (callbacks[i].leDataLengthChange) {
+            callbacks[i].leDataLengthChange(&addr, eventParam->maxTxOctets, eventParam->maxTxTime,
                 eventParam->maxRxOctets, eventParam->maxRxTime,
-                context);
+                contexts[i]);
         }
         GapLeConnUpdateCallbackRelease();
     }
@@ -1444,7 +1652,12 @@ int GapLeCallbackInit(void)
 
     // Clear callback state under the lifecycle lock so that concurrent
     // registration/lookup paths cannot observe partially initialized memory.
-    (void)memset_s(&g_leConnUpdateCallback, sizeof(g_leConnUpdateCallback), 0x00, sizeof(g_leConnUpdateCallback));
+    for (int i = 0; i < GAP_LE_CONN_CALLBACK_MAX; ++i) {
+        if (memset_s(&g_leConnUpdateSlots[i], sizeof(g_leConnUpdateSlots[i]), 0x00,
+                sizeof(g_leConnUpdateSlots[i])) != EOK) {
+            LOG_ERROR("%{public}s: clear conn update slot failed", __FUNCTION__);
+        }
+    }
     (void)memset_s(&g_leControllerCallback, sizeof(g_leControllerCallback), 0x00, sizeof(g_leControllerCallback));
     GapLeAdvCallbackInit();
 
@@ -1552,12 +1765,23 @@ int GapLeCallbackDeinit(void)
 
     if (connMutex != NULL) {
         bool refsDrained = GapLeWaitCallbackRefsDrain(&g_leConnUpdateCallbackRef, "conn update");
-        GapLeCallbackGroupTarget target = {
-            .callbackStruct = &g_leConnUpdateCallback.callback,
-            .callbackSize = sizeof(g_leConnUpdateCallback.callback),
-            .contextPtr = &g_leConnUpdateCallback.context,
-        };
-        GapLeClearCallbackGroup(connMutex, refsDrained, &target, "conn update");
+        MutexLock(connMutex);
+        // Clear every slot; inUse flag and context are wiped together with the
+        // callback struct so a slot that survives Deinit appears fresh on the
+        // next Init.
+        for (int i = 0; i < GAP_LE_CONN_CALLBACK_MAX; ++i) {
+            if (memset_s(&g_leConnUpdateSlots[i], sizeof(g_leConnUpdateSlots[i]), 0x00,
+                    sizeof(g_leConnUpdateSlots[i])) != EOK) {
+                LOG_ERROR("%{public}s: clear conn update slot failed", __FUNCTION__);
+            }
+        }
+        MutexUnlock(connMutex);
+        if (refsDrained) {
+            MutexDelete(connMutex);
+        } else {
+            LOG_ERROR("%{public}s: leaving conn update callback mutex allocated due to unreleased references",
+                __FUNCTION__);
+        }
     }
 
     if (controllerMutex != NULL) {
