@@ -380,17 +380,6 @@ static bool BtifVendorHwBtifIsA2dpShareSupported(const STACK::RawAddress &active
     return {};
 }
 
-static void BtifVendorSetBtFreezeApp(int uid, bool isFreeze)
-{
-    (void)uid;
-    (void)isFreeze;
-}
-
-static void BtifVendorClearBtFreezeApp(int uid)
-{
-    (void)uid;
-}
-
 static bool BtifVendorHwBtifIsA2dpShortTimeShareSupported(const STACK::RawAddress &activeAddress)
 {
     (void)activeAddress;
@@ -693,8 +682,6 @@ const bthwif_interface_t kVendorInterface = {
     BtifVendorSetBtPower,
     BtifVendorHwSetShareAudioStatus,
     BtifVendorHwBtifIsA2dpShareSupported,
-    BtifVendorSetBtFreezeApp,
-    BtifVendorClearBtFreezeApp,
     BtifVendorHwBtifIsA2dpShortTimeShareSupported,
     BtifVendorHwBtifIsShareAudioTwsDdmSupport,
     BtifVendorHwBtifTwsSetShareAudioState,
