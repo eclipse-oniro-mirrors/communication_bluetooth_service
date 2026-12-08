@@ -26,4 +26,16 @@
 
 BleAdvertiserInterface *BtifGetBleAdvertiserInstance();
 
+// The Controller silently drops an LE create while a link-layer job (an enabled
+// advertising set, the tail of a scan window) still holds it: the command is
+// answered as accepted and nothing is ever initiated. Take every enabled
+// advertising set down before an on-demand create; the desired state is kept
+// and restored on LE ACL disconnect, or after a fallback delay if the link
+// never comes up so the device does not stay non-discoverable.
+void BtifBleAdvertiserSuspendForConnect();
+void BtifBleAdvertiserResumeAdvertising();
+// The link came up: keep the suspended sets down while it is up and let the ACL
+// disconnect callback reinstate them.
+void BtifBleAdvertiserOnLeLinkUp();
+
 #endif // BTIF_PROFILES_BLE_BLE_H

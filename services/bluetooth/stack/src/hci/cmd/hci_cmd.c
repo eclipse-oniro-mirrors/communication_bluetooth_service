@@ -617,7 +617,9 @@ bool HciCmdOnCommandStatus(uint16_t opCode, uint8_t status)
         return false;
     }
 
-    LOG_INFO("HCI Command_Status opcode=0x%{public}04x status=0x%{public}02x gen=%{public}u elapsedMs=%{public}u pending=%{public}d",
+    LOG_INFO(
+        "HCI Command_Status opcode=0x%{public}04x status=0x%{public}02x gen=%{public}u "
+        "elapsedMs=%{public}u pending=%{public}d",
         opCode, status, cmdGeneration, (unsigned int)elapsedMs, pendingBefore - 1);
 
     HciSetNumberOfHciCmd(1);
@@ -645,7 +647,7 @@ bool HciCmdOnCommandStatus(uint16_t opCode, uint8_t status)
 // invoked with the original parameter block instead of dispatching - the same shape the timeout
 // path and HciCmdOnCommandStatus use, and the reason the block is taken off the command before the
 // removal below frees it.
-bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength)
+bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength, uint8_t status)
 {
     HciCmd *cmd = NULL;
     bool malformed = (returnParametersLength == 0);
@@ -703,8 +705,17 @@ bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength)
         return false;
     }
 
-    LOG_INFO("HCI Command_Complete opcode=0x%{public}04x gen=%{public}u elapsedMs=%{public}u pending=%{public}d malformed=%{public}d",
-        opCode, cmdGeneration, (unsigned int)elapsedMs, pendingBefore - 1, malformed ? 1 : 0);
+    if (malformed) {
+        LOG_INFO(
+            "HCI Command_Complete opcode=0x%{public}04x gen=%{public}u elapsedMs=%{public}u "
+            "pending=%{public}d malformed=1",
+            opCode, cmdGeneration, (unsigned int)elapsedMs, pendingBefore - 1);
+    } else {
+        LOG_INFO(
+            "HCI Command_Complete opcode=0x%{public}04x status=0x%{public}02x gen=%{public}u "
+            "elapsedMs=%{public}u pending=%{public}d",
+            opCode, status, cmdGeneration, (unsigned int)elapsedMs, pendingBefore - 1);
+    }
 
     HciSetNumberOfHciCmd(1);
     if (malformed) {

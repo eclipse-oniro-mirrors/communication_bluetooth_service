@@ -579,12 +579,21 @@ static void BtmConvertAddressForConnection(BtAddr *addr)
     }
 }
 
+// Own address type for the LE initiate commands. The RPA_OR_* forms (0x02/0x03)
+// ask the Controller to supply a resolvable private address, and a Controller
+// that cannot honour that (e.g. address resolution not enabled in it) answers
+// the create with Command Disallowed (0x0C). The service programs its generated
+// RPA through LE Set Random Address, so the plain Public/Random type addresses
+// the same value and is always accepted.
+static uint8_t BtmGetInitiatorOwnAddressType(void)
+{
+    return (BTM_GetOwnAddressType() == OWN_ADDRESS_TYPE_RANDOM) ? LOCAL_ADDR_TYPE_RANDOM
+                                                                : LOCAL_ADDR_TYPE_PUBLIC;
+}
+
 int BtmLeExtendedCreateConnection(uint8_t initiatorFilterPolicy)
 {
-    uint8_t ownAddressType = LOCAL_ADDR_TYPE_PUBLIC;
-    if (BTM_GetOwnAddressType() == OWN_ADDRESS_TYPE_RANDOM) {
-        ownAddressType = BTM_IsControllerSupportLlPrivacy() ? LOCAL_ADDR_TYPE_RPA_OR_RANDOM : LOCAL_ADDR_TYPE_RANDOM;
-    }
+    uint8_t ownAddressType = BtmGetInitiatorOwnAddressType();
 
     uint8_t countOfSets = 1;
     uint8_t initiatingPhys = LE_1M_PHY;
@@ -637,11 +646,7 @@ static int BtmStartAutoConnectionInternal()
     if (BTM_IsControllerSupportLeExtendedAdvertising()) {
         return BtmLeExtendedCreateConnection(INITIATOR_FILTER_USE_WHITE_LIST);
     } else {
-        uint8_t ownAddressType = LOCAL_ADDR_TYPE_PUBLIC;
-        if (BTM_GetOwnAddressType() == OWN_ADDRESS_TYPE_RANDOM) {
-            ownAddressType =
-                BTM_IsControllerSupportLlPrivacy() ? LOCAL_ADDR_TYPE_RPA_OR_RANDOM : LOCAL_ADDR_TYPE_RANDOM;
-        }
+        uint8_t ownAddressType = BtmGetInitiatorOwnAddressType();
 
         uint16_t leScanInterval = g_leScanInterval;
         uint16_t leScanWindow = g_leScanWindow;
@@ -807,10 +812,7 @@ int BTM_LeConnect(const BtAddr *addr)
 // operates on (see the sender comment in hci_cmd_le_controller_5_4.c).
 static int BtmLeExtendedCreateConnectionV2(const BtAddr *addr, uint8_t advertisingHandle, uint8_t subevent)
 {
-    uint8_t ownAddressType = LOCAL_ADDR_TYPE_PUBLIC;
-    if (BTM_GetOwnAddressType() == OWN_ADDRESS_TYPE_RANDOM) {
-        ownAddressType = BTM_IsControllerSupportLlPrivacy() ? LOCAL_ADDR_TYPE_RPA_OR_RANDOM : LOCAL_ADDR_TYPE_RANDOM;
-    }
+    uint8_t ownAddressType = BtmGetInitiatorOwnAddressType();
 
     uint8_t countOfSets = 1;
     uint8_t initiatingPhys = LE_1M_PHY;

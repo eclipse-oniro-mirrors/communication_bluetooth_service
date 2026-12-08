@@ -49,13 +49,14 @@ void HciEventOnCommandCompleteEvent(Packet *packet)
         return;
     }
     uint8_t returnParametersLength = BufferGetSize(payloadBuffer) - sizeof(HciCommandCompleteEventParam);
+    const void *returnParameters = (uint8_t *)param + sizeof(HciCommandCompleteEventParam);
+    // First byte of the body is the Command Status (ignored by the callee when the body is empty)
+    uint8_t status = (returnParametersLength > 0) ? ((const uint8_t *)returnParameters)[0] : 0;
     // false when the Complete is the late answer of a timed-out command (it must not complete a
     // newer command with the same opcode), matches no pending command, or has an empty body
-    if (!HciCmdOnCommandComplete(param->commandOpcode, returnParametersLength)) {
+    if (!HciCmdOnCommandComplete(param->commandOpcode, returnParametersLength, status)) {
         return;
     }
-
-    const void *returnParameters = (uint8_t *)param + sizeof(HciCommandCompleteEventParam);
 
     switch (GET_OGF(param->commandOpcode)) {
         case HCI_COMMAND_OGF_LINK_CONTROL:

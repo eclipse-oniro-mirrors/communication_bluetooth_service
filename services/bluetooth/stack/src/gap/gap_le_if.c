@@ -659,7 +659,8 @@ static void GapLeExAdvSetEnableTask(void *ctx)
 
 int GAPIF_LeExAdvSetEnable(uint8_t enable, uint8_t numberOfSet, const GapExAdvSet *advSet)
 {
-    LOG_INFO("%{public}s: enable:%hhu", __FUNCTION__, enable);
+    LOG_INFO("%{public}s: enable:%{public}u sets:%{public}u handle:%{public}u", __FUNCTION__, enable, numberOfSet,
+        (numberOfSet > 0 && advSet != NULL) ? advSet[0].advHandle : 0xFF);
     GapLeExAdvSetEnableInfo *ctx = MEM_MALLOC.alloc(sizeof(GapLeExAdvSetEnableInfo));
     if (ctx == NULL) {
         return BT_NO_MEMORY;
