@@ -785,7 +785,9 @@ static int BtmLeCreateConnection(const BtAddr *addr)
         if (action != NULL) {
             action->action = ACTION_ADD_TO_WHITE_LIST;
             action->addr = *addr;
-            QueueEnqueue(g_leWhiteListPendingActionQueue, action);
+            if (!QueueEnqueue(g_leWhiteListPendingActionQueue, action)) {
+                MEM_MALLOC.free(action);
+            }
         }
         MutexUnlock(g_autoConnectLock);
         return BtmStopAutoConnectionInternal();
@@ -2086,7 +2088,9 @@ int BTM_LeCancelConnect(const BtAddr *addr)
                 action->action = ACTION_REMOVE_FORM_WHITE_LIST;
                 action->addr = *addr;
                 BtmConvertAddressForConnection(&action->addr);
-                QueueEnqueue(g_leWhiteListPendingActionQueue, action);
+                if (!QueueEnqueue(g_leWhiteListPendingActionQueue, action)) {
+                    MEM_MALLOC.free(action);
+                }
             }
 
             BtmStopAutoConnection();

@@ -463,7 +463,9 @@ static void HciOnReceivedHciPacket(HdiPacketType type, const HdiPacket *btPacket
         hciPacket->packet = PacketMalloc(0, 0, btPacket->size);
         PacketPayloadWrite(hciPacket->packet, btPacket->data, 0, btPacket->size);
 
-        QueueEnqueue(g_hciRxQueue, hciPacket);
+        if (!QueueEnqueue(g_hciRxQueue, hciPacket)) {
+            HciFreePacket(hciPacket);
+        }
     }
 }
 

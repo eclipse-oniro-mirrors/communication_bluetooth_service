@@ -202,7 +202,9 @@ static void IsoRemoveCigTimeoutProcess(void *ctx)
 // through as the alarm parameter and resolved by number in the task (numeric-handle pattern).
 static void IsoRemoveCigTimeoutCallback(void *parameter)
 {
-    BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_ISO, IsoRemoveCigTimeoutProcess, parameter);
+    if (BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_ISO, IsoRemoveCigTimeoutProcess, parameter) != BT_SUCCESS) {
+        HILOGE("%{public}s: post IsoRemoveCigTimeoutProcess failed", __FUNCTION__);
+    }
 }
 
 int IsoLeRemoveCig(uint8_t cigId)
@@ -308,7 +310,9 @@ static void IsoAcceptCisTimeoutProcess(void *ctx)
 // is passed through as the alarm parameter (numeric-handle pattern).
 static void IsoAcceptCisTimeoutCallback(void *parameter)
 {
-    BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_ISO, IsoAcceptCisTimeoutProcess, parameter);
+    if (BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_ISO, IsoAcceptCisTimeoutProcess, parameter) != BT_SUCCESS) {
+        HILOGE("%{public}s: post IsoAcceptCisTimeoutProcess failed", __FUNCTION__);
+    }
 }
 
 int IsoLeAcceptCisRequest(uint16_t cisHandle)

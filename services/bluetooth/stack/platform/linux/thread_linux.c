@@ -202,7 +202,9 @@ void ThreadPostTask(Thread *thread, TaskFunc func, void *context)
     }
     task->func = func;
     task->context = context;
-    QueueEnqueue(thread->taskQueue, task);
+    if (!QueueEnqueue(thread->taskQueue, task)) {
+        free(task);
+    }
 }
 
 Reactor *ThreadGetReactor(const Thread *thread)

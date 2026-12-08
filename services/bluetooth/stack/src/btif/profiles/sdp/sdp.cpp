@@ -189,6 +189,83 @@ bt_status_t BtifSdpSdpSearch(RawAddress *bdAddr, const bluetooth::Uuid &uuid)
     return BT_STATUS_SUCCESS;
 }
 
+int AddOppFormats(uint32_t handle, const bluetooth_sdp_ops_record &ops)
+{
+    const uint8_t defaultFormats[] = {
+        0x08, 0x01,    // vCard 2.1
+        0x08, 0x02,    // vCard 3.0
+        0x08, 0x03,    // vCal 1.0
+        0x08, 0x04,    // iCal 2.0
+        0x08, 0xFF,    // any type of object
+    };
+    const uint8_t *list = ops.supported_formats_list;
+    uint16_t listLen = static_cast<uint16_t>(ops.supported_formats_list_len);
+    if (listLen == 0) {
+        list = defaultFormats;
+        listLen = sizeof(defaultFormats);
+    }
+    if (listLen > SDP_OPP_SUPPORTED_FORMATS_MAX_LENGTH) {
+        HILOGE("%{public}s: supported_formats_list_len %{public}u out of range", __FUNCTION__, listLen);
+        return BT_STATUS_PARM_INVALID;
+    }
+    return SDP_AddSequenceAttribute(handle, 0x0303, list, listLen);
+}
+
+bt_status_t AddProfileSpecificAttributes(uint32_t handle, const bluetooth_sdp_record *record)
+{
+    if (record == nullptr) {
+        HILOGE("AddProfileSpecificAttributes record is null");
+        return BT_STATUS_PARM_INVALID;
+    }
+    int ret = BT_SUCCESS;
+    switch (record->hdr.type) {
+        case SDP_TYPE_MAP_MAS: {
+            uint8_t masId = static_cast<uint8_t>(record->mas.mas_instance_id);
+            ret = SDP_AddAttribute(handle, 0x0315, SDP_TYPE_UINT_8, &masId, sizeof(masId));
+            if (ret != BT_SUCCESS) {
+                break;
+            }
+
+            uint8_t msgTypes = static_cast<uint8_t>(record->mas.supported_message_types);
+            ret = SDP_AddAttribute(handle, 0x0316, SDP_TYPE_UINT_8, &msgTypes, sizeof(msgTypes));
+            if (ret != BT_SUCCESS) {
+                break;
+            }
+
+            uint32_t features = record->mas.supported_features;
+            ret = SDP_AddAttribute(handle, 0x0317, SDP_TYPE_UINT_32, &features, sizeof(features));
+            break;
+        }
+        case SDP_TYPE_MAP_MNS: {
+            uint32_t features = record->mns.supported_features;
+            ret = SDP_AddAttribute(handle, 0x0317, SDP_TYPE_UINT_32, &features, sizeof(features));
+            break;
+        }
+        case SDP_TYPE_PBAP_PSE: {
+            uint8_t repos = static_cast<uint8_t>(record->pse.supported_repositories);
+            ret = SDP_AddAttribute(handle, 0x0314, SDP_TYPE_UINT_8, &repos, sizeof(repos));
+            if (ret != BT_SUCCESS) {
+                break;
+            }
+
+            uint32_t features = record->pse.supported_features;
+            ret = SDP_AddAttribute(handle, 0x0317, SDP_TYPE_UINT_32, &features, sizeof(features));
+            break;
+        }
+        case SDP_TYPE_OPP_SERVER: {
+            ret = AddOppFormats(handle, record->ops);
+            break;
+        }
+        default:
+            break;
+    }
+    if (ret != BT_SUCCESS) {
+        HILOGE("AddProfileSpecificAttributes failed ret=%{public}d type=%{public}d", ret, record->hdr.type);
+        return BT_STATUS_FAIL;
+    }
+    return BT_STATUS_SUCCESS;
+}
+
 bool ClassIdForType(bluetooth_sdp_types type, uint16_t &uuid16)
 {
     switch (type) {
@@ -277,28 +354,6 @@ int AddBrowseRoot(uint32_t handle)
     return SDP_AddBrowseGroupList(handle, &browse, 1);
 }
 
-int AddOppFormats(uint32_t handle, const bluetooth_sdp_ops_record &ops)
-{
-    const uint8_t defaultFormats[] = {
-        0x08, 0x01,    // vCard 2.1
-        0x08, 0x02,    // vCard 3.0
-        0x08, 0x03,    // vCal 1.0
-        0x08, 0x04,    // iCal 2.0
-        0x08, 0xFF,    // any type of object
-    };
-    const uint8_t *list = ops.supported_formats_list;
-    uint16_t listLen = static_cast<uint16_t>(ops.supported_formats_list_len);
-    if (listLen == 0) {
-        list = defaultFormats;
-        listLen = sizeof(defaultFormats);
-    }
-    if (listLen > SDP_OPP_SUPPORTED_FORMATS_MAX_LENGTH) {
-        HILOGE("%{public}s: supported_formats_list_len %{public}u out of range", __FUNCTION__, listLen);
-        return BT_STATUS_PARM_INVALID;
-    }
-    return SDP_AddSequenceAttribute(handle, 0x0303, list, listLen);
-}
-
 int AddProfileDescriptor(uint32_t handle, const bluetooth_sdp_record *record, int32_t profileVersion)
 {
     const bluetooth_sdp_hdr_overlay &hdr = record->hdr;
@@ -323,37 +378,6 @@ int AddProfileDescriptor(uint32_t handle, const bluetooth_sdp_record *record, in
     }
     profile.versionNumber = static_cast<uint16_t>(profileVersion);
     return SDP_AddBluetoothProfileDescriptorList(handle, &profile, 1);
-}
-
-int AddProfileSpecificAttributes(uint32_t handle, const bluetooth_sdp_record *record)
-{
-    switch (record->hdr.type) {
-        case SDP_TYPE_MAP_MAS: {
-            uint8_t masId = static_cast<uint8_t>(record->mas.mas_instance_id);
-            uint8_t msgTypes = static_cast<uint8_t>(record->mas.supported_message_types);
-            uint32_t features = record->mas.supported_features;
-            (void)SDP_AddAttribute(handle, 0x0315, SDP_TYPE_UINT_8, &masId, sizeof(masId));
-            (void)SDP_AddAttribute(handle, 0x0316, SDP_TYPE_UINT_8, &msgTypes, sizeof(msgTypes));
-            (void)SDP_AddAttribute(handle, 0x0317, SDP_TYPE_UINT_32, &features, sizeof(features));
-            return BT_SUCCESS;
-        }
-        case SDP_TYPE_MAP_MNS: {
-            uint32_t features = record->mns.supported_features;
-            (void)SDP_AddAttribute(handle, 0x0317, SDP_TYPE_UINT_32, &features, sizeof(features));
-            return BT_SUCCESS;
-        }
-        case SDP_TYPE_PBAP_PSE: {
-            uint8_t repos = static_cast<uint8_t>(record->pse.supported_repositories);
-            uint32_t features = record->pse.supported_features;
-            (void)SDP_AddAttribute(handle, 0x0314, SDP_TYPE_UINT_8, &repos, sizeof(repos));
-            (void)SDP_AddAttribute(handle, 0x0317, SDP_TYPE_UINT_32, &features, sizeof(features));
-            return BT_SUCCESS;
-        }
-        case SDP_TYPE_OPP_SERVER:
-            return AddOppFormats(handle, record->ops);
-        default:
-            return BT_SUCCESS;
-    }
 }
 
 bt_status_t RegisterRecord(uint32_t handle, int *recordHandle)

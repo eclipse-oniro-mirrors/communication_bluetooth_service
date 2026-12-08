@@ -235,7 +235,10 @@ int BTM_RunTaskInProcessingQueue(uint8_t queueId, void (*task)(void *context), v
     if (queue != NULL) {
         BtmTask *block = AllocTask(task, context);
         if (block != NULL) {
-            QueueEnqueue(queue->queue, block);
+            if (!QueueEnqueue(queue->queue, block)) {
+                FreeTask(block);
+                result = BT_OPERATION_FAILED;
+            }
         } else {
             result = BT_NO_MEMORY;
         }

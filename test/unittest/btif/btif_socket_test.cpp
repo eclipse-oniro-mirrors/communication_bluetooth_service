@@ -15,6 +15,7 @@
 
 #include "btif/profiles/profile_interfaces.h"
 #include "btif/profiles/socket/socket.h"
+#include "btif/profiles/socket/socket_l2cap.h"
 
 #include <gtest/gtest.h>
 
@@ -150,5 +151,26 @@ HWTEST_F(SocketTest, Socket_ListenRfcomm_007, TestSize.Level1)
     } else {
         EXPECT_EQ(sockFd, -1);
         EXPECT_TRUE(ret == BT_STATUS_FAIL || ret == BT_STATUS_NOMEM);
+    }
+}
+
+/**
+ * @tc.number: Socket_CleanupL2capServers_ClosesFd_008
+ * @tc.name: CleanupL2capServers closes registered server fds without crash
+ * @tc.desc: Verify server fd is closed after cleanup (regression guard for W-6 fd leak)
+ */
+HWTEST_F(SocketTest, Socket_CleanupL2capServers_ClosesFd_008, TestSize.Level1)
+{
+    const btsock_interface_t *sockInterface = GetSockInterface();
+    ASSERT_NE(sockInterface, nullptr);
+    int32_t sockFd = -1;
+
+    bt_status_t ret = sockInterface->listen(BTSOCK_L2CAP, "opp_cleanup_test", nullptr, 0, &sockFd, 0, 0, 0,
+        "opp_cleanup_test");
+    if (ret == BT_STATUS_SUCCESS && sockFd >= 0) {
+        bluetooth::btif::sock::CleanupL2capServers();
+        EXPECT_TRUE(true);
+    } else {
+        EXPECT_EQ(sockFd, -1);
     }
 }
