@@ -101,6 +101,92 @@ void FillProtocolInfo(const SdpService &service, bluetooth_sdp_record &record)
     }
 }
 
+constexpr uint16_t K_SDP_UUID_MAP_MAS = 0x1132;
+constexpr uint16_t K_SDP_UUID_MAP_MNS = 0x1133;
+constexpr uint16_t K_SDP_UUID_PBAP_PSE = 0x112F;
+constexpr uint16_t K_SDP_UUID_OPP_SERVER = 0x1105;
+constexpr uint16_t K_SDP_ATTRIBUTE_SUPPORTED_REPOSITORIES = 0x0314;
+constexpr uint32_t K_SDP_DEFAULT_SUPPORTED_REPOSITORIES = 0x01;
+
+bluetooth_sdp_types GetRecordTypeByUuid(const bluetooth::Uuid &uuid)
+{
+    if (uuid == bluetooth::Uuid::From16Bit(K_SDP_UUID_MAP_MAS)) {
+        return SDP_TYPE_MAP_MAS;
+    }
+    if (uuid == bluetooth::Uuid::From16Bit(K_SDP_UUID_MAP_MNS)) {
+        return SDP_TYPE_MAP_MNS;
+    }
+    if (uuid == bluetooth::Uuid::From16Bit(K_SDP_UUID_PBAP_PSE)) {
+        return SDP_TYPE_PBAP_PSE;
+    }
+    if (uuid == bluetooth::Uuid::From16Bit(K_SDP_UUID_OPP_SERVER)) {
+        return SDP_TYPE_OPP_SERVER;
+    }
+    return SDP_TYPE_RAW;
+}
+
+const SdpAttribute *FindUintAttribute(const SdpService &service, uint16_t attributeId)
+{
+    if (service.attribute == nullptr) {
+        return nullptr;
+    }
+    for (uint16_t index = 0; index < service.attributeNumber; index++) {
+        const SdpAttribute &attribute = service.attribute[index];
+        if (attribute.attributeId != attributeId || attribute.attributeValue == nullptr) {
+            continue;
+        }
+        if (attribute.type == SDP_TYPE_UINT_8 || attribute.type == SDP_TYPE_UINT_16 ||
+            attribute.type == SDP_TYPE_UINT_32) {
+            return &attribute;
+        }
+    }
+    return nullptr;
+}
+
+uint32_t ReadUintAttribute(const SdpAttribute &attribute)
+{
+    uint32_t value = 0;
+    switch (attribute.type) {
+        case SDP_TYPE_UINT_8:
+            if (attribute.attributeValueLength >= sizeof(uint8_t)) {
+                value = *static_cast<const uint8_t *>(attribute.attributeValue);
+            }
+            break;
+        case SDP_TYPE_UINT_16:
+            if (attribute.attributeValueLength >= sizeof(uint16_t)) {
+                uint16_t data = 0;
+                (void)memcpy_s(&data, sizeof(data), attribute.attributeValue, sizeof(data));
+                value = data;
+            }
+            break;
+        case SDP_TYPE_UINT_32:
+            if (attribute.attributeValueLength >= sizeof(uint32_t)) {
+                uint32_t data = 0;
+                (void)memcpy_s(&data, sizeof(data), attribute.attributeValue, sizeof(data));
+                value = data;
+            }
+            break;
+        default:
+            break;
+    }
+    return value;
+}
+
+void FillPbapPseInfo(const SdpService &service, bluetooth_sdp_record &record)
+{
+    uint32_t repositories = 0;
+    const SdpAttribute *attribute = FindUintAttribute(service, K_SDP_ATTRIBUTE_SUPPORTED_REPOSITORIES);
+    if (attribute != nullptr) {
+        repositories = ReadUintAttribute(*attribute);
+    }
+    if (repositories == 0 || repositories > 0xFF) {
+        HILOGW("%{public}s: peer record has no valid SupportedRepositories, use default 0x%{public}02x",
+            __FUNCTION__, K_SDP_DEFAULT_SUPPORTED_REPOSITORIES);
+        repositories = K_SDP_DEFAULT_SUPPORTED_REPOSITORIES;
+    }
+    record.pse.supported_repositories = repositories;
+}
+
 void OnSdpSearchAttribute(const BtAddr *addr, const SdpService *serviceArray, uint16_t serviceNum, void *context)
 {
     std::unique_ptr<SdpSearchContext> searchContext(static_cast<SdpSearchContext *>(context));
@@ -118,12 +204,15 @@ void OnSdpSearchAttribute(const BtAddr *addr, const SdpService *serviceArray, ui
         for (uint16_t index = 0; index < serviceNum; index++) {
             const SdpService &service = serviceArray[index];
             bluetooth_sdp_record &record = records[index];
-            record.hdr.type = SDP_TYPE_RAW;
+            record.hdr.type = GetRecordTypeByUuid(searchContext->uuid);
             record.hdr.uuid = searchContext->uuid;
             record.hdr.service_name = service.serviceName;
             record.hdr.service_name_length = service.serviceName == nullptr ?
                 0 : static_cast<uint32_t>(std::strlen(service.serviceName));
             FillProtocolInfo(service, record);
+            if (record.hdr.type == SDP_TYPE_PBAP_PSE) {
+                FillPbapPseInfo(service, record);
+            }
         }
     }
 
