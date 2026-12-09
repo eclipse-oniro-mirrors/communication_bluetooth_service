@@ -1194,6 +1194,18 @@ int BTSTACK_API BTM_RejectScoConnectionRequest(const BtmRejectScoConnectionReque
  */
 int BTSTACK_API BTM_DisconnectScoConnection(uint16_t connectionHandle, uint8_t reason);
 
+/**
+ * @brief Get the SCO connection handle for a connected SCO link to the given address.
+ *
+ * @param addr The remote device address.
+ * @param scoHandle Output parameter to receive the SCO handle.
+ *
+ * @return Returns <b>true</b> if a connected SCO/eSCO link exists for the address
+ * and the handle was written; returns <b>false</b> otherwise, including when
+ * the SCO module has not been initialized.
+ */
+bool BTSTACK_API BTM_GetConnectedScoHandle(const BtAddr *addr, uint16_t *scoHandle);
+
 #define CODEC_CVSD 0
 #define CODEC_MSBC_T1 1
 #define CODEC_MSBC_T2 2

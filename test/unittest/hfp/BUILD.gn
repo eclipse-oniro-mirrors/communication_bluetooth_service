@@ -16,6 +16,7 @@ import("//foundation/communication/bluetooth_service/bluetooth.gni")
 
 module_output_path = "bluetooth_service/bluetooth_service"
 SUBSYSTEM_DIR = "//foundation/communication"
+STACK_DIR = "$SUBSYSTEM_DIR/bluetooth_service/services/bluetooth/stack"
 
 ###############################################################################
 #1. intent(c++) get/set test without transport
@@ -35,65 +36,73 @@ config("module_private_config") {
   ]
 }
 
-ohos_unittest("btfw_hfp_ag_unit_test") {
-  module_out_path = module_output_path
-
-  sources = [ "hfp_ag_test.cpp" ]
-
-  configs = [ ":module_private_config" ]
-
-  deps = []
-
-  external_deps = [
-    "bluetooth:btframework",
-    "c_utils:utils",
-    "hilog:libhilog",
-    "ipc:ipc_core",
-    "resource_management:global_resmgr",
-    "googletest:gmock_main",
-    "googletest:gtest_main",
+config("hfp_stack_private_config") {
+  visibility = [ ":*" ]
+  include_dirs = [
+    "$STACK_DIR/src/btif/profiles/hfp/util",
+    "$STACK_DIR/src/btif/profiles/hfp/hfp_ag",
+    "$STACK_DIR/src/btif/profiles/hfp/hfp_hf",
+    "$STACK_DIR/include",
+    "$STACK_DIR/src",
+    "$STACK_DIR/platform",
+    "$STACK_DIR/platform/include",
+    "$STACK_DIR/../common",
+  ]
+  defines = [
+    "BTFW_LOG_TAG = \"bluetooth_test\"",
+    "BTFW_LOG_DOMAIN = 0xD000103",
   ]
 }
 
-ohos_unittest("btfw_hfp_hf_unit_test") {
+ohos_unittest("btfw_hfp_stack_unit_test") {
   module_out_path = module_output_path
 
-  sources = [ "hfp_hf_test.cpp" ]
+  sources = [
+    "hfp_ag_command_parser_test.cpp",
+    "hfp_hf_command_parser_test.cpp",
+    "hfp_fixed_queue_test.cpp",
+    "hfp_dispatcher_test.cpp",
+    "hfp_timer_test.cpp",
+    "hfp_ag_command_processor_test.cpp",
+    "hfp_hf_command_processor_test.cpp",
+    "hfp_addr_util_test.cpp",
+    "hfp_defines_test.cpp",
+    "hfp_ag_data_connection_test.cpp",
+    "hfp_hf_data_connection_test.cpp",
+    "hfp_ag_audio_connection_test.cpp",
+    "hfp_hf_audio_connection_test.cpp",
+    "hfp_ag_profile_test.cpp",
+    "hfp_hf_profile_test.cpp",
+    "hfp_ag_profile_event_sender_test.cpp",
+    "hfp_hf_profile_event_sender_test.cpp",
+    "hfp_ag_rfcomm_connection_test.cpp",
+    "hfp_hf_rfcomm_connection_test.cpp",
+    "hfp_ag_sdp_client_test.cpp",
+    "hfp_hf_sdp_client_test.cpp",
+    "hfp_ag_gap_test.cpp",
+    "hfp_hf_gap_test.cpp",
+    "hfp_log_util_test.cpp",
+    "hfp_ag_rfcomm_connection_server_test.cpp",
+    "hfp_hf_rfcomm_connection_server_test.cpp",
+    "hfp_ag_sdp_server_test.cpp",
+    "hfp_hf_sdp_server_test.cpp",
+    "hfp_ag_data_connection_server_test.cpp",
+    "hfp_hf_data_connection_server_test.cpp",
+  ]
 
-  configs = [ ":module_private_config" ]
+  configs = [
+    ":module_private_config",
+    ":hfp_stack_private_config",
+  ]
 
-  deps = []
+  deps = [ "$STACK_DIR:btstack" ]
 
   external_deps = [
-    "bluetooth:btframework",
-    "c_utils:utils",
-    "hilog:libhilog",
-    "ipc:ipc_core",
-    "resource_management:global_resmgr",
+    "bluetooth:btcommon",
+    "bounds_checking_function:libsec_shared",
     "googletest:gmock_main",
     "googletest:gtest_main",
-  ]
-}
-
-ohos_unittest("btfw_hf_call_unit_test") {
-  module_out_path = module_output_path
-
-  sources = [ "hf_call_test.cpp" ]
-
-  configs = [ ":module_private_config" ]
-
-  deps = [
-    "$SUBSYSTEM_DIR/bluetooth_service/services/bluetooth/server:bluetooth_server",
-  ]
-
-  external_deps = [
-    "bluetooth:btframework",
-    "c_utils:utils",
     "hilog:libhilog",
-    "ipc:ipc_core",
-    "resource_management:global_resmgr",
-    "googletest:gmock_main",
-    "googletest:gtest_main",
   ]
 }
 
@@ -104,14 +113,6 @@ group("unittest") {
   deps = []
 
   if (is_phone_product) {
-    deps += [ ":btfw_hf_call_unit_test" ]
-
-    if (bluetooth_service_hfp_ag_feature) {
-      deps += [ ":btfw_hfp_ag_unit_test" ]
-    }
-
-    if (bluetooth_service_hfp_hf_feature) {
-      deps += [ ":btfw_hfp_hf_unit_test" ]
-    }
+    deps += [ ":btfw_hfp_stack_unit_test" ]
   }
 }

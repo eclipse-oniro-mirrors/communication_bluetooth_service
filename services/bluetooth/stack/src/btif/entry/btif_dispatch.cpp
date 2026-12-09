@@ -75,6 +75,9 @@ const void *BtifGetProfileInterface(const char *profileId)
     if (strcmp(profileId, BT_PROFILE_HANDSFREE_ID) == 0) {
         return ProfileInterfaces::GetHfpAg();
     }
+    if (strcmp(profileId, BT_PROFILE_HANDSFREE_CLIENT_ID) == 0) {
+        return ProfileInterfaces::GetHfpHf();
+    }
     if (strcmp(profileId, BT_VENDOR_INTERFACE_ID) == 0) {
         return ProfileInterfaces::GetVendor();
     }

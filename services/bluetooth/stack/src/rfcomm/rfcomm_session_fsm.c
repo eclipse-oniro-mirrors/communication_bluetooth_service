@@ -496,6 +496,16 @@ int RfcommRecvDisc0(RfcommSessionInfo *session, const void *data)
                 // If there are channels to be connected, set RESTART of session's state.
                 session->sessionState = ST_SESSION_WAIT_RESTART;
                 RfcommResetAllChannelOnSession(session);
+            } else {
+                // No channel is left on the session, the multiplexer is closed by the
+                // peer and there is nothing to restart. The session has to be
+                // destroyed here, otherwise it stays in the session list in state
+                // ST_SESSION_CLOSING and a later connection to the same address
+                // reuses this dead multiplexer instead of opening a new one. The
+                // peer can still hold the DLC of the closed multiplexer open, the
+                // DLC open request of the next connection would be answered with DM.
+                (void)RfcommSendDisconnectReq(session->l2capId);
+                RfcommRemoveSession(session);
             }
             break;
         default:
