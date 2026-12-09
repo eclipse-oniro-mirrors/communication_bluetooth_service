@@ -151,6 +151,8 @@ static void SdpConnectWaitTime(void *parameter)
     }
 }
 
+static SdpConnectInfo *SdpFindConnectByCid(uint16_t lcid);
+
 static void SdpConnectTimeoutTask(void *context)
 {
     LOG_DEBUG("[%{public}s][%{public}d] start", __FUNCTION__, __LINE__);
@@ -158,13 +160,21 @@ static void SdpConnectTimeoutTask(void *context)
     SdpConnectInfo *ctx = context;
 
     if (!SdpGetEnableState()) {
+        MEM_MALLOC.free(ctx);
         return;
     }
 
-    if (ctx->flag) {
-        SdpRemoveAllRequestByAddress(&ctx->addr);
+    SdpConnectInfo *connect = SdpFindConnectByCid(ctx->lcid);
+    if (connect == NULL) {
+        MEM_MALLOC.free(ctx);
+        return;
     }
-    ListRemoveNode(g_connectList, ctx);
+
+    if (connect->flag) {
+        SdpRemoveAllRequestByAddress(&connect->addr);
+    }
+    L2CIF_DisconnectionReq(ctx->lcid, NULL);
+    ListRemoveNode(g_connectList, connect);
     MEM_MALLOC.free(ctx);
 
     LOG_DEBUG("[%{public}s][%{public}d] end", __FUNCTION__, __LINE__);
@@ -179,7 +189,11 @@ static void SdpConnectTimeout(void *parameter)
         return;
     }
     (void)memset_s(ctx, sizeof(SdpConnectInfo), 0x00, sizeof(SdpConnectInfo));
-    (void)memcpy_s(ctx, sizeof(SdpConnectInfo), parameter, sizeof(SdpConnectInfo));
+    if (memcpy_s(ctx, sizeof(SdpConnectInfo), parameter, sizeof(SdpConnectInfo)) != EOK) {
+        LOG_ERROR("SdpConnectTimeout memcpy_s failed");
+        MEM_MALLOC.free(ctx);
+        return;
+    }
 
     ret = BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_SDP, SdpConnectTimeoutTask, ctx);
     if (ret != BT_SUCCESS) {

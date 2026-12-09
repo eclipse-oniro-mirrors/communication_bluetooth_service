@@ -194,23 +194,21 @@ RawAddress ReverseAddress(const RawAddress &in)
 
 bool SendConnectSignal(int fd, const SockSlot &slot, int status, int acceptFd)
 {
-    sock_connect_signal_t cs {};
-    cs.size = static_cast<short>(sizeof(cs));
-    cs.bd_addr = ReverseAddress(slot.addr);
-    cs.channel = slot.channel;
-    cs.status = status;
-    cs.max_tx_packet_size = slot.txMtu;
-    cs.max_rx_packet_size = slot.rxMtu;
+    sock_connect_info_t info {};
+    info.status = (status == 0);
+    info.bd_addr = ReverseAddress(slot.addr);
+    info.max_tx_packet_size = slot.txMtu;
+    info.max_rx_packet_size = slot.rxMtu;
 
     if (acceptFd < 0) {
-        return WriteFully(fd, &cs, sizeof(cs));
+        return WriteFully(fd, &info, sizeof(info));
     }
 
     struct msghdr msg {};
     struct iovec iov {};
     char cmsgBuf[CMSG_SPACE(sizeof(int))] = {0};
-    iov.iov_base = &cs;
-    iov.iov_len = sizeof(cs);
+    iov.iov_base = &info;
+    iov.iov_len = sizeof(info);
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cmsgBuf;
@@ -227,7 +225,7 @@ bool SendConnectSignal(int fd, const SockSlot &slot, int status, int acceptFd)
         return false;
     }
     ssize_t n = sendmsg(fd, &msg, MSG_NOSIGNAL);
-    return n == static_cast<ssize_t>(sizeof(cs));
+    return n == static_cast<ssize_t>(sizeof(info));
 }
 
 bool UseShortConnectInfo(const bluetooth::Uuid &uuid)

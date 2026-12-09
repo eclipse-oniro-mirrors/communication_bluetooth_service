@@ -75,7 +75,9 @@ static void RfcommSessionTimeoutCallback(void *context)
         return;
     }
 
-    BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_RFCOMM, RfcommSessionTimeout, context);
+    if (BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_RFCOMM, RfcommSessionTimeout, context) != BT_SUCCESS) {
+        LOG_ERROR("%{public}s: post RfcommSessionTimeout failed", __func__);
+    }
 
     return;
 }

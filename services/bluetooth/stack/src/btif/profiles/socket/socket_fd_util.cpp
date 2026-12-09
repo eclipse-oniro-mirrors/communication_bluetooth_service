@@ -197,4 +197,16 @@ void BuildConnectSignal(sock_connect_signal_t *signal, const RawAddress &hciAddr
     signal->max_rx_packet_size = rxMtu;
 }
 
+void BuildConnectInfo(sock_connect_info_t *info, const RawAddress &hciAddr,
+    uint16_t txMtu, uint16_t rxMtu)
+{
+    if (info == nullptr) {
+        return;
+    }
+    info->status = true;
+    info->bd_addr = hciAddr;
+    info->max_tx_packet_size = txMtu;
+    info->max_rx_packet_size = rxMtu;
+}
+
 } // namespace btif_sock_util

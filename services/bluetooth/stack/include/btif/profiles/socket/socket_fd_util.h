@@ -40,6 +40,8 @@ void RawToBtAddr(const RawAddress &raw, BtAddr *addr);
 void BtAddrToRaw(const BtAddr *addr, RawAddress *raw);
 void BuildConnectSignal(sock_connect_signal_t *signal, const RawAddress &hciAddr, int channel,
     uint16_t txMtu, uint16_t rxMtu);
+void BuildConnectInfo(sock_connect_info_t *info, const RawAddress &hciAddr,
+    uint16_t txMtu, uint16_t rxMtu);
 
 } // namespace btif_sock_util
 

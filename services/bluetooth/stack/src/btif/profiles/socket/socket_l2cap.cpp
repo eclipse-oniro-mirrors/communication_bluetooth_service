@@ -881,25 +881,24 @@ void DeliverServerConnection(const std::shared_ptr<BtifSockConnection> &conn)
         AbortDeliverConnection(conn, appFd);
         return;
     }
-    sock_connect_signal_t signal = {};
+    sock_connect_info_t info = {};
     RawAddress appAddr {};
     L2capReverseAddress(conn->bdAddr_, &appAddr);
-    BuildConnectSignal(&signal, appAddr, static_cast<int>(conn->channelValue_), conn->sendMtu_,
-        conn->recvMtu_);
+    BuildConnectInfo(&info, appAddr, conn->sendMtu_, conn->recvMtu_);
     int ret = SendFdMsg(conn->server_->transportFd,
-        reinterpret_cast<const uint8_t *>(&signal), sizeof(signal), appFd);
+        reinterpret_cast<const uint8_t *>(&info), sizeof(info), appFd);
     (void)close(appFd);
     appFd = BTIF_SOCK_INVALID_FD;
-    if (ret < 0 || ret > static_cast<int>(sizeof(signal))) {
+    if (ret < 0 || ret > static_cast<int>(sizeof(info))) {
         LOG_ERROR("DeliverServerConnection SendFdMsg fail handle:%{public}u ret:%{public}d",
             conn->handle_, ret);
         AbortDeliverConnection(conn, BTIF_SOCK_INVALID_FD);
         return;
     }
-    if (ret < static_cast<int>(sizeof(signal))) {
-        const auto *data = reinterpret_cast<const uint8_t *>(&signal);
-        if (SendBytes(conn->server_->transportFd, data + ret, sizeof(signal) - static_cast<size_t>(ret)) < 0) {
-            LOG_ERROR("DeliverServerConnection send signal remainder fail handle:%{public}u", conn->handle_);
+    if (ret < static_cast<int>(sizeof(info))) {
+        const auto *data = reinterpret_cast<const uint8_t *>(&info);
+        if (SendBytes(conn->server_->transportFd, data + ret, sizeof(info) - static_cast<size_t>(ret)) < 0) {
+            LOG_ERROR("DeliverServerConnection send info remainder fail handle:%{public}u", conn->handle_);
             AbortDeliverConnection(conn, BTIF_SOCK_INVALID_FD);
             return;
         }
@@ -924,13 +923,12 @@ void SendClientConnectInfo(const std::shared_ptr<BtifSockConnection> &conn)
         conn->CloseFds();
         return;
     }
-    sock_connect_signal_t signal = {};
+    sock_connect_info_t info = {};
     RawAddress appAddr {};
     L2capReverseAddress(conn->bdAddr_, &appAddr);
-    BuildConnectSignal(&signal, appAddr, static_cast<int>(conn->channelValue_), conn->sendMtu_,
-        conn->recvMtu_);
-    if (SendBytes(conn->transportFd_, reinterpret_cast<const uint8_t *>(&signal), sizeof(signal)) < 0) {
-        LOG_ERROR("SendClientConnectInfo SendBytes signal fail handle:%{public}u", conn->handle_);
+    BuildConnectInfo(&info, appAddr, conn->sendMtu_, conn->recvMtu_);
+    if (SendBytes(conn->transportFd_, reinterpret_cast<const uint8_t *>(&info), sizeof(info)) < 0) {
+        LOG_ERROR("SendClientConnectInfo SendBytes info fail handle:%{public}u", conn->handle_);
         EraseL2capConnection(conn->handle_);
         EraseConnByPointer(conn.get());
         conn->Close();

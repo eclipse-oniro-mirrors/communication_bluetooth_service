@@ -49,9 +49,10 @@ void QueueDelete(Queue *queue, NodeDataFreeCb cb);
  *
  * @param queue Queue's pointer.
  * @param data Enqueue data.
+ * @return true if the data was successfully enqueued, false otherwise.
  * @since 6
  */
-void QueueEnqueue(Queue *queue, void *data);
+bool QueueEnqueue(Queue *queue, void *data);
 
 /**
  * @brief TryEnqueue data into NonblockQueue.

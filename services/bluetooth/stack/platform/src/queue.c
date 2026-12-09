@@ -89,7 +89,7 @@ void QueueDelete(Queue *queue, NodeDataFreeCb cb)
     free(queue);
 }
 
-void QueueEnqueue(Queue *queue, void *data)
+bool QueueEnqueue(Queue *queue, void *data)
 {
     ASSERT(queue);
     ASSERT(data);
@@ -99,15 +99,14 @@ void QueueEnqueue(Queue *queue, void *data)
     bool appended = ListAddLast(queue->list, data);
     MutexUnlock(queue->mutex);
     if (!appended) {
-        // ListAddLast failed (OOM): the data was NOT appended. Posting the dequeue
-        // semaphore would wake a consumer into a NULL dequeue (ASSERT in list.c) and
-        // desynchronize the semaphore counts from the list length, so the post is
-        // skipped. This void API cannot report the loss; callers that must react to it
-        // should use QueueTryEnqueue instead.
-        return;
+        // ListAddLast failed (OOM): the data was NOT appended. Restore the enqueue
+        // semaphore so the capacity count stays consistent, then report failure.
+        SemaphorePost(queue->enqueueSem);
+        return false;
     }
 
     SemaphorePost(queue->dequeueSem);
+    return true;
 }
 
 bool QueueTryEnqueue(Queue *queue, void *data)
@@ -124,8 +123,8 @@ bool QueueTryEnqueue(Queue *queue, void *data)
     MutexUnlock(queue->mutex);
     if (!appended) {
         // ListAddLast failed (OOM): the data was NOT appended and the dequeue side is
-        // not woken. Report the failure so the caller can release the data it owns
-        // (e.g. BTM_RunTaskInProcessingQueueNoBlock frees the task block on false).
+        // not woken. Restore the enqueue semaphore so the capacity count stays consistent.
+        SemaphorePost(queue->enqueueSem);
         return false;
     }
 

@@ -167,3 +167,30 @@ HWTEST_F(SdpTest, Sdp_ClassIdForType_006, TestSize.Level1)
     EXPECT_FALSE(bluetooth::btif::sdp::GetClassIdForType(
         static_cast<bluetooth_sdp_types>(0xFF), uuid16));
 }
+
+/**
+ * @tc.number: Sdp_CreateRecord_NullParam_007
+ * @tc.name: CreateSdpRecord with both null parameters returns BT_STATUS_PARM_INVALID
+ * @tc.desc: Verify BtifSdpCreateSdpRecord rejects null record and null handle pointer
+ */
+HWTEST_F(SdpTest, Sdp_CreateRecord_NullParam_007, TestSize.Level1)
+{
+    const btsdp_interface_t *sdpInterface = GetSdpInterface();
+    ASSERT_NE(sdpInterface, nullptr);
+
+    EXPECT_EQ(sdpInterface->create_sdp_record(nullptr, nullptr), BT_STATUS_PARM_INVALID);
+}
+
+/**
+ * @tc.number: Sdp_RemoveRecord_InvalidHandle_008
+ * @tc.name: RemoveSdpRecord with negative and invalid handles returns error
+ * @tc.desc: Verify BtifSdpRemoveSdpRecord rejects invalid handle values
+ */
+HWTEST_F(SdpTest, Sdp_RemoveRecord_InvalidHandle_008, TestSize.Level1)
+{
+    const btsdp_interface_t *sdpInterface = GetSdpInterface();
+    ASSERT_NE(sdpInterface, nullptr);
+
+    EXPECT_NE(sdpInterface->remove_sdp_record(-1), BT_STATUS_SUCCESS);
+    EXPECT_NE(sdpInterface->remove_sdp_record(INT32_MAX), BT_STATUS_SUCCESS);
+}

@@ -189,7 +189,9 @@ static void RfcommChannelTimeoutCallback(void *context)
         return;
     }
 
-    BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_RFCOMM, RfcommChannelTimeout, context);
+    if (BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_RFCOMM, RfcommChannelTimeout, context) != BT_SUCCESS) {
+        LOG_ERROR("%{public}s: post RfcommChannelTimeout failed", __func__);
+    }
 
     return;
 }
