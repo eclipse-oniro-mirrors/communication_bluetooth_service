@@ -38,6 +38,85 @@ typedef struct {
     uint16_t length;
 } BufferInfo;
 
+/* Length-field width indexed by (type & 0x07). The value comes from the peer, so the
+ * remaining bytes must be checked before SdpGetLengthFromType() reads it. */
+static const uint8_t SDP_LENGTH_FIELD_SIZE[] = { 1, 2, 4, 8, 16, 1, 2, 4 };
+
+/* Bytes the descriptor body occupies. Fixed sizes (0..4) store the width in the size
+ * bits, so pos equals length; variable sizes (5..7) prepend a length field of pos bytes. */
+static uint32_t SdpDeBodySize(uint8_t type, uint16_t pos, uint32_t length)
+{
+    return ((type & 0x07) >= (uint8_t)DE_SIZE_VAR_8) ? ((uint32_t)pos + length) : length;
+}
+
+/* Check that the descriptor head at offset (type byte + optional length field) and its body
+ * are inside the buffer; the head width is peer controlled, so it must be validated before
+ * any read. The caller keeps parsing the bytes itself, this only bounds them. */
+static int SdpCheckDeHead(const BufferInfo *bufferInfo, uint16_t offset, uint8_t *type, uint32_t *length)
+{
+    if (offset >= bufferInfo->length) {
+        LOG_ERROR("[%{public}s][%{public}d] Truncated descriptor.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    uint8_t tmpType = bufferInfo->buffer[offset];
+    if ((bufferInfo->length - offset - 1) < SDP_LENGTH_FIELD_SIZE[tmpType & 0x07]) {
+        LOG_ERROR("[%{public}s][%{public}d] Truncated length field.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    uint32_t tmpLength = 0;
+    uint16_t pos = SdpGetLengthFromType(bufferInfo->buffer + offset + 1, tmpType, &tmpLength);
+    if (((uint32_t)offset + 1 + SdpDeBodySize(tmpType, pos, tmpLength)) > bufferInfo->length) {
+        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    *type = tmpType;
+    *length = tmpLength;
+    return BT_SUCCESS;
+}
+
+/* Consume one descriptor head at *offset: SdpCheckDeHead() bounds it, then the type byte and
+ * the peer controlled length field are skipped, leaving *offset on the first body byte. */
+static int SdpReadDeHead(BufferInfo *bufferInfo, int32_t *offset, uint8_t *type, uint32_t *length, uint16_t *pos)
+{
+    if (SdpCheckDeHead(bufferInfo, (uint16_t)*offset, type, length) != BT_SUCCESS) {
+        return BT_BAD_PARAM;
+    }
+    (*offset)++;
+    *pos = SdpGetLengthFromType(bufferInfo->buffer + *offset, *type, length);
+    return BT_SUCCESS;
+}
+
+/* Read one UINT/16 descriptor and hand its value back in host order. */
+static int SdpReadDeUint16(BufferInfo *bufferInfo, int32_t *offset, uint16_t *value)
+{
+    uint32_t length = 0;
+    uint8_t type = 0;
+    uint16_t pos = 0;
+
+    if (SdpReadDeHead(bufferInfo, offset, &type, &length, &pos) != BT_SUCCESS) {
+        return BT_BAD_PARAM;
+    }
+    if (((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_UINT) || ((type & 0x07) != DE_SIZE_16)) {
+        LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
+        return BT_BAD_PARAM;
+    }
+    *value = BE2H_16(*(uint16_t *)(bufferInfo->buffer + *offset));
+    *offset += SDP_UINT16_LENGTH;
+    return BT_SUCCESS;
+}
+
+/* Allocate a cleared array for one of the parsed lists. */
+static void *SdpAllocZeroed(size_t elementSize, uint32_t count)
+{
+    size_t size = elementSize * count;
+    void *data = MEM_MALLOC.alloc(size);
+    if (data == NULL) {
+        return NULL;
+    }
+    (void)memset_s(data, size, 0, size);
+    return data;
+}
+
 static void SdpCallbackError(const BtAddr *address, uint16_t transactionId);
 static void SdpParseErrorResponse(
     const BtAddr *addr, uint16_t transactionId, uint16_t parameterLength, const Packet *packet);
@@ -380,32 +459,48 @@ static uint16_t SdpParseHandleArray(uint8_t *buffer, uint16_t totalServiceRecord
     return handleNum;
 }
 
+/* Reuse the assembly buffer kept on the request across fragments, or take a reference
+ * on the fragment when the response is complete in one piece. */
+static Packet *SdpRefServiceHandlePacket(SdpClientRequest *request, Packet *data)
+{
+    if (request->assemblePacket != NULL) {
+        PacketAssemble(request->assemblePacket, data);
+        return request->assemblePacket;
+    }
+    return PacketRefMalloc(data);
+}
+
+/* Release the buffer, the packet reference and the assembly slot kept on the request. */
+static void SdpPacketAndBufferFree(uint8_t *buffer, Packet *packet, SdpClientRequest *request)
+{
+    if (buffer != NULL) {
+        MEM_MALLOC.free(buffer);
+    }
+    if (packet != NULL) {
+        PacketFree(packet);
+    }
+    if ((request != NULL) && (request->assemblePacket != NULL)) {
+        request->assemblePacket = NULL;
+    }
+}
+
 static uint16_t SdpParseServiceRecordHandleList(
     const BtAddr *addr, uint16_t transactionId, uint16_t totalServiceRecordCount, Packet *data, uint32_t *handleArray)
 {
     SdpClientRequest *request = NULL;
-
     Packet *packet = NULL;
     uint8_t *buffer = NULL;
-    uint16_t length;
 
     request = SdpFindRequestByTransactionId(transactionId);
     if (request == NULL) {
         LOG_ERROR("point to NULL");
         return 0;
     }
-    if (request->assemblePacket != NULL) {
-        packet = request->assemblePacket;
-        PacketAssemble(packet, data);
-    } else {
-        packet = PacketRefMalloc(data);
-    }
+    packet = SdpRefServiceHandlePacket(request, data);
 
-    length = PacketSize(packet);
+    uint16_t length = PacketSize(packet);
     if (length != totalServiceRecordCount * SDP_SERVICE_RECORD_HANDLE_BYTE) {
-        PacketFree(packet);
-        packet = NULL;
-        request->assemblePacket = NULL;
+        SdpPacketAndBufferFree(NULL, packet, request);
         return 0;
     }
 
@@ -415,7 +510,6 @@ static uint16_t SdpParseServiceRecordHandleList(
         if (request->assemblePacket == NULL) {
             PacketFree(packet);
         }
-        packet = NULL;
         request->assemblePacket = NULL;
         return 0;
     }
@@ -423,32 +517,17 @@ static uint16_t SdpParseServiceRecordHandleList(
     PacketRead(packet, buffer, 0, length);
 
     uint16_t handleNum = SdpParseHandleArray(buffer, totalServiceRecordCount, handleArray);
+    SdpPacketAndBufferFree(buffer, packet, request);
     if (handleNum == 0) {
-        MEM_MALLOC.free(buffer);
-        buffer = NULL;
-        PacketFree(packet);
-        packet = NULL;
-        request->assemblePacket = NULL;
         LOG_ERROR("[%{public}s][%{public}d] handleNum = 0", __FUNCTION__, __LINE__);
         return 0;
     }
-
-    MEM_MALLOC.free(buffer);
-    buffer = NULL;
-    PacketFree(packet);
-    packet = NULL;
-    request->assemblePacket = NULL;
-
     return handleNum;
 }
 
-static int SdpParseSingleAttributeList(BufferInfo *bufferInfo, SdpService *service)
+/* Allocate and clear the two attribute arrays of one service record. */
+static int SdpInitServiceAttributeArrays(SdpService *service)
 {
-    uint32_t attributeLength = 0;
-    uint8_t type;
-    uint16_t offset = 0;
-    int pos;
-
     service->attributeNumber = 0;
     service->attribute = MEM_MALLOC.alloc(sizeof(SdpAttribute) * SDP_ATTRIBUTE_COUNT);
     if (service->attribute == NULL) {
@@ -469,28 +548,60 @@ static int SdpParseSingleAttributeList(BufferInfo *bufferInfo, SdpService *servi
         sizeof(SdpSequenceAttribute) * SDP_SEQUENCE_ATTRIBUTE_COUNT,
         0,
         sizeof(SdpSequenceAttribute) * SDP_SEQUENCE_ATTRIBUTE_COUNT);
+    return BT_SUCCESS;
+}
 
-    /// Descriptor type
-    type = bufferInfo->buffer[offset];
-    offset++;
-    /// Descriptor size
+/* Validate the attribute-list descriptor head and return the first attribute offset.
+ * The head is a type byte plus a peer-controlled length field, so every read is bound. */
+static int SdpParseListHead(BufferInfo *bufferInfo, uint8_t **bufferEnd)
+{
+    uint32_t attributeLength = 0;
+
+    if (bufferInfo->length < 1) {
+        LOG_ERROR("[%{public}s][%{public}d] Empty attribute list.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    /// Descriptor type and size
+    uint8_t type = bufferInfo->buffer[0];
     if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
         LOG_ERROR(
             "[%{public}s][%{public}d] There is wrong type [0x%02x] with attribute list.", __FUNCTION__, __LINE__, type);
         return BT_BAD_PARAM;
     }
     /// Sequence length
-    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &attributeLength);
-    if (bufferInfo->length < attributeLength) {
+    /* The width is peer controlled: reject before the read runs past the buffer. */
+    if (bufferInfo->length - 1 < SDP_LENGTH_FIELD_SIZE[type & 0x07]) {
+        LOG_ERROR("[%{public}s][%{public}d] Truncated length field.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    int pos = SdpGetLengthFromType(bufferInfo->buffer + 1, type, &attributeLength);
+    uint32_t headLength = 1 + (uint32_t)pos;
+    /* Guard must cover the whole descriptor head (type + length field), not just attributeLength.
+     * Subtract instead of adding: attributeLength is peer controlled and may wrap around. */
+    if (headLength > bufferInfo->length || attributeLength > bufferInfo->length - headLength) {
         LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
         return BT_BAD_PARAM;
     }
-    offset += pos;
-    uint8_t *bufferEnd = bufferInfo->buffer + attributeLength;
+    /* attributeLength covers the sequence content only: the caller advances by this head. */
+    *bufferEnd = bufferInfo->buffer + headLength + attributeLength;
+    return (int)headLength;
+}
+
+static int SdpParseSingleAttributeList(BufferInfo *bufferInfo, SdpService *service)
+{
+    uint8_t *bufferEnd = NULL;
+    int ret = SdpInitServiceAttributeArrays(service);
+    if (ret != BT_SUCCESS) {
+        return ret;
+    }
+    int offset = SdpParseListHead(bufferInfo, &bufferEnd);
+    if (offset <= 0) {
+        return BT_BAD_PARAM;
+    }
 
     while (bufferInfo->buffer + offset < bufferEnd) {
         /// AttributeID
-        type = bufferInfo->buffer[offset];
+        uint8_t type = bufferInfo->buffer[offset];
         /// Data Element: Unsigned Integer 2 bytes (0x09)
         if (((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_UINT) || ((type & 0x07) != DE_SIZE_16)) {
             LOG_ERROR(
@@ -498,20 +609,31 @@ static int SdpParseSingleAttributeList(BufferInfo *bufferInfo, SdpService *servi
             return BT_BAD_PARAM;
         }
         offset++;
+        /* AttributeID needs 2 bytes: reject rather than read past the record end. */
+        if (bufferInfo->buffer + offset + SDP_UINT16_LENGTH > bufferEnd) {
+            LOG_ERROR("[%{public}s][%{public}d] Truncated attribute ID.", __FUNCTION__, __LINE__);
+            return BT_BAD_PARAM;
+        }
         uint16_t attributeId = BE2H_16(*(uint16_t *)(bufferInfo->buffer + offset));
         offset += SDP_UINT16_LENGTH;
         /// Attribute value
+        /* Bound by the record end: length - offset would wrap once offset runs past it. */
         BufferInfo parseBufferInfo = {
             .buffer = bufferInfo->buffer + offset,
-            .length = bufferInfo->length
+            .length = (uint16_t)(bufferEnd - (bufferInfo->buffer + offset))
         };
-        pos = SdpParseAttributeValue(&parseBufferInfo, attributeId, service);
+        int pos = SdpParseAttributeValue(&parseBufferInfo, attributeId, service);
         if (pos <= 0) {
             return BT_BAD_PARAM;
         }
         offset += pos;
     }
 
+    /* A malformed record can advance offset past its own end; callers use it to advance. */
+    if (offset > bufferInfo->length) {
+        LOG_ERROR("[%{public}s][%{public}d] Offset out of range.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
     return offset;
 }
 
@@ -556,19 +678,63 @@ static int SdpParseAttributeList(const BtAddr *addr, uint16_t transactionId, Pac
     return result;
 }
 
-static void SdpPacketAndBufferFree(uint8_t *buffer, Packet *packet, SdpClientRequest *request)
+/* Take a reference on the response, or append the fragment to the assembly buffer kept on
+ * the request; packetOwned marks a reference this call has to release. */
+static Packet *SdpRefAttributeListPacket(SdpClientRequest *request, Packet *data, bool *packetOwned)
 {
-    if (buffer != NULL) {
-        MEM_MALLOC.free(buffer);
-        buffer = NULL;
-    }
-    if (packet != NULL) {
-        PacketFree(packet);
-        packet = NULL;
-    }
     if ((request != NULL) && (request->assemblePacket != NULL)) {
-        request->assemblePacket = NULL;
+        PacketAssemble(request->assemblePacket, data);
+        return request->assemblePacket;
     }
+    Packet *packet = PacketRefMalloc(data);
+    if (packet != NULL) {
+        *packetOwned = true;
+    }
+    return packet;
+}
+
+/* Copy the payload into a zeroed buffer the parsers walk with explicit bounds. */
+static uint8_t *SdpCopyPacketToBuffer(const Packet *packet, uint32_t totalLength)
+{
+    uint8_t *buffer = (uint8_t *)MEM_MALLOC.alloc(totalLength);
+    if (buffer == NULL) {
+        LOG_ERROR("buffer is NULL");
+        return NULL;
+    }
+    (void)memset_s(buffer, totalLength, 0, totalLength);
+    PacketRead(packet, buffer, 0, totalLength);
+    return buffer;
+}
+
+/* Validate the attribute-lists sequence head: descriptor type, the peer controlled length
+ * field, and the declared length against the bytes actually received. */
+static int SdpParseAttributeListSequenceHead(
+    const uint8_t *buffer, uint32_t totalLength, uint32_t *offset, uint32_t *length)
+{
+    if (totalLength < 1) {
+        LOG_ERROR("[%{public}s][%{public}d] Empty attribute lists.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    uint8_t type = buffer[*offset];
+    (*offset)++;
+    if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
+        LOG_ERROR("[%{public}s][%{public}d] There is wrong type [0x%02x] with attribute lists.",
+            __FUNCTION__, __LINE__, type);
+        return BT_BAD_PARAM;
+    }
+    /* The width is peer controlled: reject before the read runs past the buffer. */
+    if ((totalLength - *offset) < SDP_LENGTH_FIELD_SIZE[type & 0x07]) {
+        LOG_ERROR("[%{public}s][%{public}d] Truncated length field.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    int pos = SdpGetLengthFromType(buffer + *offset, type, length);
+    *offset += pos;
+    if (*length != (totalLength - *offset)) {
+        LOG_ERROR("[%{public}s][%{public}d] total[%{public}d] current[%{public}d] offset[%{public}d]",
+            __FUNCTION__, __LINE__, totalLength, *length, *offset);
+        return BT_BAD_PARAM;
+    }
+    return BT_SUCCESS;
 }
 
 static uint16_t SdpParseAttributeListArray(
@@ -578,52 +744,23 @@ static uint16_t SdpParseAttributeListArray(
     Packet *packet = NULL;
     uint32_t totalLength;
     uint32_t length = 0;
-    uint16_t offset = 0;
+    uint32_t offset = 0;
     BufferInfo bufferInfo;
     // Release self-built packet=PacketRefMalloc(data) flag
     bool packetOwned = false;
 
     SdpClientRequest *request = SdpFindRequestByTransactionId(transactionId);
-    if ((request != NULL) && (request->assemblePacket != NULL)) {
-        packet = request->assemblePacket;
-        PacketAssemble(packet, data);
-    } else {
-        packet = PacketRefMalloc(data);
-        if (packet != NULL) {
-            packetOwned = true;
-        }
-    }
+    packet = SdpRefAttributeListPacket(request, data, &packetOwned);
 
     totalLength = PacketSize(packet);
-    uint8_t *buffer = MEM_MALLOC.alloc(totalLength);
+    uint8_t *buffer = SdpCopyPacketToBuffer(packet, totalLength);
     if (buffer == NULL) {
-        LOG_ERROR("buffer is NULL");
         if (packetOwned && packet != NULL) {
             PacketFree(packet);
-            packet = NULL;
         }
         return 0;
     }
-    (void)memset_s(buffer, totalLength, 0, totalLength);
-    PacketRead(packet, buffer, 0, totalLength);
-
-    /// Descriptor type
-    uint8_t type = buffer[offset];
-    offset++;
-    /// Descriptor size
-    if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
-        LOG_ERROR("[%{public}s][%{public}d] There is wrong type [0x%02x] with attribute lists.",
-            __FUNCTION__, __LINE__, type);
-        SdpPacketAndBufferFree(buffer, packet, request);
-        return 0;
-    }
-    /// Sequence length
-    int pos = SdpGetLengthFromType(buffer + offset, type, &length);
-    offset += pos;
-
-    if (length != (totalLength - offset)) {
-        LOG_ERROR("[%{public}s][%{public}d] total[%{public}d] current[%{public}d] offset[%{public}d]",
-            __FUNCTION__, __LINE__, totalLength, length, offset);
+    if (SdpParseAttributeListSequenceHead(buffer, totalLength, &offset, &length) != BT_SUCCESS) {
         SdpPacketAndBufferFree(buffer, packet, request);
         return 0;
     }
@@ -634,14 +771,15 @@ static uint16_t SdpParseAttributeListArray(
             break;
         }
         bufferInfo.buffer = buffer + offset;
-        bufferInfo.length = totalLength;
-        pos = SdpParseSingleAttributeList(&bufferInfo, &serviceArray[serviceNum]);
+        /* Record-relative remaining bytes: totalLength would overestimate the bound by offset. */
+        bufferInfo.length = (uint16_t)(totalLength - offset);
+        int pos = SdpParseSingleAttributeList(&bufferInfo, &serviceArray[serviceNum]);
         if (pos <= 0) {
             SdpFreeServiceArray(serviceArray, serviceNum + 1);
             SdpPacketAndBufferFree(buffer, packet, request);
             return 0;
         }
-        offset += pos;
+        offset += (uint32_t)pos;
         serviceNum++;
     }
     SdpPacketAndBufferFree(buffer, packet, request);
@@ -865,13 +1003,12 @@ static int SdpGetValue(BufferInfo *bufferInfo, uint32_t *value)
     uint16_t offset = 0;
     uint16_t pos;
 
-    uint8_t type = bufferInfo->buffer[offset];
-    offset++;
-    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
-    if (bufferInfo->length < length) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    uint8_t type = 0;
+    if (SdpCheckDeHead(bufferInfo, offset, &type, &length) != BT_SUCCESS) {
         return BT_BAD_PARAM;
     }
+    offset++;
+    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
     if (((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_UINT) || (length != SDP_UINT32_LENGTH)) {
         LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
         return BT_BAD_PARAM;
@@ -887,17 +1024,17 @@ static int SdpGetALLValue(BufferInfo *bufferInfo, uint32_t *data, SdpDataType *d
 {
     uint32_t length = 0;
     uint16_t offset = 0;
+    uint16_t pos = 0;
     SdpDataType valueType = 0;
     uint32_t value = 0;
 
     /// Descriptor type
-    uint8_t type = bufferInfo->buffer[offset];
-    offset++;
-    SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
-    if (bufferInfo->length < length) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    uint8_t type = 0;
+    if (SdpCheckDeHead(bufferInfo, offset, &type, &length) != BT_SUCCESS) {
         return BT_BAD_PARAM;
     }
+    offset++;
+    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
     if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_UINT) {
         LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
         return BT_BAD_PARAM;
@@ -933,13 +1070,12 @@ static int SdpGetString(BufferInfo *bufferInfo, char *name, SdpDescriptorType na
     uint16_t offset = 0;
     uint16_t pos;
 
-    uint8_t type = bufferInfo->buffer[offset];
-    offset++;
-    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
-    if (bufferInfo->length < length) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    uint8_t type = 0;
+    if (SdpCheckDeHead(bufferInfo, offset, &type, &length) != BT_SUCCESS) {
         return BT_BAD_PARAM;
     }
+    offset++;
+    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
     if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != nameType) {
         LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
         return BT_BAD_PARAM;
@@ -979,13 +1115,11 @@ static uint16_t SdpGetServiceClassIdList(BufferInfo *bufferInfo, SdpService *ser
     }
     (void)memset_s(service->classId, sizeof(BtUuid) * SDP_MAX_UUID_COUNT, 0, sizeof(BtUuid) * SDP_MAX_UUID_COUNT);
 
-    type = bufferInfo->buffer[offset];
-    offset++;
-    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
-    if (bufferInfo->length < length) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    if (SdpCheckDeHead(bufferInfo, offset, &type, &length) != BT_SUCCESS) {
         return 0;
     }
+    offset++;
+    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
     offset += pos;
     pos = offset;
 
@@ -994,7 +1128,12 @@ static uint16_t SdpGetServiceClassIdList(BufferInfo *bufferInfo, SdpService *ser
             offset = length + pos;
             break;
         }
-        pos = SdpGetUuid(bufferInfo->buffer + offset, &service->classId[classIdNumber]);
+        pos = SdpGetUuid(bufferInfo->buffer + offset,
+            (uint16_t)(bufferInfo->length - offset), &service->classId[classIdNumber]);
+        if (pos == 0) {
+            LOG_ERROR("[%{public}s][%{public}d] Truncated class id.", __FUNCTION__, __LINE__);
+            return 0;
+        }
         i += pos;
         offset += pos;
         classIdNumber++;
@@ -1009,9 +1148,9 @@ static int SdpGetServiceRecordState(BufferInfo *bufferInfo, SdpService *service)
     return SdpGetValue(bufferInfo, &service->state);
 }
 
-static int SdpGetServiceId(uint8_t *buffer, SdpService *service)
+static int SdpGetServiceId(uint8_t *buffer, uint16_t remainLength, SdpService *service)
 {
-    return SdpGetUuid(buffer, &service->serviceId);
+    return SdpGetUuid(buffer, remainLength, &service->serviceId);
 }
 
 static int SdpGetCommonProtocolDescriptorEachList(SdpProtocolDescriptor *descriptor, uint16_t descriptorNumber,
@@ -1029,10 +1168,16 @@ static int SdpGetCommonProtocolDescriptorEachList(SdpProtocolDescriptor *descrip
             currentLength = 0;
             break;
         }
+        /* Needs a type byte plus a 1-byte length. */
+        if ((uint32_t)offset + 1 >= bufferInfo->length) {
+            LOG_ERROR("[%{public}s][%{public}d] Truncated parameter list.", __FUNCTION__, __LINE__);
+            return BT_BAD_PARAM;
+        }
         if (bufferInfo->buffer[offset] == 0x35) {
             uint8_t type = 0x35;
-            SdpGetLengthFromType(bufferInfo->buffer + offset + 1, type, &length);
-            if (bufferInfo->length < length) {
+            pos = SdpGetLengthFromType(bufferInfo->buffer + offset + 1, type, &length);
+            /* Head is consumed already: compare against the remaining bytes. */
+            if (((uint32_t)offset + 1 + pos + length) > bufferInfo->length) {
                 LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
                 return BT_BAD_PARAM;
             }
@@ -1059,55 +1204,71 @@ static int SdpGetCommonProtocolDescriptorEachList(SdpProtocolDescriptor *descrip
     return offset;
 }
 
+/* Parse one protocol descriptor entry: the protocol uuid followed by its parameter
+ * descriptors. Returns the new offset, or a non-positive error code. */
+static int32_t SdpParseCommonProtocolDescriptorEntry(BufferInfo *bufferInfo, int32_t *offset, uint32_t *totalLength,
+    SdpProtocolDescriptor *descriptor, uint16_t descriptorNumber)
+{
+    uint32_t currentLength = 0;
+    uint16_t pos = 0;
+    uint8_t type = 0;
+
+    if (SdpReadDeHead(bufferInfo, offset, &type, &currentLength, &pos) != BT_SUCCESS) {
+        return BT_BAD_PARAM;
+    }
+    if (*totalLength < (currentLength + pos + 1)) {
+        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    *totalLength = *totalLength - pos - 1;
+    if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
+        LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
+        return BT_BAD_PARAM;
+    }
+    /* Skip the entry's length field so the protocol uuid is read from the body. */
+    *offset += (int32_t)pos;
+    uint16_t uuidSize = SdpGetUuid(bufferInfo->buffer + *offset,
+        (uint16_t)(bufferInfo->length - *offset), &descriptor[descriptorNumber].protocolUuid);
+    if (uuidSize == 0) {
+        LOG_ERROR("[%{public}s][%{public}d] Truncated protocol uuid.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    *totalLength = *totalLength - currentLength;
+    uint32_t parameterLength = currentLength - uuidSize;
+    *offset += uuidSize;
+    return SdpGetCommonProtocolDescriptorEachList(descriptor, descriptorNumber, parameterLength, bufferInfo, *offset);
+}
+
 static int SdpGetCommonProtocolDescriptorList(
     BufferInfo *bufferInfo, SdpProtocolDescriptor *descriptor, uint16_t *protocolDescriptorNumber)
 {
     uint16_t descriptorNumber = 0;
     uint32_t totalLength = 0;
-    uint32_t currentLength = 0;
-    int offset = 0;
-    uint16_t pos;
-    uint8_t type = bufferInfo->buffer[offset];
+    int32_t offset = 0;
+    uint16_t pos = 0;
+    uint8_t type = 0;
 
-    offset++;
-    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &totalLength);
-    if (((uint32_t)offset + pos + totalLength) > bufferInfo->length) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    /* totalLength is the declared sequence content: the helper bounds it and the head. */
+    if (SdpReadDeHead(bufferInfo, &offset, &type, &totalLength, &pos) != BT_SUCCESS) {
         return BT_BAD_PARAM;
     }
     if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
         LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
         return BT_BAD_PARAM;
     }
-    offset += pos;
+    /* Leave offset on the first entry: the length field of the sequence head must be skipped. */
+    offset += (int32_t)pos;
 
     while (totalLength) {
         if (descriptorNumber >= SDP_PROTOCOL_DESCRIPTOR_MAX) {
             break;
         }
-        type = bufferInfo->buffer[offset];
-        totalLength--;
-        offset++;
-        pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &currentLength);
-        if (totalLength < currentLength + pos) {
-            LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
-            return BT_BAD_PARAM;
+        int32_t nextOffset = SdpParseCommonProtocolDescriptorEntry(bufferInfo, &offset, &totalLength, descriptor,
+            descriptorNumber);
+        if (nextOffset <= 0) {
+            return nextOffset;
         }
-        if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
-            LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
-            return BT_BAD_PARAM;
-        }
-        totalLength = totalLength - pos;
-        offset += pos;
-        pos = SdpGetUuid(bufferInfo->buffer + offset, &descriptor[descriptorNumber].protocolUuid);
-        totalLength = totalLength - currentLength;
-        currentLength = currentLength - pos;
-        offset += pos;
-        offset = SdpGetCommonProtocolDescriptorEachList(descriptor, descriptorNumber,
-		    currentLength, bufferInfo, offset);
-        if (offset <= 0) {
-            return offset;
-        }
+        offset = nextOffset;
         descriptorNumber++;
     }
     *protocolDescriptorNumber = descriptorNumber;
@@ -1140,13 +1301,12 @@ static int SdpGetAdditionalProtocolDescriptorList(BufferInfo *bufferInfo, SdpSer
     uint16_t offset = 0;
     int pos;
 
-    uint8_t type = bufferInfo->buffer[offset];
-    offset++;
-    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &descriptorLength);
-    if (bufferInfo->length < descriptorLength) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    uint8_t type = 0;
+    if (SdpCheckDeHead(bufferInfo, offset, &type, &descriptorLength) != BT_SUCCESS) {
         return BT_BAD_PARAM;
     }
+    offset++;
+    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &descriptorLength);
     if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
         LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
         return BT_BAD_PARAM;
@@ -1195,13 +1355,12 @@ static int SdpGetBrowseGroupList(BufferInfo *bufferInfo, SdpService *service)
     uint16_t offset = 0;
     uint16_t pos;
 
-    uint8_t type = bufferInfo->buffer[offset];
-    offset++;
-    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
-    if (bufferInfo->length < length) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    uint8_t type = 0;
+    if (SdpCheckDeHead(bufferInfo, offset, &type, &length) != BT_SUCCESS) {
         return BT_BAD_PARAM;
     }
+    offset++;
+    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
     offset += pos;
 
     service->browseUuid = MEM_MALLOC.alloc(sizeof(BtUuid) * SDP_MAX_UUID_COUNT);
@@ -1215,7 +1374,12 @@ static int SdpGetBrowseGroupList(BufferInfo *bufferInfo, SdpService *service)
         if (browseUuidNumber >= SDP_MAX_UUID_COUNT) {
             break;
         }
-        pos = SdpGetUuid(bufferInfo->buffer + offset, &service->browseUuid[browseUuidNumber]);
+        pos = SdpGetUuid(bufferInfo->buffer + offset,
+            (uint16_t)(bufferInfo->length - offset), &service->browseUuid[browseUuidNumber]);
+        if (pos == 0) {
+            LOG_ERROR("[%{public}s][%{public}d] Truncated browse uuid.", __FUNCTION__, __LINE__);
+            return BT_BAD_PARAM;
+        }
         length = length - pos;
         offset += pos;
         browseUuidNumber++;
@@ -1225,72 +1389,65 @@ static int SdpGetBrowseGroupList(BufferInfo *bufferInfo, SdpService *service)
     return offset;
 }
 
+/* The sequence content is a list of (language, encoding, base ID) UINT/16 triplets, each
+ * triplet encoded as 3 descriptors of 3 bytes. Validate the peer length and allocate. */
+static int SdpInitLanguageBaseAttributeId(uint32_t length, SdpService *service)
+{
+    /* A partial triplet must be rejected before the parse loop decrements the length. */
+    if ((length == 0) || ((length % SDP_LANGUAGE_ATTRIBUTE_LENGTH) != 0)) {
+        LOG_ERROR("[%{public}s][%{public}d] Wrong count [%{public}d]", __FUNCTION__, __LINE__, length);
+        return BT_BAD_PARAM;
+    }
+    if ((length / SDP_LANGUAGE_ATTRIBUTE_LENGTH) > SDP_LANGUAGE_ATTRIBUTE_MAX) {
+        LOG_ERROR(
+            "[%{public}s][%{public}d] Too many language base attributes [%{public}d]", __FUNCTION__, __LINE__, length);
+        return BT_BAD_PARAM;
+    }
+    service->baseAttributeId = SdpAllocZeroed(sizeof(SdpLanguageBaseAttributeId), SDP_LANGUAGE_ATTRIBUTE_MAX);
+    if (service->baseAttributeId == NULL) {
+        LOG_ERROR("baseAttributeId is NULL");
+        return BT_NO_MEMORY;
+    }
+    return BT_SUCCESS;
+}
+
 static int SdpGetLanguageBaseAttributeIdList(BufferInfo *bufferInfo, SdpService *service)
 {
     uint16_t baseAttributeIdNumber = 0;
     uint32_t length = 0;
-    uint16_t offset = 0;
-    uint8_t type = bufferInfo->buffer[offset];
+    int32_t offset = 0;
+    uint8_t type = 0;
 
-    offset++;
-    uint16_t pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
-    if (((uint32_t)offset + pos + length) > bufferInfo->length) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    uint16_t pos = 0;
+    if (SdpReadDeHead(bufferInfo, &offset, &type, &length, &pos) != BT_SUCCESS) {
         return BT_BAD_PARAM;
     }
     if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
         return BT_BAD_PARAM;
     }
-    offset += pos;
-    if ((length / SDP_LANGUAGE_ATTRIBUTE_LENGTH) == 0) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong count [%{public}d]", __FUNCTION__, __LINE__, length);
-        return BT_BAD_PARAM;
+    /* Skip the sequence length field, the attribute base list starts right after it. */
+    offset += (int32_t)pos;
+    int ret = SdpInitLanguageBaseAttributeId(length, service);
+    if (ret != BT_SUCCESS) {
+        return ret;
     }
-    service->baseAttributeId = MEM_MALLOC.alloc(sizeof(SdpLanguageBaseAttributeId) * SDP_LANGUAGE_ATTRIBUTE_MAX);
-    if (service->baseAttributeId == NULL) {
-        LOG_ERROR("baseAttributeId is NULL");
-        return BT_NO_MEMORY;
-    }
-    uint16_t setLength = sizeof(SdpLanguageBaseAttributeId) * SDP_LANGUAGE_ATTRIBUTE_MAX;
-    (void)memset_s(service->baseAttributeId, setLength, 0, setLength);
 
-    while (length) {
-        if (baseAttributeIdNumber >= SDP_LANGUAGE_ATTRIBUTE_MAX) {
-            LOG_ERROR("[%{public}s][%{public}d] Too many language base attributes", __FUNCTION__, __LINE__);
-            return BT_BAD_PARAM;
-        }
+    while (length >= SDP_LANGUAGE_ATTRIBUTE_LENGTH) {
         /// Language Code
-        type = bufferInfo->buffer[offset];
-        offset++;
-        if (((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_UINT) || ((type & 0x07) != DE_SIZE_16)) {
-            LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
+        if (SdpReadDeUint16(bufferInfo, &offset,
+            &service->baseAttributeId[baseAttributeIdNumber].languageIdentifier) != BT_SUCCESS) {
             return BT_BAD_PARAM;
         }
-        service->baseAttributeId[baseAttributeIdNumber].languageIdentifier =
-            BE2H_16(*(uint16_t *)(bufferInfo->buffer + offset));
-        offset += SDP_UINT16_LENGTH;
-
         /// Language Encoding
-        type = bufferInfo->buffer[offset];
-        offset++;
-        if (((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_UINT) || ((type & 0x07) != DE_SIZE_16)) {
-            LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
+        if (SdpReadDeUint16(bufferInfo, &offset,
+            &service->baseAttributeId[baseAttributeIdNumber].characterEncodingIdentifier) != BT_SUCCESS) {
             return BT_BAD_PARAM;
         }
-        service->baseAttributeId[baseAttributeIdNumber].characterEncodingIdentifier =
-            BE2H_16(*(uint16_t *)(bufferInfo->buffer + offset));
-        offset += SDP_UINT16_LENGTH;
-
         /// Attribute Base
-        type = bufferInfo->buffer[offset];
-        offset++;
-        if (((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_UINT) || ((type & 0x07) != DE_SIZE_16)) {
-            LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
+        if (SdpReadDeUint16(bufferInfo, &offset,
+            &service->baseAttributeId[baseAttributeIdNumber].baseAttributeId) != BT_SUCCESS) {
             return BT_BAD_PARAM;
         }
-        service->baseAttributeId[baseAttributeIdNumber].baseAttributeId =
-            BE2H_16(*(uint16_t *)(bufferInfo->buffer + offset));
-        offset += SDP_UINT16_LENGTH;
 
         length = length - SDP_LANGUAGE_ATTRIBUTE_LENGTH;
         baseAttributeIdNumber++;
@@ -1321,76 +1478,77 @@ static int SdpGetServiceAvailability(uint8_t *buffer, SdpService *service)
     return offset;
 }
 
+/* Parse one profile descriptor entry: the profile uuid, followed by the protocol version
+ * when the entry body holds more than the uuid itself. */
+static int SdpParseProfileDescriptorEntry(
+    BufferInfo *bufferInfo, int32_t *offset, uint32_t *length, SdpProfileDescriptor *descriptorDescription)
+{
+    uint32_t currentLength = 0;
+    uint16_t pos = 0;
+    uint8_t type = 0;
+
+    /// UUID
+    if (SdpReadDeHead(bufferInfo, offset, &type, &currentLength, &pos) != BT_SUCCESS) {
+        return BT_BAD_PARAM;
+    }
+    if (*length < ((uint32_t)pos + 1)) {
+        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    *length = *length - pos - 1;
+    if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
+        LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
+        return BT_BAD_PARAM;
+    }
+    /* Skip the entry's length field so the profile uuid is read from the body. */
+    *offset += (int32_t)pos;
+    uint16_t uuidSize = SdpGetUuid(bufferInfo->buffer + *offset,
+        (uint16_t)(bufferInfo->length - *offset), &descriptorDescription->profileUuid);
+    if (uuidSize == 0) {
+        LOG_ERROR("[%{public}s][%{public}d] Truncated profile uuid.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
+    *length = *length - currentLength;
+    *offset += uuidSize;
+    if (currentLength == uuidSize) {
+        return BT_SUCCESS;
+    }
+
+    /// Protocol Version
+    return SdpReadDeUint16(bufferInfo, offset, &descriptorDescription->versionNumber);
+}
+
 static int SdpGetBluetoothProfileDescriptorList(BufferInfo *bufferInfo, SdpService *service)
 {
     uint16_t profileDescriptorNumber = 0;
     uint32_t length = 0;
-    uint32_t currentLength = 0;
-    uint16_t offset = 0;
-    uint8_t type = bufferInfo->buffer[offset];
+    int32_t offset = 0;
+    uint8_t type = 0;
+    uint16_t pos = 0;
 
-    offset++;
-    uint16_t pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
-    if (((uint32_t)offset + pos + length) > bufferInfo->length) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    if (SdpReadDeHead(bufferInfo, &offset, &type, &length, &pos) != BT_SUCCESS) {
         return BT_BAD_PARAM;
     }
     if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
         return BT_BAD_PARAM;
     }
-    offset += pos;
-
-    service->profileDescriptor = MEM_MALLOC.alloc(sizeof(SdpProfileDescriptor) * SDP_PROTOCOL_PARAMETER_MAX_COUNT);
+    /* Skip the sequence length field, the entries start right after it. */
+    offset += (int32_t)pos;
+    service->profileDescriptor = SdpAllocZeroed(sizeof(SdpProfileDescriptor), SDP_PROTOCOL_PARAMETER_MAX_COUNT);
     if (service->profileDescriptor == NULL) {
         LOG_ERROR("profileDescriptor is NULL");
         return BT_NO_MEMORY;
     }
-    (void)memset_s(service->profileDescriptor,
-        sizeof(SdpProfileDescriptor) * SDP_PROTOCOL_PARAMETER_MAX_COUNT,
-        0,
-        sizeof(SdpProfileDescriptor) * SDP_PROTOCOL_PARAMETER_MAX_COUNT);
 
     while (length) {
         if (profileDescriptorNumber >= SDP_PROTOCOL_PARAMETER_MAX_COUNT) {
             LOG_ERROR("[%{public}s][%{public}d] Too many profile descriptors", __FUNCTION__, __LINE__);
             return BT_BAD_PARAM;
         }
-        /// UUID
-        type = *(bufferInfo->buffer + offset);
-        length--;
-        offset++;
-        pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &currentLength);
-        if (bufferInfo->length < currentLength) {
-            LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+        if (SdpParseProfileDescriptorEntry(bufferInfo, &offset, &length,
+            &service->profileDescriptor[profileDescriptorNumber]) != BT_SUCCESS) {
             return BT_BAD_PARAM;
         }
-        if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_DES) {
-            LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
-            return BT_BAD_PARAM;
-        }
-        length = length - pos;
-        offset += pos;
-        pos = SdpGetUuid(bufferInfo->buffer + offset,
-            &service->profileDescriptor[profileDescriptorNumber].profileUuid);
-        length = length - currentLength;
-        offset += pos;
-        if (currentLength == pos) {
-            profileDescriptorNumber++;
-            continue;
-        }
-
-        /// Protocol Version
-        type = *(bufferInfo->buffer + offset);
-        offset++;
-        pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &currentLength);
-        if (((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_UINT) || (currentLength != SDP_UINT16_LENGTH)) {
-            LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
-            return BT_BAD_PARAM;
-        }
-        service->profileDescriptor[profileDescriptorNumber].versionNumber =
-            BE2H_16(*(uint16_t *)(bufferInfo->buffer + offset));
-        offset += pos;
-
         profileDescriptorNumber++;
     }
     service->profileDescriptorNumber = profileDescriptorNumber;
@@ -1480,13 +1638,11 @@ static int SdpGetSequenceAttribute(uint16_t attributeId, BufferInfo *bufferInfo,
     if (service->sequenceAttributeNumber >= SDP_SEQUENCE_ATTRIBUTE_COUNT) {
         return BT_BAD_PARAM;
     }
-    type = bufferInfo->buffer[offset];
-    offset++;
-    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
-    if (bufferInfo->length < length) {
-        LOG_ERROR("[%{public}s][%{public}d] Wrong length.", __FUNCTION__, __LINE__);
+    if (SdpCheckDeHead(bufferInfo, offset, &type, &length) != BT_SUCCESS) {
         return BT_BAD_PARAM;
     }
+    offset++;
+    pos = SdpGetLengthFromType(bufferInfo->buffer + offset, type, &length);
     offset += pos;
 
     service->sequenceAttribute[service->sequenceAttributeNumber].attributeValue = MEM_MALLOC.alloc(length);
@@ -1800,12 +1956,69 @@ static int SdpGetAttributeForUrl(uint8_t *buffer, uint8_t size, SdpService *serv
     return offset;
 }
 
+/* Width of the value (or of the length field) selected by the three size bits. */
+static uint32_t SdpAttributeValueWidth(uint8_t size)
+{
+    switch (size) {
+        case DE_SIZE_8:
+            return SDP_UINT8_LENGTH;
+        case DE_SIZE_16:
+            return SDP_UINT16_LENGTH;
+        case DE_SIZE_32:
+            return SDP_UINT32_LENGTH;
+        case DE_SIZE_64:
+            return SDP_UINT64_LENGTH;
+        case DE_SIZE_128:
+            return SDP_UINT128_LENGTH;
+        case DE_SIZE_VAR_8:
+            return SDP_UINT8_LENGTH;
+        case DE_SIZE_VAR_16:
+            return SDP_UINT16_LENGTH;
+        case DE_SIZE_VAR_32:
+            return SDP_UINT32_LENGTH;
+        default:
+            return 0;
+    }
+}
+
+/* The per-type parsers receive only the buffer, no remaining length, so a peer-supplied
+ * truncated descriptor head or body would be read past the packet. Validate the head
+ * (type + length field) and the declared body once, then hand out type and size. */
+static int SdpReadAttributeHead(BufferInfo *bufferInfo, uint8_t *type, uint8_t *size)
+{
+    if (bufferInfo->length < 1) {
+        return BT_BAD_PARAM;
+    }
+    *type = bufferInfo->buffer[0] >> SDP_DESCRIPTOR_SIZE_BIT;
+    *size = bufferInfo->buffer[0] & 0x07;
+    uint32_t width = SdpAttributeValueWidth(*size);
+    if ((width == 0) || (bufferInfo->length < (uint32_t)(1 + width))) {
+        return BT_BAD_PARAM;
+    }
+    if (*size < DE_SIZE_VAR_8) {
+        /* Fixed size: the value occupies exactly width bytes after the type byte. */
+        return BT_SUCCESS;
+    }
+    /* Variable size: the length field is inside the buffer now, the body must follow. */
+    uint32_t bodyLength = 0;
+    uint16_t pos = SdpGetLengthFromType(bufferInfo->buffer + 1, *size, &bodyLength);
+    if ((pos != width) || (bodyLength > (uint32_t)(bufferInfo->length - 1 - width))) {
+        return BT_BAD_PARAM;
+    }
+    return BT_SUCCESS;
+}
+
 static int SdpGetAttribute(uint16_t attributeId, BufferInfo *bufferInfo, SdpService *service)
 {
     int offset = 0;
     // Attribute type
-    uint8_t type = bufferInfo->buffer[0] >> SDP_DESCRIPTOR_SIZE_BIT;
-    uint8_t size = bufferInfo->buffer[0] & 0x07;
+    uint8_t type = 0;
+    uint8_t size = 0;
+
+    if (SdpReadAttributeHead(bufferInfo, &type, &size) != BT_SUCCESS) {
+        LOG_ERROR("[%{public}s][%{public}d] Truncated attribute head or body.", __FUNCTION__, __LINE__);
+        return BT_BAD_PARAM;
+    }
 
     switch (type) {
         case DE_TYPE_UINT:
@@ -1842,6 +2055,28 @@ static int SdpGetAttribute(uint16_t attributeId, BufferInfo *bufferInfo, SdpServ
     return offset;
 }
 
+/* A malformed protocol descriptor list must not discard the whole service record: the
+ * profile uuid comes from ServiceClassIdList, so skip the value and keep on parsing. */
+static int SdpSkipInvalidProtocolDescriptorList(BufferInfo *bufferInfo, int offset, uint16_t attributeId)
+{
+    if (offset > 0) {
+        return offset;
+    }
+    uint8_t type = 0;
+    uint32_t length = 0;
+    if ((bufferInfo->length < 1) || (SdpCheckDeHead(bufferInfo, 0, &type, &length) != BT_SUCCESS)) {
+        return offset;
+    }
+    uint16_t pos = (uint16_t)SdpGetLengthFromType(bufferInfo->buffer + 1, type, &length);
+    uint32_t valueSize = 1 + SdpDeBodySize(type, pos, length);
+    if (valueSize > bufferInfo->length) {
+        return offset;
+    }
+    LOG_WARN("[%{public}s][%{public}d] Invalid attribute 0x%04x, skip %{public}u bytes", __FUNCTION__, __LINE__,
+        attributeId, valueSize);
+    return (int)valueSize;
+}
+
 static int SdpParseAttributeValue(BufferInfo *bufferInfo, uint16_t attributeId, SdpService *service)
 {
     int offset;
@@ -1854,11 +2089,13 @@ static int SdpParseAttributeValue(BufferInfo *bufferInfo, uint16_t attributeId, 
     } else if (attributeId == SDP_ATTRIBUTE_SERVICE_RECORD_STATE) {
         offset = SdpGetServiceRecordState(bufferInfo, service);
     } else if (attributeId == SDP_ATTRIBUTE_SERVICE_ID) {
-        offset = SdpGetServiceId(bufferInfo->buffer, service);
+        offset = SdpGetServiceId(bufferInfo->buffer, bufferInfo->length, service);
     } else if (attributeId == SDP_ATTRIBUTE_PROTOCOL_DESCRIPTOR_LIST) {
-        offset = SdpGetProtocolDescriptorList(bufferInfo, service);
+        offset = SdpSkipInvalidProtocolDescriptorList(bufferInfo, SdpGetProtocolDescriptorList(bufferInfo, service),
+            attributeId);
     } else if (attributeId == SDP_ATTRIBUTE_ADDITIONAL_PROTOCOL_DESCRIPTOR_LIST) {
-        offset = SdpGetAdditionalProtocolDescriptorList(bufferInfo, service);
+        offset = SdpSkipInvalidProtocolDescriptorList(bufferInfo,
+            SdpGetAdditionalProtocolDescriptorList(bufferInfo, service), attributeId);
     } else if (attributeId == SDP_ATTRIBUTE_BROWSE_GROUP_LIST) {
         offset = SdpGetBrowseGroupList(bufferInfo, service);
     } else if (attributeId == SDP_ATTRIBUTE_LANGUAGE_BASE_ATTRIBUTE_ID_LIST) {

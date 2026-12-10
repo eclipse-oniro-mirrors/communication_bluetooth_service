@@ -132,17 +132,47 @@ uint16_t SdpGetLengthFromType(const uint8_t *buffer, uint8_t type, uint32_t *len
     return offset;
 }
 
-uint16_t SdpGetUuid(uint8_t *buffer, BtUuid *uuid)
+/* Width of the variable-size length field; 0 when the descriptor has no length field. */
+static uint16_t SdpGetVarLengthWidth(uint8_t size)
+{
+    switch (size) {
+        case DE_SIZE_VAR_8:
+            return SDP_UINT8_LENGTH;
+        case DE_SIZE_VAR_16:
+            return SDP_UINT16_LENGTH;
+        case DE_SIZE_VAR_32:
+            return SDP_UINT32_LENGTH;
+        default:
+            return 0;
+    }
+}
+
+uint16_t SdpGetUuid(uint8_t *buffer, uint16_t remainLength, BtUuid *uuid)
 {
     uint32_t length = 0;
     uint16_t offset = 0;
+    if (remainLength < 1) {
+        LOG_ERROR("[%{public}s][%{public}d] Empty uuid descriptor.", __FUNCTION__, __LINE__);
+        return 0;
+    }
     uint8_t type = buffer[0];
 
     offset++;
-    SdpGetLengthFromType(buffer + offset, type, &length);
     if ((type >> SDP_DESCRIPTOR_SIZE_BIT) != DE_TYPE_UUID) {
         LOG_ERROR("[%{public}s][%{public}d] Wrong type [0x%02x]", __FUNCTION__, __LINE__, type);
         return offset;
+    }
+    /* Check the width field before SdpGetLengthFromType reads it. */
+    uint16_t width = SdpGetVarLengthWidth(type & 0x07);
+    if (width != 0 && (uint32_t)(remainLength - offset) < width) {
+        LOG_ERROR("[%{public}s][%{public}d] Truncated uuid length field [0x%02x]", __FUNCTION__, __LINE__, type);
+        return 0;
+    }
+    SdpGetLengthFromType(buffer + offset, type, &length);
+    /* A uuid value has no length field: its width comes from the size bits. */
+    if (length > (uint32_t)(remainLength - offset)) {
+        LOG_ERROR("[%{public}s][%{public}d] Truncated uuid width [0x%02x]", __FUNCTION__, __LINE__, length);
+        return 0;
     }
     switch (length) {
         case SDP_UUID16_LENGTH:

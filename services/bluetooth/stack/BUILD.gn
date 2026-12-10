@@ -231,6 +231,15 @@ StackSmpSrc = [
 # bluedroid-shaped frontend consumed by the open bluetooth service layer.
 # It exports get_bt_interface()/get_profile_interface() and the dlsym contract
 # symbols required by bluetooth/services/bluetooth/stack_interface.
+# HID BR/EDR profile: BrHidDevice = HID Device, hid_host_* = HID Host session/profile/UHID.
+# Infrastructure (dispatcher/fixed_queue/semaphore/timer/log) comes from src/btif/profiles/util.
+StackProfileHidSrc = [
+  "src/btif/profiles/hid/hid_device/BrHidDevice.cpp",
+  "src/btif/profiles/hid/hid_host/hid_host_device.cpp",
+  "src/btif/profiles/hid/hid_host/hid_host_profile.cpp",
+  "src/btif/profiles/hid/hid_host/hid_host_uhid.cpp",
+]
+
 StackBtifSrc = [
   "src/btif/entry/btif_entry.cpp",
   "src/btif/entry/btif_callbacks.cpp",
@@ -293,9 +302,9 @@ StackBtifSrc = [
   "src/btif/profiles/hfp/hfp_hf/hfp_hf_sdp_client.cpp",
   "src/btif/profiles/hfp/hfp_hf/hfp_hf_sdp_server.cpp",
   "src/btif/profiles/hfp/util/hfp_addr_util.cpp",
-  "src/btif/profiles/hfp/util/dispatcher.cpp",
-  "src/btif/profiles/hfp/util/semaphore_utils.cpp",
-  "src/btif/profiles/hfp/util/timer.cpp",
+  "src/btif/profiles/util/dispatcher.cpp",
+  "src/btif/profiles/util/semaphore_utils.cpp",
+  "src/btif/profiles/util/timer.cpp",
   "src/btif/profiles/vendor/vendor.cpp",
 ]
 
@@ -318,6 +327,12 @@ config("btstack_config") {
     "src/btif/profiles/hfp/hfp_hf",
     "$PART_DIR/common",
     "src/btif/profiles/hfp/util",
+    # Shared profile infrastructure (dispatcher/queue/timer/message/log)
+    "src/btif/profiles/util",
+    # HID BR/EDR profile (ported open stack profile layer), sibling of hfp
+    "src/btif/profiles/hid",
+    "src/btif/profiles/hid/hid_host",
+    "src/btif/profiles/hid/hid_device",
   ]
 
   cflags = [
@@ -359,7 +374,7 @@ ohos_shared_library("btstack") {
   sources = PlatformSrc + StackAttSrc + StackAvctpSrc + StackAvdtpSrc +
             StackBtmSrc + StackGapSrc + StackHciSrc + StackL2capSrc +
             StackRfcommSrc + StackSdpSrc + StackSmpSrc + StackIsoSrc + StackCsSrc +
-            StackBtifSrc
+            StackProfileHidSrc + StackBtifSrc
 
   # These entry points are only referenced by dlsym() at runtime. Keep them
   # reachable so --gc-sections cannot drop the exported vtable/tables.
