@@ -402,6 +402,23 @@ static void BtifVendorHwBtifBtsnoopCapture(bool captureFlag)
     (void)captureFlag;
 }
 
+static int BtifVendorHwStartSnoopStreamCapture(int streamFd)
+{
+    (void)streamFd;
+    // The default stack vendor interface has no live btsnoop stream implementation.
+    // Return unsupported so the service converges it to 2900099 instead of a fake success.
+    return BT_STATUS_UNSUPPORTED;
+}
+
+static void BtifVendorHwStopSnoopStreamCapture()
+{
+}
+
+static bool BtifVendorHwIsSnoopStreamCaptureActive()
+{
+    return false;
+}
+
 static bool BtifVendorCheckInterOpMatchModelId(const std::string &feature, const std::string &modelId)
 {
     (void)feature;
@@ -726,7 +743,10 @@ const bthwif_interface_t kVendorInterface = {
     BtifVendorHwGetLocalDeviceEchoType,
     BtifVendorHwSetMacId,
     BtifVendorGetCloudPushPowerLevel,
-    {nullptr},
+    BtifVendorHwStartSnoopStreamCapture,
+    BtifVendorHwStopSnoopStreamCapture,
+    BtifVendorHwIsSnoopStreamCaptureActive,
+    {nullptr},  // reservedProc[32 - 31]
 };
 
 }  // namespace
