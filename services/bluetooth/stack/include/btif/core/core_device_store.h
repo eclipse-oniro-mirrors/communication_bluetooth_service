@@ -46,6 +46,41 @@ struct DeviceStoreRecord {
     std::vector<std::array<uint8_t, BTIF_DEVICE_UUID_SIZE>> uuids;
     uint8_t transport = 0;
     uint8_t addressType = 0;
+    /* LE identity material (format v3): without it an RPA-rotating peer becomes a
+     * stranger after reboot and no resolving-list/FAL path can recognise it. */
+    bool hasIdentity = false;
+    std::array<uint8_t, BTIF_DEVICE_LINK_KEY_SIZE> irk = {};
+    std::array<uint8_t, BTIF_DEVICE_ADDRESS_SIZE> identityAddr = {};
+    uint8_t identityAddrType = 0;
+    /* LE encryption parameters (format v4): rand/ediv of the distributed peer
+     * LTK. Without them the encryption-key answer on reconnect cannot carry
+     * the identifiers the controller asks for. */
+    bool hasEncParams = false;
+    uint16_t ediv = 0;
+    uint64_t rand = 0;
+    /* Synthesized class of device (format v5): captured from advertising
+     * evidence while bonded, so the paired list can render the device icon
+     * and type at boot before any fresh discovery has run. */
+    bool hasCod = false;
+    uint32_t cod = 0;
+    /* PnP ID (format v6): vendor/product from the peer's Device ID record
+     * (BR/EDR SDP) or DIS PnP characteristic (LE). Identifies the model, so
+     * two units of the same model share it; Version is kept for diagnostics,
+     * not for matching. The DIS serial number (0x2A25) is deliberately not
+     * used as a key: no other stack does, and many HID devices omit it. */
+    bool hasPnp = false;
+    uint16_t pnpVendor = 0;
+    uint16_t pnpProduct = 0;
+    uint16_t pnpVersion = 0;
+    /* Bond-completion order (tail block, second flags byte 0x02): the FAL
+     * replay feeds most-recently-bonded first so a capacity overflow drops
+     * the oldest bond, never the live one (connection-counter shape).
+     * Zero = never bonded on this build. */
+    uint32_t bondedSeq = 0;
+    /* Authenticated (MITM protected) LTK flag (tail flags byte 0x04, no payload):
+     * old files lack the bit and decode as unauthenticated, matching the
+     * historical hard-coded key type. Drives the encryption-key answer type. */
+    bool authenticated = false;
 };
 
 enum class NameUpdatePolicy : uint8_t {
@@ -82,6 +117,21 @@ public:
     static void RememberName(const RawAddress &address, const uint8_t *name, size_t length);
     static bool GetName(const RawAddress &address, std::string &name);
     static void ForgetName(const RawAddress &address);
+    /* Record a synthesized class of device for the device keyed by address.
+     * Narrow, UUID-cache style write: only the cod field of one record
+     * changes; the record is created bare when unknown, mirroring how the
+     * UUID cache persists evidence-only entries. No-op when the stored value
+     * is already identical. */
+    static void CacheRemoteClass(const RawAddress &address, uint32_t cod);
+    /* Point lookup for the front gate of CacheRemoteClass: a single locked
+     * record read instead of a full-table Snapshot() copy on the broadcast
+     * hot path. False when the record or its cod field is absent. */
+    static bool GetRemoteClass(const RawAddress &address, uint32_t &cod);
+    /* Bonds whose PnP vendor/product match and whose effective transport
+     * (derived from the identity block: IRK present = LE, link-key only =
+     * BR/EDR) equals leBond. The transport byte of pre-existing records is
+     * not trusted, so it is not compared. */
+    static std::vector<DeviceStoreRecord> FindByPnp(uint16_t vendor, uint16_t product, bool leBond);
 
 private:
     CoreDeviceStore(const CoreDeviceStore &) = delete;

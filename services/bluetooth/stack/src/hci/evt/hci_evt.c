@@ -26,6 +26,7 @@
 #include "hci/cmd/hci_cmd.h"
 #include "hci/hci.h"
 #include "hci/hci_error.h"
+#include "hci_vendor_if.h"
 #include "hci/iso/hci_iso.h"
 #include "log.h"
 
@@ -234,7 +235,8 @@ static void HciEventOnConnectionIndicationEvent(Packet *packet)
         acceptParam.bdAddr = param->bdAddr;
         acceptParam.role = HCI_ROLE_SLAVE;
         int ret = HCI_AcceptConnectionRequest(&acceptParam);
-        HILOGI("accept incoming ACL connection addr=%{public}02x:%{public}02x:%{public}02x:%{public}02x:%{public}02x:%{public}02x ret=%{public}d",
+        HILOGI("accept incoming ACL connection addr=%{public}02x:%{public}02x:%{public}02x:"
+            "%{public}02x:%{public}02x:%{public}02x ret=%{public}d",
             param->bdAddr.raw[5], param->bdAddr.raw[4], param->bdAddr.raw[3],
             param->bdAddr.raw[2], param->bdAddr.raw[1], param->bdAddr.raw[0], ret);
     }
@@ -2046,17 +2048,37 @@ static HciEventFunc g_eventFuncMap[] = {
 
 #define EVENTCODE_MAX 0x59
 
+typedef struct {
+    uint8_t eventCode;
+    HciEventFunc handler;
+} HciExtendedEventEntry;
+
+static const HciExtendedEventEntry g_extendedEventHandlers[] = {
+    { 0xFF, HciEventOnVendorSpecificEvent },
+};
+
+static HciEventFunc HciEventGetExtendedHandler(uint8_t eventCode)
+{
+    for (size_t i = 0; i < sizeof(g_extendedEventHandlers) / sizeof(g_extendedEventHandlers[0]); i++) {
+        if (g_extendedEventHandlers[i].eventCode == eventCode) {
+            return g_extendedEventHandlers[i].handler;
+        }
+    }
+    return NULL;
+}
+
 void HciOnEvent(Packet *packet)
 {
     HciEventHeader header;
     PacketExtractHead(packet, (uint8_t *)&header, sizeof(header));
     size_t payloadLength = PacketPayloadSize(packet);
     if (payloadLength == header.parameterTotalLength) {
-        if (header.eventCode > EVENTCODE_MAX) {
-            return;
+        HciEventFunc func = NULL;
+        if (header.eventCode <= EVENTCODE_MAX) {
+            func = g_eventFuncMap[header.eventCode];
+        } else {
+            func = HciEventGetExtendedHandler(header.eventCode);
         }
-
-        HciEventFunc func = g_eventFuncMap[header.eventCode];
         if (func != NULL) {
             func(packet);
         }

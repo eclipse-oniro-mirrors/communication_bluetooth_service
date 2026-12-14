@@ -16,6 +16,7 @@
 #ifndef HCI_EVT_STATUS_PARAMS_CMD_COMPLETE_H
 #define HCI_EVT_STATUS_PARAMS_CMD_COMPLETE_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -23,6 +24,8 @@ extern "C" {
 #endif
 
 void HciEventOnStatusParametersCommandComplete(uint16_t opCode, const void *param, uint8_t length);
+
+bool HciEventOnStatusParametersHasCompleteHandler(uint16_t opCode);
 
 #ifdef __cplusplus
 }

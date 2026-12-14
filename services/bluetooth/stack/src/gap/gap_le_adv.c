@@ -35,19 +35,50 @@ typedef struct {
     void *context;
 } LeExAdvCallback;
 
+typedef struct {
+    GapExAdvRouterCallback callback;
+    void *context;
+} LeExAdvRouterCallback;
+
 static LeAdvCallback g_leAdvCallback;
 static LeExAdvCallback g_leExAdvCallback;
+static LeExAdvRouterCallback g_leExAdvRouterCallback;
+/* The HCI Set Param Complete carries no handle, so GAP remembers the handle
+ * of the most recent Set Param command for the router subscriber. HCI allows
+ * only one pending command of a given opcode, so a single slot is sufficient. */
+/* Single pending-handle slot for BOTH the legacy/V1 and V2 extended-advertising
+ * parameter commands: a complete event is attributed to whoever armed it last.
+ * Contract: the sole router registrant issues these commands strictly in order
+ * and never interleaves the two forms in flight; any future second issuer must
+ * match completes per command form (separate slots or a queue) before relying
+ * on this slot. */
+static uint8_t g_leExAdvPendingParamHandle = GAP_LE_ADV_HANDLE_MAX + 1;
+/* HCI Remove Advertising Set Complete carries no handle; remember the handle
+ * of the in-flight remove command for the router subscriber. */
+static uint8_t g_leExAdvPendingRemoveHandle = GAP_LE_ADV_HANDLE_MAX + 1;
 
 void GapLeAdvCallbackInit(void)
 {
     (void)memset_s(&g_leAdvCallback, sizeof(g_leAdvCallback), 0x00, sizeof(g_leAdvCallback));
     (void)memset_s(&g_leExAdvCallback, sizeof(g_leExAdvCallback), 0x00, sizeof(g_leExAdvCallback));
+    if (memset_s(&g_leExAdvRouterCallback, sizeof(g_leExAdvRouterCallback), 0x00,
+            sizeof(g_leExAdvRouterCallback)) != EOK) {
+        LOG_ERROR("%{public}s: clear router callback failed", __FUNCTION__);
+    }
+    g_leExAdvPendingParamHandle = GAP_LE_ADV_HANDLE_MAX + 1;
+    g_leExAdvPendingRemoveHandle = GAP_LE_ADV_HANDLE_MAX + 1;
 }
 
 void GapLeAdvCallbackDeinit(void)
 {
     (void)memset_s(&g_leAdvCallback, sizeof(g_leAdvCallback), 0x00, sizeof(g_leAdvCallback));
     (void)memset_s(&g_leExAdvCallback, sizeof(g_leExAdvCallback), 0x00, sizeof(g_leExAdvCallback));
+    if (memset_s(&g_leExAdvRouterCallback, sizeof(g_leExAdvRouterCallback), 0x00,
+            sizeof(g_leExAdvRouterCallback)) != EOK) {
+        LOG_ERROR("%{public}s: clear router callback failed", __FUNCTION__);
+    }
+    g_leExAdvPendingParamHandle = GAP_LE_ADV_HANDLE_MAX + 1;
+    g_leExAdvPendingRemoveHandle = GAP_LE_ADV_HANDLE_MAX + 1;
 }
 
 static bool GapFindExAdvInfoByAdvHandle(void *nodeData, void *param)
@@ -135,6 +166,31 @@ int GAP_DeregisterExAdvCallback(void)
     (void)memset_s(
         &g_leExAdvCallback.callback, sizeof(g_leExAdvCallback.callback), 0x00, sizeof(g_leExAdvCallback.callback));
     g_leExAdvCallback.context = NULL;
+    return GAP_SUCCESS;
+}
+
+int GAP_RegisterExAdvRouterCallback(const GapExAdvRouterCallback *callback, void *context)
+{
+    LOG_INFO("%{public}s:%{public}s", __FUNCTION__, callback ? "register" : "NULL");
+    if (callback == NULL) {
+        if (memset_s(&g_leExAdvRouterCallback.callback, sizeof(g_leExAdvRouterCallback.callback), 0x00,
+                sizeof(g_leExAdvRouterCallback.callback)) != EOK) {
+            return GAP_ERR_INVAL_PARAM;
+        }
+    } else {
+        g_leExAdvRouterCallback.callback = *callback;
+    }
+    g_leExAdvRouterCallback.context = context;
+    return GAP_SUCCESS;
+}
+
+int GAP_DeregisterExAdvRouterCallback(void)
+{
+    if (memset_s(&g_leExAdvRouterCallback.callback, sizeof(g_leExAdvRouterCallback.callback), 0x00,
+            sizeof(g_leExAdvRouterCallback.callback)) != EOK) {
+        return BT_OPERATION_FAILED;
+    }
+    g_leExAdvRouterCallback.context = NULL;
     return GAP_SUCCESS;
 }
 
@@ -358,7 +414,11 @@ static int GapLeBuildAndSendExtendedAdvertisingParameters(
     hciCmdParam.secondaryAdvertisingPHY = advExParam.secondaryAdvPhy;
     hciCmdParam.advertisingSID = advExParam.advSid;
     hciCmdParam.scanRequestNotificationEnable = advExParam.scanRequestNotifyEnable;
-    return HCI_LeSetExtendedAdvertisingParameters(&hciCmdParam);
+    int ret = HCI_LeSetExtendedAdvertisingParameters(&hciCmdParam);
+    if (ret == HCI_SUCCESS) {
+        g_leExAdvPendingParamHandle = advHandle;
+    }
+    return ret;
 }
 
 static int GapLeSetExtendedAdvertisingParameters(
@@ -462,8 +522,8 @@ static int GapLeSetExtendedAdvertisingParametersV2(const GapExAdvParamV2 *param)
     if (param == NULL) {
         return GAP_ERR_INVAL_PARAM;
     }
-
-    int ret = GapLeCheckExtendedAdvertisingParamsV2(param);
+    int ret = GAP_SUCCESS;
+    ret = GapLeCheckExtendedAdvertisingParamsV2(param);
     if (ret != GAP_SUCCESS) {
         return ret;
     }
@@ -478,7 +538,11 @@ static int GapLeSetExtendedAdvertisingParametersV2(const GapExAdvParamV2 *param)
 
     HciLeSetExtendedAdvertisingParametersV2Param hciCmdParam;
     GapLeFillExtendedAdvertisingParametersV2Frame(param, &hciCmdParam);
-    return HCI_LeSetExtendedAdvertisingParametersV2(&hciCmdParam);
+    ret = HCI_LeSetExtendedAdvertisingParametersV2(&hciCmdParam);
+    if (ret == HCI_SUCCESS) {
+        g_leExAdvPendingParamHandle = param->advHandle;
+    }
+    return ret;
 }
 
 NO_SANITIZE("cfi")
@@ -491,6 +555,12 @@ void GapLeSetExtendedAdvertisingParametersComplete(const HciLeSetExtendedAdverti
     if (g_leExAdvCallback.callback.exAdvSetParamResult) {
         g_leExAdvCallback.callback.exAdvSetParamResult(
             param->status, param->selectedTxPower, g_leExAdvCallback.context);
+    }
+    uint8_t handle = g_leExAdvPendingParamHandle;
+    g_leExAdvPendingParamHandle = GAP_LE_ADV_HANDLE_MAX + 1;
+    if (handle <= GAP_LE_ADV_HANDLE_MAX && g_leExAdvRouterCallback.callback.exAdvSetParamResult != NULL) {
+        g_leExAdvRouterCallback.callback.exAdvSetParamResult(
+            param->status, handle, param->selectedTxPower, g_leExAdvRouterCallback.context);
     }
 }
 
@@ -800,6 +870,12 @@ void GapLeRemoveAdvertisingSetComplete(const HciLeRemoveAdvertisingSetReturnPara
     if (g_leExAdvCallback.callback.exAdvRemoveHandleResult) {
         g_leExAdvCallback.callback.exAdvRemoveHandleResult(param->status, g_leExAdvCallback.context);
     }
+    uint8_t handle = g_leExAdvPendingRemoveHandle;
+    g_leExAdvPendingRemoveHandle = GAP_LE_ADV_HANDLE_MAX + 1;
+    if (handle <= GAP_LE_ADV_HANDLE_MAX && g_leExAdvRouterCallback.callback.exAdvRemoveHandleResult != NULL) {
+        g_leExAdvRouterCallback.callback.exAdvRemoveHandleResult(
+            param->status, handle, g_leExAdvRouterCallback.context);
+    }
 }
 
 static int GapLeClearAdvertisingSets(void)
@@ -851,7 +927,11 @@ static int GapLeRemoveAdvertisingSet(uint8_t advHandle)
 {
     HciLeRemoveAdvertisingSetParam hciCmdParam;
     hciCmdParam.advertisingHandle = advHandle;
-    return HCI_LeRemoveAdvertisingSet(&hciCmdParam);
+    int ret = HCI_LeRemoveAdvertisingSet(&hciCmdParam);
+    if (ret == HCI_SUCCESS) {
+        g_leExAdvPendingRemoveHandle = advHandle;
+    }
+    return ret;
 }
 
 int GAP_LeExAdvRemoveSet(uint8_t advHandle)
@@ -911,6 +991,13 @@ void GapOnLeAdvertisingSetTerminated(const HciLeAdvertisingSetTerminatedEventPar
             eventParam->connectionHandle,
             eventParam->numCompletedExtendedAdvertisingEvents,
             g_leExAdvCallback.context);
+    }
+    if (g_leExAdvRouterCallback.callback.exAdvTerminatedAdvSet != NULL) {
+        g_leExAdvRouterCallback.callback.exAdvTerminatedAdvSet(eventParam->status,
+            eventParam->advertisingHandle,
+            eventParam->connectionHandle,
+            eventParam->numCompletedExtendedAdvertisingEvents,
+            g_leExAdvRouterCallback.context);
     }
 }
 

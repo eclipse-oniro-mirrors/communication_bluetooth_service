@@ -73,6 +73,33 @@ int BTSTACK_API BTM_Disable(int controller);
  */
 bool BTSTACK_API BTM_IsEnabled(int controller);
 
+/**
+ * @brief Check whether any LE connection attempt is in progress.
+ *
+ * @return Returns <b>true</b> while an LE create connection is outstanding.
+ */
+bool BTSTACK_API BTM_IsLeConnectionPending(void);
+
+/**
+ * @brief Suspend the whitelist auto-reconnect while a scan demand is active,
+ * so a controller that cannot run scan and initiator concurrently is never
+ * asked to. Refcounted: a start request issued during the suspension is
+ * deferred and re-armed by the last BTM_ResumeLeAutoConnect.
+ */
+/* Reserved for the scan-arbiter integration: suspend/resume the whitelist
+ * auto-reconnect while a coexistent scanner owns the initiator slot. In-repo
+ * consumers arrive with that integration; until then these are intentionally
+ * inert public entry points. */
+int BTSTACK_API BTM_SuspendLeAutoConnect(void);
+int BTSTACK_API BTM_ResumeLeAutoConnect(void);
+/**
+ * @brief Check whether the whitelist auto-reconnect has a create connection
+ * in flight.
+ *
+ * @return Returns <b>true</b> while the auto-reconnect create is outstanding.
+ */
+bool BTSTACK_API BTM_IsLeAutoConnectPending(void);
+
 typedef struct {
     void (*hciFailure)(void *context);
 } BtmCallbacks;
@@ -568,6 +595,14 @@ bool BTSTACK_API BTM_IsControllerSupportLeReadPhy();
 bool BTSTACK_API BTM_IsControllerSupportLeExtendedAdvertising();
 
 /**
+ * @brief Determine whether the local controller supports LE Extended Create
+ * Connection (0x2043, Supported Commands octet 37 bit 7).
+ *
+ * @return Returns <b>true</b> if supported; otherwise returns <b>false</b>.
+ */
+bool BTSTACK_API BTM_IsControllerSupportLeExtendedCreateConnection();
+
+/**
  * @brief Determine whether the local controller supports LE Periodic Advertising.
  *
  * @return Returns <b>true</b> if supported; otherwise returns <b>false</b>.
@@ -864,6 +899,28 @@ bool BTSTACK_API BTM_IsControllerSupportPawrAdvertiser();
 bool BTSTACK_API BTM_IsControllerSupportPawrScanner();
 
 /**
+ * @brief Determine whether the local controller supports LE Extended Scan Parameters
+ *        (Supported Commands octet 37 bit 5).
+ *
+ * Read from the cached HCI_Read_Local_Supported_Commands result populated during
+ * BTM setup. Gates the extended-scan fallback when the legacy scan commands are
+ * rejected with Command Disallowed.
+ * @return Returns <b>true</b> if supported; otherwise returns <b>false</b>.
+ */
+bool BTSTACK_API BTM_IsControllerSupportLeSetExtendedScanParameters();
+
+/**
+ * @brief Determine whether the local controller supports LE Extended Scan Enable
+ *        (Supported Commands octet 37 bit 6).
+ *
+ * Read from the cached HCI_Read_Local_Supported_Commands result populated during
+ * BTM setup. Paired with BTM_IsControllerSupportLeSetExtendedScanParameters() as
+ * the extended-scan fallback capability gate.
+ * @return Returns <b>true</b> if supported; otherwise returns <b>false</b>.
+ */
+bool BTSTACK_API BTM_IsControllerSupportLeSetExtendedScanEnable();
+
+/**
  * @brief Get the cached LE Read Antenna Information result (7.8.87).
  *
  * The result is read during controller bring-up when the controller supports
@@ -1020,6 +1077,33 @@ void BTSTACK_API BTM_AddLePairedDevice(const BtmLePairedDevice *device);
  * @param addr The address of the removing device.
  */
 void BTSTACK_API BTM_RemoveLePairedDevice(const BtAddr *addr);
+
+/**
+ * @brief Whether the address is a bonded LE identity programmed in the
+ * resolving list. Gate for the 7.8.66 Peer_Address_Type identity forms
+ * (0x02/0x03): true only when the address matches a paired block (by primary
+ * address or by identity) that carries a non-zero identity and is programmed
+ * in the controller resolving list.
+ *
+ * @param addr The address to check.
+ * @return true if the address is a bond identity usable as an identity type.
+ */
+bool BTSTACK_API BtmIsLeBondIdentityAddress(const BtAddr *addr);
+
+/* Remember that the identity-form (0x02/0x03) create wedges for this bond
+ * and the plain form connected: the identity upgrade is bypassed for the
+ * bond for the rest of the process lifetime. */
+void BTSTACK_API BtmMarkLeBondPlainConnectOnly(const BtAddr *addr);
+
+/* 7885 unit 2: true when the address matches a paired block by primary
+ * address or by identity (byte compare, type-insensitive). Used by the
+ * connection-complete handlers to keep bonded peers in the Filter Accept
+ * List for auto reconnect.
+ *
+ * @param addr The address to check.
+ * @return true if a bond record exists for the address (or its identity).
+ */
+bool BTSTACK_API BtmIsLeBondedDevice(const BtAddr *addr);
 
 #define OWN_ADDRESS_TYPE_PUBLIC 0x00
 #define OWN_ADDRESS_TYPE_RANDOM 0x01

@@ -44,6 +44,18 @@ StackAttSrc = [
   "src/att/att_send_response.c",
 ]
 
+StackGattSrc = [
+  "src/gatt/gatt_client_connection.cpp",
+  "src/gatt/gatt_client_db.cpp",
+  "src/gatt/gatt_client_discovery.cpp",
+  "src/gatt/gatt_client_events.cpp",
+  "src/gatt/gatt_client_manager.cpp",
+  "src/gatt/gatt_db_hash.cpp",
+  "src/gatt/gatt_server_db_read.cpp",
+  "src/gatt/gatt_server_manager.cpp",
+  "src/gatt/gatt_server_read_phy.cpp",
+]
+
 StackAvctpSrc = [
   "src/avctp/avctp_api.c",
   "src/avctp/avctp_br_act.c",
@@ -174,6 +186,8 @@ StackHciSrc = [
   "src/hci/evt/hci_evt_le.c",
   "src/hci/evt/hci_evt_le_cmd_complete.c",
   "src/hci/hci_failure.c",
+  "src/hci/hci_le_vendor_capabilities.c",
+  "src/hci/hci_le_vendor_packets.c",
   "src/hci/hci_vendor_if.c",
 ]
 
@@ -237,11 +251,13 @@ StackBtifSrc = [
   "src/btif/entry/btif_dispatch.cpp",
   "src/btif/common/btif_task_scheduler.cpp",
   "src/btif/common/btif_util.cpp",
+  "src/btif/common/btif_storage_adapter.cpp",
   "src/btif/core/core_adapter_controller.cpp",
   "src/btif/core/core_device_store.cpp",
   "src/btif/core/core_discovery_manager.cpp",
   "src/btif/core/core_discovery_state_machine.cpp",
   "src/btif/core/core_pairing_manager.cpp",
+  "src/btif/core/core_pairing_manager_register.cpp",
   "src/btif/core/core_sdp_discovery.cpp",
   "src/btif/core/core_callbacks.cpp",
   "src/btif/core/core_runtime.cpp",
@@ -256,7 +272,12 @@ StackBtifSrc = [
   "src/btif/profiles/hid/hid_device.cpp",
   "src/btif/core/core_ble_scan_policy.cpp",
   "src/btif/core/core_ble_scanner.cpp",
+  "src/btif/core/core_ble_discovery.cpp",
   "src/btif/core/core_br_scanner.cpp",
+  "src/btif/core/core_ble_adv_cache.cpp",
+  "src/btif/core/core_ble_adv_cod.cpp",
+  "src/btif/core/core_ble_scan_filter_internal.cpp",
+  "src/btif/core/core_ble_scan_filter.cpp",
   "src/btif/profiles/ble/ble_advertiser.cpp",
   "src/btif/profiles/pan/pan.cpp",
   "src/btif/profiles/sdp/sdp.cpp",
@@ -356,7 +377,7 @@ ohos_shared_library("btstack") {
   configs = [ ":btstack_config" ]
   public_configs = [ ":btstack_public_config" ]
 
-  sources = PlatformSrc + StackAttSrc + StackAvctpSrc + StackAvdtpSrc +
+  sources = PlatformSrc + StackAttSrc + StackGattSrc + StackAvctpSrc + StackAvdtpSrc +
             StackBtmSrc + StackGapSrc + StackHciSrc + StackL2capSrc +
             StackRfcommSrc + StackSdpSrc + StackSmpSrc + StackIsoSrc + StackCsSrc +
             StackBtifSrc

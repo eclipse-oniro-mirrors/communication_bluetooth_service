@@ -14,6 +14,7 @@
  */
 
 #include "btif/core/core_adapter_controller.h"
+#include "btif/profiles/gatt/gatt_common.h"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +27,7 @@
 #include "alarm.h"
 #include "btif/common/btif_constants.h"
 #include "btif/common/btif_task_scheduler.h"
+#include "btif/common/bt_log_addr.h"
 #include "btif/core/core_callbacks.h"
 #include "btif/core/core_device_store.h"
 #include "btif/core/core_discovery_manager.h"
@@ -36,6 +38,7 @@
 #include "btstack.h"
 #include "gap_comm.h"
 #include "gap_if.h"
+#include "gap_le_if.h"
 #include "hci/hci_error.h"
 #include "log.h"
 #include "securec.h"
@@ -72,6 +75,7 @@ struct CoreAdapterController::State {
     bt_scan_mode_t scanMode = BT_SCAN_MODE_CONNECTABLE;
     std::array<char, GAP_NAME_SIZE_MAX + 1> localName = {};
     size_t localNameLength = 0;
+    std::mutex localNameMutex;
     bt_os_callouts_t *osCallouts = nullptr;
     bool btmInitialized = false;
     bool aclCallbackRegistered = false;
@@ -276,6 +280,8 @@ void OnLeAclConnectionComplete(
     if (addr == nullptr) {
         return;
     }
+    HILOGI("LE ACL complete handle=0x%{public}04x status=0x%{public}02x addr=%{public}s",
+        connectionHandle, status, BtLogAnonAddr(CoreUtil::ToRawAddress(*addr).ToString()).c_str());
     RawAddress address = CoreUtil::ToRawAddress(*addr);
     if (status != HCI_SUCCESS) {
         NotifyAclState(BT_STATUS_FAIL, address, BT_ACL_STATE_DISCONNECTED, status, BT_TRANSPORT_LE);
@@ -293,6 +299,8 @@ void OnLeAclConnectionComplete(
 void OnLeAclDisconnectionComplete(uint8_t status, uint16_t connectionHandle, uint8_t reason, void *context)
 {
     (void)context;
+    HILOGI("LE ACL disconnect handle=0x%{public}04x status=0x%{public}02x reason=0x%{public}02x",
+        connectionHandle, status, reason);
     RawAddress address;
     bool found = false;
     {
@@ -497,17 +505,23 @@ static int CoreBootstrapSetOsCallouts(bt_os_callouts_t *callouts)
 
 static int ApplyLocalNameOnEnable()
 {
-    auto &state = ::CoreAdapterController::GetInstance().GetState();
-    if (state.localNameLength == 0) {
-        const char *defaultName = bluetooth::btif::kDefaultLocalName;
-        if (memcpy_s(state.localName.data(), sizeof(state.localName), defaultName, std::strlen(defaultName)) != EOK) {
-            HILOGE("copy default local name failed");
-            return BT_STATUS_FAIL;
+    std::string name;
+    {
+        auto &state = ::CoreAdapterController::GetInstance().GetState();
+        std::lock_guard<std::mutex> lock(state.localNameMutex);
+        if (state.localNameLength == 0) {
+            const char *defaultName = bluetooth::btif::kDefaultLocalName;
+            if (memcpy_s(state.localName.data(), sizeof(state.localName),
+                defaultName, std::strlen(defaultName)) != EOK) {
+                HILOGE("copy default local name failed");
+                return BT_STATUS_FAIL;
+            }
+            state.localNameLength = std::strlen(defaultName);
         }
-        state.localNameLength = std::strlen(defaultName);
+        name.assign(state.localName.data(), state.localNameLength);
     }
-    int nameResult = GAPIF_SetLocalName(state.localName.data(), static_cast<int>(state.localNameLength));
-    HILOGI("reapply local name len=%{public}d ret=%{public}d", static_cast<int>(state.localNameLength), nameResult);
+    int nameResult = GAPIF_SetLocalName(name.c_str(), static_cast<int>(name.size()));
+    HILOGI("reapply local name len=%{public}zu ret=%{public}d", name.size(), nameResult);
     return BT_STATUS_SUCCESS;
 }
 
@@ -546,6 +560,22 @@ static int CoreBootstrapEnable()
 
     int bondableResult = GAPIF_SetBondableMode(1);
     HILOGI("set bondable mode ret=%{public}d", bondableResult);
+    /* GAPIF_SetBondableMode only covers BR/EDR (g_gapMng.bredr.bondableMode);
+     * the LE field defaults to non-bondable and would strip the bonding bit
+     * from every pair feature reply, dropping the peer LTK. bt_by DmEnable
+     * pairs this call with GAPIF_LeSetBondMode(GAP_BONDABLE_MODE). */
+    int leBondModeResult = GAPIF_LeSetBondMode(GAP_BONDABLE_MODE);
+    HILOGI("set LE bond mode ret=%{public}d", leBondModeResult);
+    /* Reset the LE pair-feature policy on every enable so stale inputs from a
+     * previous session cannot leak into a new pairing. The full-policy reset
+     * also restores the key-distribution defaults the adapter push overrides. */
+    const CorePairingManager::LePairFeaturePolicy resetPolicy = {
+        GAP_IO_NOINPUTNOOUTPUT,
+        GAP_LE_AUTH_REQ_BONDING | GAP_LE_AUTH_REQ_BIT_SC,
+        static_cast<uint8_t>(GAP_LE_KEY_DIST_ENC_KEY | GAP_LE_KEY_DIST_ID_KEY),
+        static_cast<uint8_t>(GAP_LE_KEY_DIST_ENC_KEY | GAP_LE_KEY_DIST_ID_KEY),
+    };
+    ::CorePairingManager::SetLePairFeaturePolicy(resetPolicy);
     if (::CorePairingManager::SetSecurityMode() != BT_SUCCESS) {
         return BT_STATUS_FAIL;
     }
@@ -553,6 +583,7 @@ static int CoreBootstrapEnable()
         !::CoreDiscoveryManager::RegisterCallback()) {
         return BT_STATUS_FAIL;
     }
+    ::CorePairingManager::FeedBtmBondsOnEnable();
     int nameResult = ApplyLocalNameOnEnable();
     if (nameResult != BT_STATUS_SUCCESS) {
         return nameResult;
@@ -565,6 +596,13 @@ static int CoreBootstrapDisable()
 {
     CancelBondedNameReplay();
     ::CoreDiscoveryManager::Stop();
+    /* Explicit pairing teardown before the controller goes down: stranded
+     * BONDING states and attempt generations outlive the disable and would
+     * refuse or misclassify the next session's bonds. */
+    ::CorePairingManager::ResetStateOnBtOff();
+    /* The peer address type registry is rebuilt per session from LE connect
+     * events; stale entries must not survive the off/on cycle. */
+    BtifStorageClearRemoteAddrType();
     if (::CoreAdapterController::GetInstance().GetState().btmInitialized) {
         BTM_Disable(LE_CONTROLLER);
         BTM_Disable(BREDR_CONTROLLER);
@@ -703,20 +741,25 @@ static int SetAdapterScanModeProperty(const bt_property_t *property)
 
 static int SetAdapterLocalNameProperty(const bt_property_t *property)
 {
-    auto &state = ::CoreAdapterController::GetInstance().GetState();
     if (property->len == 0 || property->len > GAP_NAME_SIZE_MAX) {
         return BT_STATUS_PARM_INVALID;
     }
-    if (memset_s(state.localName.data(), sizeof(state.localName), 0, sizeof(state.localName)) != EOK) {
-        HILOGE("clear local name buffer failed");
-        return BT_STATUS_PARM_INVALID;
+    auto &state = ::CoreAdapterController::GetInstance().GetState();
+    std::string name;
+    {
+        std::lock_guard<std::mutex> lock(state.localNameMutex);
+        if (memset_s(state.localName.data(), sizeof(state.localName), 0, sizeof(state.localName)) != EOK) {
+            HILOGE("clear local name buffer failed");
+            return BT_STATUS_PARM_INVALID;
+        }
+        if (memcpy_s(state.localName.data(), sizeof(state.localName), property->val, property->len) != EOK) {
+            HILOGE("copy adapter local name failed");
+            return BT_STATUS_PARM_INVALID;
+        }
+        state.localNameLength = property->len;
+        name.assign(state.localName.data(), state.localNameLength);
     }
-    if (memcpy_s(state.localName.data(), sizeof(state.localName), property->val, property->len) != EOK) {
-        HILOGE("copy adapter local name failed");
-        return BT_STATUS_PARM_INVALID;
-    }
-    state.localNameLength = property->len;
-    if (GAPIF_SetLocalName(state.localName.data(), static_cast<int>(state.localNameLength)) != BT_SUCCESS) {
+    if (GAPIF_SetLocalName(name.c_str(), static_cast<int>(name.size())) != BT_SUCCESS) {
         return BT_STATUS_FAIL;
     }
     return BT_STATUS_SUCCESS;
@@ -747,45 +790,101 @@ static int CoreBootstrapCancelDiscovery()
     return ::CoreDiscoveryManager::Cancel();
 }
 
+/* Cached-name miss: kick a fresh name request and report unsupported. */
+static int ReportRemoteNameUnavailable(RawAddress *remoteAddress)
+{
+    HILOGW("%{public}s: no cached name", __FUNCTION__);
+    ::CoreDiscoveryManager::RequestRemoteName(*remoteAddress);
+    if (CoreCallbackRegistry::HasRemoteDeviceProperties()) {
+        CoreCallbackRegistry::NotifyRemoteDeviceProperties(BT_STATUS_UNSUPPORTED, remoteAddress, 0, nullptr);
+    }
+    return BT_STATUS_UNSUPPORTED;
+}
+
+static int CopyRemoteDeviceName(const RawAddress *remoteAddress, bt_bdname_t *deviceName, size_t *nameLength)
+{
+    std::string name;
+    if (!::CoreDeviceStore::GetName(*remoteAddress, name) || name.empty()) {
+        return ReportRemoteNameUnavailable(const_cast<RawAddress *>(remoteAddress));
+    }
+    *nameLength = name.size();
+    if (*nameLength > GAP_NAME_SIZE_MAX) {
+        *nameLength = GAP_NAME_SIZE_MAX;
+    }
+    if (memcpy_s(deviceName->name, sizeof(deviceName->name), name.data(), *nameLength) != EOK) {
+        HILOGE("copy remote device name failed");
+        return BT_STATUS_PARM_INVALID;
+    }
+    return BT_STATUS_SUCCESS;
+}
+
+/* Persisted per-device evidence (class of device, transport) so the paired
+ * list renders icon/type and stays clickable at boot, before any fresh
+ * discovery has repopulated the runtime cache. */
+struct RemoteDeviceEvidence {
+    uint32_t classOfDevice = 0;
+    bool hasClassOfDevice = false;
+    bt_device_type_t deviceType = BT_DEVICE_DEVTYPE_BREDR;
+};
+
+static RemoteDeviceEvidence LookupRemoteDeviceEvidence(const RawAddress *remoteAddress)
+{
+    RemoteDeviceEvidence evidence;
+    for (const auto &record : ::CoreDeviceStore::Snapshot()) {
+        if (std::equal(record.address.begin(), record.address.end(), remoteAddress->address)) {
+            if (record.hasCod) {
+                evidence.classOfDevice = record.cod;
+                evidence.hasClassOfDevice = true;
+            }
+            if (record.transport == BT_TRANSPORT_LE) {
+                evidence.deviceType = BT_DEVICE_DEVTYPE_BLE;
+            }
+            break;
+        }
+    }
+    return evidence;
+}
+
 static int CoreBootstrapGetRemoteDeviceProperties(RawAddress *remoteAddress)
 {
     if (remoteAddress == nullptr) {
         return BT_STATUS_PARM_INVALID;
     }
-    std::string name;
-    if (!::CoreDeviceStore::GetName(*remoteAddress, name) || name.empty()) {
-        HILOGW("%{public}s: no cached name", __FUNCTION__);
-        ::CoreDiscoveryManager::RequestRemoteName(*remoteAddress);
-        if (CoreCallbackRegistry::HasRemoteDeviceProperties()) {
-            CoreCallbackRegistry::NotifyRemoteDeviceProperties(BT_STATUS_UNSUPPORTED, remoteAddress, 0, nullptr);
-        }
-        return BT_STATUS_UNSUPPORTED;
-    }
-
     bt_bdname_t deviceName = {};
-    size_t nameLength = name.size();
-    if (nameLength > GAP_NAME_SIZE_MAX) {
-        nameLength = GAP_NAME_SIZE_MAX;
+    size_t nameLength = 0;
+    int ret = CopyRemoteDeviceName(remoteAddress, &deviceName, &nameLength);
+    if (ret != BT_STATUS_SUCCESS) {
+        return ret;
     }
-    if (memcpy_s(deviceName.name, sizeof(deviceName.name), name.data(), nameLength) != EOK) {
-        HILOGE("copy remote device name failed");
-        return BT_STATUS_PARM_INVALID;
-    }
+    /* Not const: property entries point at these fields (synchronous callback). */
+    RemoteDeviceEvidence evidence = LookupRemoteDeviceEvidence(remoteAddress);
 
-    std::array<bt_property_t, bluetooth::btif::kNamePropertyCount> properties = {};
+    std::array<bt_property_t, bluetooth::btif::kRemotePropertyCount> properties = {};
     properties[0].type = BT_PROPERTY_BDADDR;
     properties[0].len = sizeof(*remoteAddress);
     properties[0].val = remoteAddress;
     properties[1].type = BT_PROPERTY_BDNAME;
     properties[1].len = static_cast<int>(nameLength);
     properties[1].val = &deviceName;
+    int count = 2;
+    if (evidence.hasClassOfDevice) {
+        properties[count].type = BT_PROPERTY_CLASS_OF_DEVICE;
+        properties[count].len = sizeof(evidence.classOfDevice);
+        properties[count].val = &evidence.classOfDevice;
+        count++;
+    }
+    properties[count].type = BT_PROPERTY_TYPE_OF_DEVICE;
+    properties[count].len = sizeof(evidence.deviceType);
+    properties[count].val = &evidence.deviceType;
+    count++;
 
     HILOGI(
-        "remote device properties addr=%{public}s nameLen=%{public}d", remoteAddress->ToLogString().c_str(),
-        static_cast<int>(nameLength));
+        "remote device properties addr=%{public}s nameLen=%{public}d cod=0x%{public}x type=%{public}d",
+        remoteAddress->ToLogString().c_str(), static_cast<int>(nameLength), evidence.classOfDevice,
+        static_cast<int>(evidence.deviceType));
     if (CoreCallbackRegistry::HasRemoteDeviceProperties()) {
         CoreCallbackRegistry::NotifyRemoteDeviceProperties(
-            BT_STATUS_SUCCESS, remoteAddress, PROPERTY_NUM_BDADDR_BDNAME, properties.data());
+            BT_STATUS_SUCCESS, remoteAddress, count, properties.data());
     }
     return BT_STATUS_SUCCESS;
 }
@@ -1136,6 +1235,22 @@ static void CoreFillInterfaceTable(bt_interface_t *iface)
     FillCoreInterface(iface);
     FillExtensionInterface(iface);
 }
+
+std::string CoreGetLocalDeviceNameCopy()
+{
+    auto &state = CoreAdapterController::GetInstance().GetState();
+    std::lock_guard<std::mutex> lock(state.localNameMutex);
+    return std::string(state.localName.data(), state.localNameLength);
+}
+
+const char *CoreGetLocalDeviceName()
+{
+    /* Per-thread snapshot: first call initializes, later calls on the same
+     * thread reuse the buffer so the returned c_str stays stable. */
+    static thread_local std::string name = CoreGetLocalDeviceNameCopy();
+    return name.c_str();
+}
+
 int CoreAdapterController::Init(
     bt_callbacks_t *callbacks, bool guestMode, bool isCommonCriteriaMode, int configCompareResult,
     const char **initFlags, bool isAtv)

@@ -20,25 +20,56 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <set>
+#include <string>
 
 #include "btif/common/btif_constants.h"
 #include "btif/common/btif_task_scheduler.h"
+#include "btif/common/bt_log_addr.h"
+#include "btif/core/core_ble_adv_cache.h"
+#include "btif/core/core_ble_adv_cod.h"
+#include "btif/core/core_ble_discovery.h"
+#include "btif/core/core_ble_scan_filter.h"
 #include "btif/core/core_ble_scan_policy.h"
 #include "btif/core/core_pairing_manager.h"
+#include "btif/core/core_sdp_discovery.h"
+#include "btif/core/core_device_store.h"
+#include "btm/btm_le_sec.h"
+#include "btm.h"
 #include "btstack.h"
 #include "gap_comm.h"
 #include "gap_le_if.h"
+#include "hardware/bluetooth.h"
 #include "hci/hci_error.h"
 #include "log.h"
 #include "platform/include/alarm.h"
 #include "securec.h"
 
 using bluetooth::btif::CoreBleScanPolicy;
+using bluetooth::core::CoreApcfBatchscanConfigStorage;
+using bluetooth::core::CoreApcfBatchscanDisable;
+using bluetooth::core::CoreApcfBatchscanEnable;
+using bluetooth::core::CoreApcfBatchscanReadReports;
+using bluetooth::core::CoreApcfOnDiscoveryDemandChanged;
+using bluetooth::core::CoreApcfPassScanFilter;
+using bluetooth::core::CoreApcfScanFilterAdd;
+using bluetooth::core::CoreApcfScanFilterClear;
+using bluetooth::core::CoreApcfScanFilterEnable;
+using bluetooth::core::CoreApcfScanFilterParamSetup;
 
 namespace {
 
 using BleScanCaller = CoreBleScanPolicy::Caller;
 using BleScanParam = CoreBleScanPolicy::Param;
+
+/* Scanner ids handed out by RegisterScanner start at 1; 0 means "no scanner". */
+constexpr int SCANNER_ID_ALLOC_START = 1;
+/* Upper bound keeps the reported id inside the uint8_t the framework API
+ * reports through; 0 stays invalid and 0xFF stays the invalid sentinel. */
+constexpr int SCANNER_ID_MAX = 0xFE;
+/* Stage-timeout self-heal budget per scan session: after this many heal
+ * attempts the scanner gives up and faults (sticky) as before. */
+constexpr uint8_t K_SCAN_HEAL_MAX_COUNT = 3;
 
 }  // namespace
 
@@ -79,6 +110,10 @@ struct CoreBleScanner::State {
         GAP_SCAN_WINDOW_RANGE_MAX};
     CoreBleScanPolicy::Caller scanTrigger = CoreBleScanPolicy::Caller::NONE;
     uint8_t scanRetryCount = 0;
+    uint8_t scanHealCount = 0;
+    /* Mirror of bt_dm_scan g_leScanExtOnly (7.8.10 wedge lock): armed by the
+     * runtime fallback after the first legacy 0x0C; sticky, cleared only by
+     * the test hook. */
     bool extendedRetryTried = false;
     bool scanReconfigure = false;
     bool bleRoleSet = false;
@@ -88,6 +123,12 @@ struct CoreBleScanner::State {
     GapExScanCallback exScanCallback = {};
     AlarmPtr scanStageAlarm;
     uint32_t scanStageGeneration = 0;
+    // Connect-prep scan inhibit: a bounded pause of the whole scan while a
+    // dedicated create-connection is posted. Restores the dm-era
+    // bt_dm_le_scan_inhibit in the core scanner (7885).
+    bool scanInhibited = false;
+    AlarmPtr inhibitAlarm;
+    uint32_t inhibitGeneration = 0;
 };
 
 CoreBleScanner::CoreBleScanner() : state_(std::make_unique<State>())
@@ -196,6 +237,11 @@ static void DispatchToGattScanner(
     if (callbacks == nullptr || callbacks->scan_result_cb == nullptr) {
         return;
     }
+    // The scan-filter engine gates the report: APCF path forwards everything
+    // (controller pre-filtered); soft path applies the host filter snapshot.
+    if (!CoreApcfPassScanFilter(rawAddress, address->type, report.data, report.dataLen, report.rssi)) {
+        return;
+    }
     std::vector<uint8_t> data;
     if (report.data != nullptr && report.dataLen > 0) {
         data.assign(report.data, report.data + report.dataLen);
@@ -214,8 +260,38 @@ static void DispatchToGattScanner(
     }
 }
 
-void OnAdvertisingReport(
-    uint8_t advType, const BtAddr *address, GapAdvReportParam report, const BtAddr *currentAddress, void *context)
+/* ADV_IND 0x00, ADV_SCAN_IND 0x02, SCAN_RSP 0x04 (HCI LE Advertising Report event, spec Vol 4 Part E). */
+constexpr uint8_t K_ADV_REPORT_IND = 0x00;
+constexpr uint8_t K_ADV_REPORT_SCAN_IND = 0x02;
+constexpr uint8_t K_ADV_REPORT_SCAN_RSP = 0x04;
+
+/* Vol 4 Part E 7.7.65,13: the extended event_type is a flags bitfield, not the
+ * legacy enum; priority: scan response, directed, connectable + scannable,
+ * scannable, else non-connectable (mirrors the bt_by sink mapping). */
+static uint8_t MapExEventTypeToLegacy(uint8_t eventType)
+{
+    if (eventType & 0x08) {
+        return K_ADV_REPORT_SCAN_RSP;
+    }
+    if (eventType & 0x04) {
+        return 0x01;
+    }
+    if ((eventType & 0x03) == 0x03) {
+        return K_ADV_REPORT_IND;
+    }
+    if (eventType & 0x02) {
+        return K_ADV_REPORT_SCAN_IND;
+    }
+    return 0x03;
+}
+
+/* SeedBondedHidServiceUuids moved to core_ble_discovery (report hand-off). */
+
+/* scannerAdvType reaches scan_result_cb verbatim (legacy enum or extended
+ * bitfield); discoveryAdvType is the legacy enum used by the ADV+SCAN_RSP
+ * merge, so extended complete reports must be mapped by the caller. */
+static void OnAdvertisingReportSplit(uint8_t scannerAdvType, uint8_t discoveryAdvType,
+    const BtAddr *address, GapAdvReportParam report, const BtAddr *currentAddress, void *context)
 {
     (void)currentAddress;
     (void)context;
@@ -224,22 +300,46 @@ void OnAdvertisingReport(
     }
 
     RawAddress rawAddress = ToRawAddress(*address);
-    DispatchToGattScanner(advType, address, report, rawAddress);
+    DispatchToGattScanner(scannerAdvType, address, report, rawAddress);
+    // Discovery channel hand-off: gating, ADV+SCAN_RSP merge, cod synthesis
+    // and device-found delivery live in the core_ble_discovery module.
+    CoreBleDiscovery::HandleScanReport(discoveryAdvType, address, report.rssi, report.data, report.dataLen);
+}
+
+void OnAdvertisingReport(
+    uint8_t advType, const BtAddr *address, GapAdvReportParam report, const BtAddr *currentAddress, void *context)
+{
+    OnAdvertisingReportSplit(advType, advType, address, report, currentAddress, context);
 }
 
 void OnExtendedAdvertisingReport(
     uint8_t advType, const BtAddr *address, GapExAdvReportParam report, const BtAddr *currentAddress, void *context)
 {
+    if (address == nullptr) {
+        return;
+    }
     GapAdvReportParam legacyReport = {};
     legacyReport.dataLen = report.dataLen;
     legacyReport.data = report.data;
     legacyReport.rssi = report.rssi;
-    OnAdvertisingReport(advType, address, legacyReport, currentAddress, context);
+
+    /* Vol 4 Part E 7.7.65,13: bit5-6 is Data_Status; the discovery merge uses
+     * complete data only and drops fragments without reassembly (as the bt_by
+     * sink does), while the GATT scanner keeps every raw report for its apps. */
+    const uint8_t dataStatus = (advType >> 5) & 0x03;
+    if (dataStatus != 0x00) {
+        DispatchToGattScanner(advType, address, legacyReport, ToRawAddress(*address));
+        return;
+    }
+    OnAdvertisingReportSplit(advType, MapExEventTypeToLegacy(advType), address, legacyReport,
+        currentAddress, context);
 }
 
 void AdvanceScanStateLocked();
 void HandleScanParamComplete(uint8_t status);
 void HandleScanEnableComplete(uint8_t status);
+void ApplyCallerChangeLocked();
+bool RequestScanParam();
 
 void OnExtendedScanParamResult(uint8_t status, void *context)
 {
@@ -359,14 +459,16 @@ void RemoveCallerLocked(BleScanCaller caller)
 
 bool NeedScanLocked()
 {
-    return ::CoreBleScanner::GetInstance().GetState().scanPolicy.NeedScan();
+    return ::CoreBleScanner::GetInstance().GetState().scanPolicy.NeedScan() &&
+        !::CoreBleScanner::GetInstance().GetState().scanInhibited;
 }
 
 void ResetScanSessionLocked()
 {
-    ::CoreBleScanner::GetInstance().GetState().scanMode = BleScanMode::LEGACY;
-    ::CoreBleScanner::GetInstance().GetState().extendedRetryTried = false;
+    /* scanMode/extendedRetryTried are NOT reset here: the extOnly wedge lock
+     * survives sessions, mirroring bt_dm_scan g_leScanExtOnly. */
     ::CoreBleScanner::GetInstance().GetState().scanRetryCount = 0;
+    ::CoreBleScanner::GetInstance().GetState().scanHealCount = 0;
 }
 
 void ActivateScanCallerLocked(BleScanCaller caller)
@@ -404,7 +506,9 @@ void FailScan(const char *stage, int status, bool allowExtendedFallback = false)
         ::CoreBleScanner::GetInstance().GetState().scanPolicy.GetCallerMask());
 
     if (allowExtendedFallback && ::CoreBleScanner::GetInstance().GetState().scanMode == BleScanMode::LEGACY &&
-        !::CoreBleScanner::GetInstance().GetState().extendedRetryTried && status == HCI_COMMAND_DISALLOWED) {
+        !::CoreBleScanner::GetInstance().GetState().extendedRetryTried && status == HCI_COMMAND_DISALLOWED &&
+        BTM_IsControllerSupportLeSetExtendedScanParameters() &&
+        BTM_IsControllerSupportLeSetExtendedScanEnable()) {
         ::CoreBleScanner::GetInstance().GetState().extendedRetryTried = true;
         ::CoreBleScanner::GetInstance().GetState().scanMode = BleScanMode::EXTENDED;
         ::CoreBleScanner::GetInstance().GetState().scanState = BleScanState::IDLE;
@@ -414,6 +518,7 @@ void FailScan(const char *stage, int status, bool allowExtendedFallback = false)
         HILOGI(
             "BLE legacy scan 0x0c, retry with extended scan callers=0x%{public}02x",
             ::CoreBleScanner::GetInstance().GetState().scanPolicy.GetCallerMask());
+        HILOGW("BLE scan: this board wedges the legacy scan pair - locked to extended");
         AdvanceScanStateLocked();
         return;
     }
@@ -445,6 +550,8 @@ void CancelScanStageTimeoutLocked()
     }
 }
 
+void ArmScanStageTimeoutLocked();
+
 void OnScanStageTimeout(void *context)
 {
     uint32_t generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context));
@@ -462,7 +569,41 @@ void OnScanStageTimeout(void *context)
         ScanStateName(::CoreBleScanner::GetInstance().GetState().scanState),
         static_cast<int>(::CoreBleScanner::GetInstance().GetState().scanMode),
         ::CoreBleScanner::GetInstance().GetState().scanPolicy.GetCallerMask());
-    FailScan("stage-timeout", HCI_TIMEOUT, false);
+    /* The stage complete never arrived and the HCI command timeout fan-out
+     * never reaches this per-stage completion, so heal the stage instead of
+     * faulting: controller state unknown, force a stop-first resync (disabling
+     * an already-disabled scanner has no effect, Vol 4 Part E 7.8.11). Bounded:
+     * a controller that never completes exhausts the budget and faults below. */
+    if (++::CoreBleScanner::GetInstance().GetState().scanHealCount > K_SCAN_HEAL_MAX_COUNT) {
+        HILOGE(
+            "BLE scan stage heal budget exhausted, fault state=%{public}s count=%{public}u",
+            ScanStateName(::CoreBleScanner::GetInstance().GetState().scanState),
+            ::CoreBleScanner::GetInstance().GetState().scanHealCount);
+        FailScan("stage-timeout", HCI_TIMEOUT, false);
+        return;
+    }
+    HILOGI(
+        "BLE scan stage heal %{public}u/%{public}u with stop-first resync",
+        ::CoreBleScanner::GetInstance().GetState().scanHealCount, K_SCAN_HEAL_MAX_COUNT);
+    if (!::CoreBleScanner::GetInstance().GetState().scanning) {
+        /* Core 7.8.11: disable on an already-disabled scanner has no effect;
+         * skip the extra disable when the host has no scan in progress. */
+        ::CoreBleScanner::GetInstance().GetState().scanState = BleScanState::IDLE;
+        CancelScanStageTimeoutLocked();
+        RequestScanParam();
+        return;
+    }
+    ::CoreBleScanner::GetInstance().GetState().scanState = BleScanState::STOPPING;
+    ArmScanStageTimeoutLocked();
+    int ret;
+    if (::CoreBleScanner::GetInstance().GetState().scanMode == BleScanMode::EXTENDED) {
+        ret = CallGapWithUnlock([]() { return GAPIF_LeExScanSetEnable(0, 1, 0, 0); });
+    } else {
+        ret = CallGapWithUnlock([]() { return GAPIF_LeScanSetEnable(0, 1); });
+    }
+    if (ret != BT_SUCCESS) {
+        FailScan("heal-disable", ret);
+    }
 }
 
 void ArmScanStageTimeoutLocked()
@@ -488,6 +629,43 @@ void ArmScanStageTimeoutLocked()
         "BLE scan stage timeout armed state=%{public}s mode=%{public}d timeoutMs=%{public}d",
         ScanStateName(::CoreBleScanner::GetInstance().GetState().scanState),
         static_cast<int>(::CoreBleScanner::GetInstance().GetState().scanMode), bluetooth::btif::kBleScanStageTimeoutMs);
+}
+
+void OnInhibitTimeout(void *context)
+{
+    uint32_t generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(context));
+    /* Same invariant as OnScanStageTimeout: CallGapWithUnlock only releases the
+     * mutex when the lock is paired with ScanLockScope on this thread. */
+    std::unique_lock<std::mutex> lock(::CoreBleScanner::GetInstance().GetState().scanMutex);
+    ScanLockScope scanLockScope(lock);
+    if (generation != ::CoreBleScanner::GetInstance().GetState().inhibitGeneration) {
+        return;
+    }
+    ::CoreBleScanner::GetInstance().GetState().scanInhibited = false;
+    HILOGI(
+        "BLE scan inhibit expired, re-evaluate callers=0x%{public}02x",
+        ::CoreBleScanner::GetInstance().GetState().scanPolicy.GetCallerMask());
+    ApplyCallerChangeLocked();
+}
+
+bool ArmInhibitTimeoutLocked(uint32_t durationMs)
+{
+    auto &state = ::CoreBleScanner::GetInstance().GetState();
+    ++state.inhibitGeneration;
+    if (state.inhibitAlarm == nullptr) {
+        state.inhibitAlarm = AlarmPtr(AlarmCreate("BtLeScanInhibit", false));
+        if (state.inhibitAlarm == nullptr) {
+            HILOGE("BLE scan inhibit alarm create failed");
+            return false;
+        }
+    }
+    uint32_t generation = state.inhibitGeneration;
+    if (AlarmSet(state.inhibitAlarm.get(), durationMs, OnInhibitTimeout,
+        reinterpret_cast<void *>(static_cast<uintptr_t>(generation))) != 0) {
+        HILOGE("BLE scan inhibit alarm arm failed");
+        return false;
+    }
+    return true;
 }
 
 bool RequestScanParam()
@@ -581,7 +759,7 @@ bool RequestScanEnable()
     return true;
 }
 
-void RequestScanStop()
+void RequestScanStopLocked()
 {
     if (::CoreBleScanner::GetInstance().GetState().scanState != BleScanState::SCANNING) {
         return;
@@ -606,9 +784,21 @@ void RequestScanStop()
     }
 }
 
+/* Self-locking variant for callers that do not hold scanMutex. The
+ * ScanLockScope makes CallGapWithUnlock release the mutex around the blocking
+ * GAP call on this thread too; without it the wait deadlocks (S-2). */
+void RequestScanStop()
+{
+    std::unique_lock<std::mutex> lock(::CoreBleScanner::GetInstance().GetState().scanMutex);
+    ScanLockScope scanLockScope(lock);
+    RequestScanStopLocked();
+}
+
 void StartScanSequence()
 {
     if (!NeedScanLocked()) {
+        /* A start that fizzles out silently is undebuggable: say why. */
+        HILOGW("BLE scan start dropped: no active caller demands scanning");
         return;
     }
     if (!EnsureScanCallbackRegistered() || !EnsureBleRole()) {
@@ -646,7 +836,7 @@ void StartScanSequence()
 void AdvanceScanStateLocked()
 {
     if (!NeedScanLocked()) {
-        RequestScanStop();
+        RequestScanStopLocked();
         return;
     }
     if (::CoreBleScanner::GetInstance().GetState().scanState != BleScanState::IDLE) {
@@ -663,7 +853,7 @@ void ApplyCallerChangeLocked()
 {
     if (::CoreBleScanner::GetInstance().GetState().scanState == BleScanState::SCANNING) {
         ::CoreBleScanner::GetInstance().GetState().scanReconfigure = true;
-        RequestScanStop();
+        RequestScanStopLocked();
         return;
     }
     AdvanceScanStateLocked();
@@ -705,9 +895,18 @@ void HandleScanParamComplete(uint8_t status)
 
 static void HandleDisableCompleteLocked(uint8_t status)
 {
-    if (status != BT_SUCCESS) {
+    if (status != BT_SUCCESS && status != HCI_COMMAND_DISALLOWED) {
         FailScan("disable-complete", status);
         return;
+    }
+    if (status == HCI_COMMAND_DISALLOWED) {
+        /* 0x0C on a disable toggle means "already disabled" and is benign.
+         * Do not fault or consume a retry/heal budget just because the
+         * controller was already off. */
+        HILOGI("BLE disable-complete 0x0c treated as already disabled");
+        ::CoreBleScanner::GetInstance().GetState().scanning = false;
+        CancelScanStageTimeoutLocked();
+        ::CoreBleScanner::GetInstance().GetState().scanState = BleScanState::IDLE;
     }
     if (!NeedScanLocked() || ::CoreBleScanner::GetInstance().GetState().scanFault) {
         CancelScanStageTimeoutLocked();
@@ -726,19 +925,24 @@ static void HandleEnableCompleteLocked(uint8_t status)
     ::CoreBleScanner::GetInstance().GetState().scanState = BleScanState::SCANNING;
     ::CoreBleScanner::GetInstance().GetState().scanning = true;
     ::CoreBleScanner::GetInstance().GetState().scanRetryCount = 0;
+    ::CoreBleScanner::GetInstance().GetState().scanHealCount = 0;
     ::CoreBleScanner::GetInstance().GetState().scanTrigger = BleScanCaller::NONE;
     CancelScanStageTimeoutLocked();
     HILOGI("BLE scan state=SCANNING");
     if (!NeedScanLocked()) {
-        RequestScanStop();
+        RequestScanStopLocked();
     }
 }
 
 static void HandleStopCompleteLocked(uint8_t status)
 {
-    if (status != BT_SUCCESS) {
+    if (status != BT_SUCCESS && status != HCI_COMMAND_DISALLOWED) {
         FailScan("stop-complete", status);
         return;
+    }
+    if (status == HCI_COMMAND_DISALLOWED) {
+        HILOGI("BLE stop-complete 0x0c treated as already disabled");
+        CancelScanStageTimeoutLocked();
     }
     ::CoreBleScanner::GetInstance().GetState().scanState = BleScanState::IDLE;
     ::CoreBleScanner::GetInstance().GetState().scanning = false;
@@ -789,19 +993,40 @@ class BtifBleScanner : public BleScannerInterface {
 
     void RegisterScanner(RegisterCallback callback) override
     {
+        int id = AllocScannerId();
+        if (id == 0) {
+            HILOGE("BLE scanner RegisterScanner: alloc failed");
+            if (callback != nullptr) {
+                callback(0, BT_STATUS_FAIL);
+            }
+            return;
+        }
+        HILOGI("BLE scanner RegisterScanner: alloc scannerId=%{public}d", id);
         if (callback != nullptr) {
-            callback(0, 0);
+            callback(static_cast<uint8_t>(id), BT_STATUS_SUCCESS);
         }
     }
 
     void Unregister(int scannerId) override
     {
-        (void)scannerId;
+        if (scannerId <= 0) {
+            HILOGW("BLE scanner Unregister: invalid scannerId=%{public}d", scannerId);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(scannerIdMutex_);
+        auto it = scannerIds_.find(scannerId);
+        if (it == scannerIds_.end()) {
+            HILOGW("BLE scanner Unregister: scannerId=%{public}d not allocated", scannerId);
+            return;
+        }
+        scannerIds_.erase(it);
+        HILOGI("BLE scanner Unregister: released scannerId=%{public}d", scannerId);
     }
 
     void Scan(bool start) override
     {
         if (start && BtifGetGattScannerCallbacks() == nullptr) {
+            HILOGW("BLE scan start dropped: scanner callbacks not registered");
             return;
         }
         bool schedule = false;
@@ -836,36 +1061,22 @@ class BtifBleScanner : public BleScannerInterface {
         uint8_t clientIf, uint8_t action, uint8_t filtIndex, std::unique_ptr<btgatt_filt_param_setup_t> filtParam,
         FilterParamSetupCallback callback) override
     {
-        (void)clientIf;
-        (void)filtIndex;
-        (void)filtParam;
-        if (callback != nullptr) {
-            callback(0, action, 0);
-        }
+        CoreApcfScanFilterParamSetup(clientIf, action, filtIndex, filtParam.get(), callback);
     }
 
     void ScanFilterAdd(int filterIndex, std::vector<ApcfCommand> filters, FilterConfigCallback callback) override
     {
-        (void)filterIndex;
-        (void)filters;
-        if (callback != nullptr) {
-            callback(0, 0, 0, 0);
-        }
+        CoreApcfScanFilterAdd(filterIndex, std::move(filters), callback);
     }
 
     void ScanFilterClear(int filtIndex, FilterConfigCallback callback) override
     {
-        (void)filtIndex;
-        if (callback != nullptr) {
-            callback(0, 0, 0, 0);
-        }
+        CoreApcfScanFilterClear(filtIndex, callback);
     }
 
     void ScanFilterEnable(bool enable, EnableCallback callback) override
     {
-        if (callback != nullptr) {
-            callback(enable ? 1 : 0, 0);
-        }
+        CoreApcfScanFilterEnable(enable, callback);
     }
 
     void SetScanParameters(
@@ -899,49 +1110,36 @@ class BtifBleScanner : public BleScannerInterface {
     void BatchscanConfigStorage(int clientIf, int batchScanFullMax, int batchScanTruncMax,
         int batchScanNotifyThreshold, Callback callback) override
     {
-        (void)clientIf;
-        (void)batchScanFullMax;
-        (void)batchScanTruncMax;
-        (void)batchScanNotifyThreshold;
-        if (callback != nullptr) {
-            callback(0);
-        }
+        CoreApcfBatchscanConfigStorage(clientIf, batchScanFullMax, batchScanTruncMax,
+            batchScanNotifyThreshold, callback);
     }
 
     void BatchscanEnable(
         int scanMode, int scanInterval, int scanWindow, int addrType, int discardRule, Callback callback) override
     {
-        (void)scanMode;
-        (void)scanInterval;
-        (void)scanWindow;
-        (void)addrType;
-        (void)discardRule;
-        if (callback != nullptr) {
-            callback(0);
-        }
+        CoreApcfBatchscanEnable(scanMode, scanInterval, scanWindow, addrType, discardRule, callback);
     }
 
     void BatchscanDisable(Callback callback) override
     {
-        if (callback != nullptr) {
-            callback(0);
-        }
+        CoreApcfBatchscanDisable(callback);
     }
 
     void BatchscanReadReports(int clientIf, int scanMode) override
     {
-        (void)clientIf;
-        (void)scanMode;
+        CoreApcfBatchscanReadReports(clientIf, scanMode);
     }
 
     void StartSync(
         uint8_t sid, RawAddress address, uint16_t skip, uint16_t timeout, StartSyncCb startCallback,
         SyncReportCb reportCallback, SyncLostCb lostCallback) override
     {
-        (void)sid;
-        (void)address;
-        (void)skip;
-        (void)timeout;
+        /* The open stack has no HCI LE Periodic Advertising Create Sync command
+         * sender (only the receive-side complete/error handlers exist), so the
+         * periodic-advertising-sync feature cannot be driven here. */
+        HILOGI("BLE scanner StartSync: sid=%{public}u addr=%{public}s skip=%{public}u timeout=%{public}u "
+            "(periodic sync not supported, no-op)",
+            sid, BtLogAnonAddr(address.ToString()).c_str(), skip, timeout);
         (void)startCallback;
         (void)reportCallback;
         (void)lostCallback;
@@ -949,8 +1147,33 @@ class BtifBleScanner : public BleScannerInterface {
 
     void StopSync(uint16_t handle) override
     {
-        (void)handle;
+        HILOGI("BLE scanner StopSync: handle=%{public}u (periodic sync not supported, no-op)", handle);
     }
+
+private:
+    int AllocScannerId()
+    {
+        std::lock_guard<std::mutex> lock(scannerIdMutex_);
+        /* Bounded wrap-skip: the id is reported through a uint8_t, so an
+         * unbounded counter would alias onto live ids and leak slots when the
+         * aliased value is refused by Unregister's guard. */
+        int probe = 0;
+        int id = nextScannerId_;
+        while (scannerIds_.find(id) != scannerIds_.end()) {
+            if (++probe > SCANNER_ID_MAX) {
+                HILOGE("BLE scanner AllocScannerId: id space exhausted");
+                return 0;
+            }
+            id = (id >= SCANNER_ID_MAX) ? SCANNER_ID_ALLOC_START : id + 1;
+        }
+        nextScannerId_ = (id >= SCANNER_ID_MAX) ? SCANNER_ID_ALLOC_START : id + 1;
+        scannerIds_.insert(id);
+        return id;
+    }
+
+    int nextScannerId_ = SCANNER_ID_ALLOC_START;
+    std::mutex scannerIdMutex_;
+    std::set<int> scannerIds_;
 };
 
 }  // namespace
@@ -961,6 +1184,16 @@ BleScannerInterface *BtifGetBleScannerInstance()
     return &instance;
 }
 
+void BtifSetBleDiscoveryParam(uint16_t interval, uint16_t window)
+{
+    std::lock_guard<std::mutex> lock(::CoreBleScanner::GetInstance().GetState().scanMutex);
+    ::CoreBleScanner::GetInstance().GetState().scanPolicy.SetDiscoveryParam({
+        interval,
+        window,
+        false, /* keep scan responses alive for the ADV+SCAN_RSP merge */
+        true,
+    });
+}
 void BtifSetBleScanCallerActive(BtifBleScanCaller caller, bool active)
 {
     BleScanCaller internal = static_cast<BleScanCaller>(static_cast<uint8_t>(caller));
@@ -977,9 +1210,12 @@ void BtifSetBleScanCallerActive(BtifBleScanCaller caller, bool active)
             schedule = true;
         }
     }
-    // Apply outside the caller's lock. The control task owns state transitions
-    // and the subsequent GAP calls.
     if (schedule) {
+        if (internal == BleScanCaller::DISCOVERY) {
+            CoreApcfOnDiscoveryDemandChanged(active);
+        }
+        // Apply outside the caller's lock. The control task owns state transitions
+        // and the subsequent GAP calls.
         ScheduleScanStateUpdate();
     }
 }
@@ -1004,14 +1240,60 @@ void BtifBleScanRecover()
         ::CoreBleScanner::GetInstance().GetState().scanState = BleScanState::IDLE;
         ::CoreBleScanner::GetInstance().GetState().scanning = false;
         ::CoreBleScanner::GetInstance().GetState().scanFault = false;
-        ::CoreBleScanner::GetInstance().GetState().extendedRetryTried = false;
-        ::CoreBleScanner::GetInstance().GetState().scanMode = BleScanMode::LEGACY;
+        /* The extOnly wedge lock survives recover by design (mirror of
+         * bt_dm_scan g_leScanExtOnly, armed by the runtime fallback);
+         * only the BT_STACK_TEST hook clears it. */
         ::CoreBleScanner::GetInstance().GetState().scanRetryCount = 0;
+        /* The wedge-heal budget is per-session too: a recovered scanner starts
+         * with a fresh scanHealCount, matching the fresh scanRetryCount. */
+        ::CoreBleScanner::GetInstance().GetState().scanHealCount = 0;
         schedule = true;
     }
     if (schedule) {
         ScheduleScanStateUpdate();
     }
+}
+
+#ifdef BT_STACK_TEST
+void CoreBleScanner::ResetExtOnlyForTest()
+{
+    std::lock_guard<std::mutex> lock(::CoreBleScanner::GetInstance().GetState().scanMutex);
+    ::CoreBleScanner::GetInstance().GetState().extendedRetryTried = false;
+    ::CoreBleScanner::GetInstance().GetState().scanMode = BleScanMode::LEGACY;
+}
+#endif
+
+extern "C" void BtifInhibitBleScan(uint32_t durationMs)
+{
+    /* durationMs == 0 would disarm the timerfd (all-zero itimerspec) and the
+     * inhibit would never expire; the only contract is a bounded pause. */
+    if (durationMs == 0) {
+        return;
+    }
+    {
+        /* ScanLockScope pairs the lock with CallGapWithUnlock: the failure path
+         * calls ApplyCallerChangeLocked, which may stop/start scanning via GAPIF. */
+        std::unique_lock<std::mutex> lock(::CoreBleScanner::GetInstance().GetState().scanMutex);
+        ScanLockScope scanLockScope(lock);
+        /* Arm first: if the timer cannot be scheduled, leaving scanInhibited=true
+         * would pause scanning forever (OCR-18). */
+        if (!ArmInhibitTimeoutLocked(durationMs)) {
+            ::CoreBleScanner::GetInstance().GetState().scanInhibited = false;
+            ApplyCallerChangeLocked();
+            return;
+        }
+        ::CoreBleScanner::GetInstance().GetState().scanInhibited = true;
+        HILOGI(
+            "BLE scan inhibited %{public}u ms for connect prep state=%{public}s callers=0x%{public}02x",
+            durationMs, ScanStateName(::CoreBleScanner::GetInstance().GetState().scanState),
+            ::CoreBleScanner::GetInstance().GetState().scanPolicy.GetCallerMask());
+    }
+    /* Stop without holding scanMutex: GAPIF blocks until the Stack thread
+     * drains the stop task and the scan-complete handlers take the same
+     * mutex, so holding it across the wait deadlocks. The inhibit gate keeps
+     * the stop-completion path from restarting in the gap; the stop itself
+     * re-checks the state under the lock. */
+    RequestScanStop();
 }
 BleScannerInterface *CoreBleScanner::GetInterface()
 {

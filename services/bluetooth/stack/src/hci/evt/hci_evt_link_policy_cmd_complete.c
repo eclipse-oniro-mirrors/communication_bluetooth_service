@@ -147,3 +147,9 @@ void HciEventOnLinkPolicyCommandComplete(uint16_t opCode, const void *param, uin
         func(param, length);
     }
 }
+
+bool HciEventOnLinkPolicyHasCompleteHandler(uint16_t opCode)
+{
+    uint16_t ocf = GET_OCF(opCode);
+    return (ocf <= LINKPOLICY_OCF_MAX) && (g_linkPolicyCommandCompleteMap[ocf] != NULL);
+}

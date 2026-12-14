@@ -29,6 +29,7 @@
 
 #include "att.h"
 #include "att/att_common.h"
+#include "att/att_connect.h"
 #include "att/att_eatt.h"
 #include "btm.h"
 #include "btm/btm_thread.h"
@@ -792,6 +793,33 @@ struct AttConnectCtx : CallbackWaiter {
     uint16_t connectHandle = 0;
 };
 AttConnectCtx g_attConnectCtx;
+// Response packet captured at the AttResponseSendData choke point (BT_STACK_TEST hook):
+// lets MTU-truncation tests inspect the wire PDU even when the bare test bearer
+// has no L2CAP ACL behind it.
+struct AttRespPacketCtx : CallbackWaiter {
+    uint16_t lecid = 0;
+    uint8_t opcode = 0;
+    uint8_t lengthByte = 0;
+    size_t payloadSize = 0;
+};
+AttRespPacketCtx g_attRespPacketCtx;
+
+/* Minimum wire size of an ATT response PDU: opcode(1) + length byte(1). */
+constexpr size_t ATT_RESPONSE_MIN_SIZE = 2;
+
+void OnAttResponsePacket(uint16_t gattConnectHandle, uint16_t lecid, const Packet *packet)
+{
+    (void)gattConnectHandle;
+    g_attRespPacketCtx.lecid = lecid;
+    Buffer *buf = PacketContinuousPayload((Packet *)packet);
+    if (buf != nullptr && BufferGetSize(buf) >= ATT_RESPONSE_MIN_SIZE) {
+        const uint8_t *p = static_cast<const uint8_t *>(BufferPtr(buf));
+        g_attRespPacketCtx.opcode = p[0];
+        g_attRespPacketCtx.lengthByte = p[1];
+    }
+    g_attRespPacketCtx.payloadSize = PacketPayloadSize((Packet *)packet);
+    g_attRespPacketCtx.Notify();
+}
 
 void OnAttConnectCompleted(uint16_t connectHandle, AttLeConnectCallback *data, void *context)
 {
@@ -1274,6 +1302,273 @@ HWTEST_F(StackAtt52Test, StackAtt52_AttCidPinnedSend_01100, TestSize.Level1)
     EXPECT_EQ(g_attServerConfCtx.event, ATT_HANDLE_VALUE_CONFIRMATION_ID);
 }
 
+/**
+ * @tc.number: StackAtt52_ReadByGroupTypeMtuTruncate_01200
+ * @tc.name: Read By Group Type response larger than ATT_MTU is truncated, not dropped
+ * @tc.desc: 3 service groups of 20 bytes at the default ATT_MTU 23: only the complete
+ *           groups that fit are sent (Vol 3 Part F 3.4.4,4). Before the fix the whole
+ *           response was dropped with BT_BAD_PARAM and the peer's discovery hung.
+ */
+HWTEST_F(StackAtt52Test, StackAtt52_ReadByGroupTypeMtuTruncate_01200, TestSize.Level1)
+{
+    const uint16_t aclHandle = 0x00A1;
+    g_attConnectCtx.Reset();
+    BtAddr addr = { { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, BT_PUBLIC_DEVICE_ADDRESS };
+    AttLeConnected(&addr, aclHandle, LEROLEMASTER, BT_SUCCESS);
+    ASSERT_TRUE(g_attConnectCtx.Wait()) << "no local UATT connect handle";
+    uint16_t connectHandle = g_attConnectCtx.connectHandle;
+
+    AttReadGoupAttributeData services[3] = {};
+    uint8_t values[3][16] = {};
+    for (int i = 0; i < 3; i++) {
+        services[i].attHandle = static_cast<uint16_t>(0x0001 + i);
+        services[i].groupEndHandle = static_cast<uint16_t>(0x0001 + i);
+        services[i].attributeValue = values[i];
+    }
+
+    g_attRespPacketCtx.Reset();
+    AttSetResponsePacketHookForTest(OnAttResponsePacket);
+    ATT_ReadByGroupTypeResponseCid(connectHandle, ATT_LE_CID, 20, services, 3);
+
+    /* The bare AttLeConnected bearer has no L2CAP ACL behind it, so the send
+     * completion reports the L2CAP error and cannot distinguish drop from
+     * truncate; the wire PDU is asserted via the AttResponseSendData hook:
+     * one 20-byte group survives (2 + 20 = 22), not the whole 62-byte list. */
+    ASSERT_TRUE(g_attRespPacketCtx.Wait()) << "no response packet built";
+    EXPECT_EQ(g_attRespPacketCtx.lecid, ATT_LE_CID);
+    EXPECT_EQ(g_attRespPacketCtx.opcode, READ_BY_GROUP_TYPE_RESPONSE);
+    EXPECT_EQ(g_attRespPacketCtx.lengthByte, 20);
+    EXPECT_EQ(g_attRespPacketCtx.payloadSize, 22u);
+    AttSetResponsePacketHookForTest(nullptr);
+    AttLeDisconnected(aclHandle, BT_SUCCESS, 0);
+}
+
+/**
+ * @tc.number: StackAtt52_ReadByGroupTypeTooLarge_01300
+ * @tc.name: single Read By Group Type entry larger than ATT_MTU is still rejected
+ * @tc.desc: one 24-byte group at ATT_MTU 23 does not fit even alone (fitNum == 0), so
+ *           the response keeps the BT_BAD_PARAM drop path (unchanged legacy behavior)
+ */
+HWTEST_F(StackAtt52Test, StackAtt52_ReadByGroupTypeTooLarge_01300, TestSize.Level1)
+{
+    const uint16_t aclHandle = 0x00A2;
+    g_attConnectCtx.Reset();
+    BtAddr addr = { { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, BT_PUBLIC_DEVICE_ADDRESS };
+    AttLeConnected(&addr, aclHandle, LEROLEMASTER, BT_SUCCESS);
+    ASSERT_TRUE(g_attConnectCtx.Wait()) << "no local UATT connect handle";
+    uint16_t connectHandle = g_attConnectCtx.connectHandle;
+
+    AttReadGoupAttributeData service = {};
+    uint8_t value[20] = {};
+    service.attHandle = 0x0001;
+    service.groupEndHandle = 0x0001;
+    service.attributeValue = value;
+
+    g_attSendResultCtx.Reset();
+    g_attRespPacketCtx.Reset();
+    AttSetResponsePacketHookForTest(OnAttResponsePacket);
+    ATT_ReadByGroupTypeResponseCid(connectHandle, ATT_LE_CID, 24, &service, 1);
+
+    ASSERT_TRUE(g_attSendResultCtx.Wait()) << "no send-complete callback";
+    EXPECT_EQ(g_attSendResultCtx.result, BT_BAD_PARAM);
+    /* fitNum == 0: nothing may reach the send choke point. */
+    EXPECT_FALSE(g_attRespPacketCtx.Wait(CID_INVALID_WAIT_MS));
+    AttSetResponsePacketHookForTest(nullptr);
+    AttLeDisconnected(aclHandle, BT_SUCCESS, 0);
+}
+
+/**
+ * @tc.number: StackAtt52_ReadByTypeMtuTruncate_01400
+ * @tc.name: Read By Type response larger than ATT_MTU is truncated, not dropped
+ * @tc.desc: 3 handle-value pairs of 10 bytes at ATT_MTU 23: only the pairs that fit
+ *           are sent (Vol 3 Part F 3.4.4,7); before the fix the whole response was
+ *           dropped with BT_BAD_PARAM (e.g. Discover All Characteristics hung)
+ */
+HWTEST_F(StackAtt52Test, StackAtt52_ReadByTypeMtuTruncate_01400, TestSize.Level1)
+{
+    const uint16_t aclHandle = 0x00A3;
+    g_attConnectCtx.Reset();
+    BtAddr addr = { { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, BT_PUBLIC_DEVICE_ADDRESS };
+    AttLeConnected(&addr, aclHandle, LEROLEMASTER, BT_SUCCESS);
+    ASSERT_TRUE(g_attConnectCtx.Wait()) << "no local UATT connect handle";
+    uint16_t connectHandle = g_attConnectCtx.connectHandle;
+
+    AttReadByTypeRspDataList pairs[3] = {};
+    uint8_t values[3][8] = {};
+    for (int i = 0; i < 3; i++) {
+        pairs[i].attHandle.attHandle = static_cast<uint16_t>(0x0001 + i);
+        pairs[i].attributeValue = values[i];
+    }
+
+    g_attRespPacketCtx.Reset();
+    AttSetResponsePacketHookForTest(OnAttResponsePacket);
+    ATT_ReadByTypeResponseCid(connectHandle, ATT_LE_CID, 10, pairs, 3);
+
+    /* fitNum = (23 - 2) / 10 = 2: two pairs survive (2 + 20 = 22). */
+    ASSERT_TRUE(g_attRespPacketCtx.Wait()) << "no response packet built";
+    EXPECT_EQ(g_attRespPacketCtx.lecid, ATT_LE_CID);
+    EXPECT_EQ(g_attRespPacketCtx.opcode, READ_BY_TYPE_RESPONSE);
+    EXPECT_EQ(g_attRespPacketCtx.lengthByte, 10);
+    EXPECT_EQ(g_attRespPacketCtx.payloadSize, 22u);
+    AttSetResponsePacketHookForTest(nullptr);
+    AttLeDisconnected(aclHandle, BT_SUCCESS, 0);
+}
+
+/**
+ * @tc.number: StackAtt52_ReadByTypeTooLarge_01500
+ * @tc.name: single Read By Type entry larger than ATT_MTU is still rejected
+ * @tc.desc: one 22-byte pair at ATT_MTU 23 does not fit even alone (fitNum == 0), so
+ *           the response keeps the BT_BAD_PARAM drop path (unchanged legacy behavior)
+ */
+HWTEST_F(StackAtt52Test, StackAtt52_ReadByTypeTooLarge_01500, TestSize.Level1)
+{
+    const uint16_t aclHandle = 0x00A4;
+    g_attConnectCtx.Reset();
+    BtAddr addr = { { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, BT_PUBLIC_DEVICE_ADDRESS };
+    AttLeConnected(&addr, aclHandle, LEROLEMASTER, BT_SUCCESS);
+    ASSERT_TRUE(g_attConnectCtx.Wait()) << "no local UATT connect handle";
+    uint16_t connectHandle = g_attConnectCtx.connectHandle;
+
+    AttReadByTypeRspDataList pair = {};
+    uint8_t value[20] = {};
+    pair.attHandle.attHandle = 0x0001;
+    pair.attributeValue = value;
+
+    g_attSendResultCtx.Reset();
+    g_attRespPacketCtx.Reset();
+    AttSetResponsePacketHookForTest(OnAttResponsePacket);
+    ATT_ReadByTypeResponseCid(connectHandle, ATT_LE_CID, 22, &pair, 1);
+
+    ASSERT_TRUE(g_attSendResultCtx.Wait()) << "no send-complete callback";
+    EXPECT_EQ(g_attSendResultCtx.result, BT_BAD_PARAM);
+    /* fitNum == 0: nothing may reach the send choke point. */
+    EXPECT_FALSE(g_attRespPacketCtx.Wait(CID_INVALID_WAIT_MS));
+    AttSetResponsePacketHookForTest(nullptr);
+    AttLeDisconnected(aclHandle, BT_SUCCESS, 0);
+}
+
+namespace {
+uint32_t g_subAConnectCount = 0;
+uint32_t g_subBConnectCount = 0;
+uint32_t g_subCConnectCount = 0;
+uint32_t g_subDConnectCount = 0;
+uint32_t g_subEConnectCount = 0;
+
+void OnSubAConnect(uint16_t connectHandle, AttLeConnectCallback *data, void *context)
+{
+    (void)connectHandle;
+    (void)data;
+    (void)context;
+    g_subAConnectCount++;
+}
+
+void OnSubBConnect(uint16_t connectHandle, AttLeConnectCallback *data, void *context)
+{
+    (void)connectHandle;
+    (void)data;
+    (void)context;
+    g_subBConnectCount++;
+}
+
+void OnSubCConnect(uint16_t connectHandle, AttLeConnectCallback *data, void *context)
+{
+    (void)connectHandle;
+    (void)data;
+    (void)context;
+    g_subCConnectCount++;
+}
+
+void OnSubDConnect(uint16_t connectHandle, AttLeConnectCallback *data, void *context)
+{
+    (void)connectHandle;
+    (void)data;
+    (void)context;
+    g_subDConnectCount++;
+}
+
+void OnSubEConnect(uint16_t connectHandle, AttLeConnectCallback *data, void *context)
+{
+    (void)connectHandle;
+    (void)data;
+    (void)context;
+    g_subEConnectCount++;
+}
+}  // namespace
+
+/**
+ * @tc.number: StackAtt52_LeConnectSubscribeDispatch_01600
+ * @tc.name: ATT LE connect events are dispatched to every subscriber
+ * @tc.desc: two subscribers both receive the connect event besides the registered
+ *           ATT connect callback; a duplicate subscribe is deduplicated; after
+ *           unsubscribe the removed subscriber no longer receives events
+ */
+HWTEST_F(StackAtt52Test, StackAtt52_LeConnectSubscribeDispatch_01600, TestSize.Level1)
+{
+    g_subAConnectCount = 0;
+    g_subBConnectCount = 0;
+    const BtAddr addr = { { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, BT_PUBLIC_DEVICE_ADDRESS };
+
+    ATT_LeConnectSubscribe(OnSubAConnect, nullptr, nullptr);
+    ATT_LeConnectSubscribe(OnSubBConnect, nullptr, nullptr);
+    // Duplicate (same callback + context) must not add a second slot.
+    ATT_LeConnectSubscribe(OnSubAConnect, nullptr, nullptr);
+
+    g_attConnectCtx.Reset();
+    AttLeConnected(&addr, 0x00B1, LEROLEMASTER, BT_SUCCESS);
+    EXPECT_TRUE(g_attConnectCtx.Wait()) << "no connect event";
+    EXPECT_EQ(g_subAConnectCount, 1);
+    EXPECT_EQ(g_subBConnectCount, 1);
+
+    ATT_LeConnectUnsubscribe(OnSubBConnect);
+    g_attConnectCtx.Reset();
+    AttLeConnected(&addr, 0x00B2, LEROLEMASTER, BT_SUCCESS);
+    EXPECT_TRUE(g_attConnectCtx.Wait()) << "no connect event";
+    EXPECT_EQ(g_subAConnectCount, 2);
+    EXPECT_EQ(g_subBConnectCount, 1);
+
+    ATT_LeConnectUnsubscribe(OnSubAConnect);
+    AttLeDisconnected(0x00B2, BT_SUCCESS, 0);
+    AttLeDisconnected(0x00B1, BT_SUCCESS, 0);
+}
+
+/**
+ * @tc.number: StackAtt52_LeConnectSubscriberOverflow_01700
+ * @tc.name: subscribers beyond ATT_LE_CONNECT_SUBSCRIBER_MAX are dropped
+ * @tc.desc: the 5th subscribe exceeds the fixed subscriber table (4): it is dropped
+ *           and only the first four receive the dispatch
+ */
+HWTEST_F(StackAtt52Test, StackAtt52_LeConnectSubscriberOverflow_01700, TestSize.Level1)
+{
+    g_subAConnectCount = 0;
+    g_subBConnectCount = 0;
+    g_subCConnectCount = 0;
+    g_subDConnectCount = 0;
+    g_subEConnectCount = 0;
+    const BtAddr addr = { { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, BT_PUBLIC_DEVICE_ADDRESS };
+
+    ATT_LeConnectSubscribe(OnSubAConnect, nullptr, nullptr);
+    ATT_LeConnectSubscribe(OnSubBConnect, nullptr, nullptr);
+    ATT_LeConnectSubscribe(OnSubCConnect, nullptr, nullptr);
+    ATT_LeConnectSubscribe(OnSubDConnect, nullptr, nullptr);
+    // 5th subscribe exceeds the table and must be dropped.
+    ATT_LeConnectSubscribe(OnSubEConnect, nullptr, nullptr);
+
+    g_attConnectCtx.Reset();
+    AttLeConnected(&addr, 0x00B3, LEROLEMASTER, BT_SUCCESS);
+    EXPECT_TRUE(g_attConnectCtx.Wait()) << "no connect event";
+    EXPECT_EQ(g_subAConnectCount, 1);
+    EXPECT_EQ(g_subBConnectCount, 1);
+    EXPECT_EQ(g_subCConnectCount, 1);
+    EXPECT_EQ(g_subDConnectCount, 1);
+    EXPECT_EQ(g_subEConnectCount, 0);
+
+    ATT_LeConnectUnsubscribe(OnSubAConnect);
+    ATT_LeConnectUnsubscribe(OnSubBConnect);
+    ATT_LeConnectUnsubscribe(OnSubCConnect);
+    ATT_LeConnectUnsubscribe(OnSubDConnect);
+    AttLeDisconnected(0x00B3, BT_SUCCESS, 0);
+}
+
 // PSM 0x0027 is normally held by the mock EATT service (TakeOverEattPsm). Hand it
 // to the ATT layer so ECRED connect events build real EATT bearer slots
 // (AttEattConnected), and restore the mock afterwards.
@@ -1396,6 +1691,151 @@ static bool WaitEattSlot(uint16_t connectHandle, uint16_t lcid, AttConnectInfo *
     }
     *out = nullptr;
     return false;
+}
+
+/* Queued lookup of the UATT slot by ACL handle (m18 pattern: the connect table
+ * is read on the stack queue, not from the test thread). */
+struct AclSlotCheckArg {
+    uint16_t aclHandle = 0;
+    AttConnectInfo *connect = nullptr;
+};
+
+int AclSlotCheckFn(void *arg)
+{
+    AclSlotCheckArg *a = static_cast<AclSlotCheckArg *>(arg);
+    a->connect = AttGetConnectInfoByAclHandleAndLeCid(a->aclHandle, LE_CID);
+    return (a->connect != nullptr) ? BT_SUCCESS : BT_BAD_STATUS;
+}
+
+static bool WaitAclSlot(uint16_t aclHandle, AttConnectInfo **out, uint32_t timeoutMs = 3000)
+{
+    uint32_t waited = 0;
+    while (waited < timeoutMs) {
+        AclSlotCheckArg arg = { };
+        arg.aclHandle = aclHandle;
+        if (CallL2cap(AclSlotCheckFn, &arg) == BT_SUCCESS && arg.connect != nullptr) {
+            *out = arg.connect;
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(ATT_SLOT_POLL_INTERVAL_MS));
+        waited += ATT_SLOT_POLL_INTERVAL_MS;
+    }
+    *out = nullptr;
+    return false;
+}
+
+/* Blocker/markers to order the ATT queue deterministically from the test. */
+struct AttBlockerCtx {
+    uint32_t sleepMs;
+    std::atomic<bool> *fired;
+};
+
+static void AttBlockerAsync(const void *context)
+{
+    AttBlockerCtx *ctx = static_cast<AttBlockerCtx *>(const_cast<void *>(context));
+    std::this_thread::sleep_for(std::chrono::milliseconds(ctx->sleepMs));
+    ctx->fired->store(true);
+}
+
+static void AttBlockerAsyncDestroy(const void *context)
+{
+    delete static_cast<AttBlockerCtx *>(const_cast<void *>(context));
+}
+
+static bool PostAttBlocker(uint32_t sleepMs, std::atomic<bool> *fired)
+{
+    AttBlockerCtx *ctx = new AttBlockerCtx { sleepMs, fired };
+    AttAsyncProcess(AttBlockerAsync, AttBlockerAsyncDestroy, ctx);
+    return true;
+}
+
+static void AttMarkerAsync(const void *context)
+{
+    std::atomic<bool> *fired = static_cast<std::atomic<bool> *>(const_cast<void *>(context));
+    fired->store(true);
+}
+
+/* The marker context is a test-owned stack atomic: nothing to free. */
+static void AttMarkerNoopDestroy(const void *context)
+{
+    (void)context;
+}
+
+static bool WaitAttMarker(std::atomic<bool> *fired, uint32_t timeoutMs = 3000)
+{
+    uint32_t waited = 0;
+    while (!fired->load() && waited < timeoutMs) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ATT_SLOT_POLL_INTERVAL_MS));
+        waited += ATT_SLOT_POLL_INTERVAL_MS;
+    }
+    return fired->load();
+}
+
+/**
+ * @tc.number: StackAtt52_AclRefSameHandleReuse_01800
+ * @tc.name: duplicate teardown report of an earlier generation must not drain the reused handle's new connection
+ * @tc.desc: A on handle H is torn down and B recycles the same slot (same
+ *           retGattConnectHandle, slotGeneration+1) while a disconnect async
+ *           snapshotted under A is still queued; the generation guard must
+ *           reject it so B's context and its ACL references survive (U6/W10).
+ */
+HWTEST_F(StackAtt52Test, StackAtt52_AclRefSameHandleReuse_01800, TestSize.Level1)
+{
+    constexpr uint16_t kAclHandle = 0x00C7;
+    const BtAddr addrA = { { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, BT_PUBLIC_DEVICE_ADDRESS };
+    const BtAddr addrB = { { 0xAA, 0xBB, 0xCC, 0x44, 0x55, 0x66 }, BT_PUBLIC_DEVICE_ADDRESS };
+
+    g_attConnectCtx.Reset();
+    AttLeConnected(&addrA, kAclHandle, LEROLEMASTER, BT_SUCCESS);
+    EXPECT_TRUE(g_attConnectCtx.Wait()) << "no connect event";
+
+    AttConnectInfo *connectA = nullptr;
+    ASSERT_TRUE(WaitAclSlot(kAclHandle, &connectA)) << "no A slot";
+    const uint16_t handleValue = connectA->retGattConnectHandle;
+    const uint16_t generationA = connectA->slotGeneration;
+    const uint16_t refCountA = connectA->aclRefCount;
+
+    /* Park the ATT queue, then queue A's teardown: its snapshot records A's
+     * generation, but the async cannot run until the blocker drains. */
+    std::atomic<bool> blockerFired { false };
+    ASSERT_TRUE(PostAttBlocker(400, &blockerFired));
+    uint32_t waited = 0;
+    while (!blockerFired.load() && waited < 2000) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        waited += 10;
+    }
+    ASSERT_TRUE(blockerFired.load()) << "blocker did not start";
+    AttLeDisconnected(kAclHandle, BT_SUCCESS, 0);
+
+    /* Cross-queue-style recycle: B takes A's slot while A's teardown async is
+     * still queued behind the blocker. Same slot => same retGattConnectHandle,
+     * new generation (this is exactly what the disconnect guard compares). */
+    AttConnectInfoAddLeForTest(&addrB, kAclHandle);
+
+    AttConnectInfo *connectB = nullptr;
+    ASSERT_TRUE(WaitAclSlot(kAclHandle, &connectB)) << "no B slot";
+    EXPECT_EQ(connectB->retGattConnectHandle, handleValue);
+    EXPECT_EQ(connectB->slotGeneration, generationA + 1);
+
+    /* When the blocker drains, A's stale teardown async resolves B's slot;
+     * the generation mismatch must reject it without touching B. */
+    std::atomic<bool> markerFired { false };
+    AttAsyncProcess(AttMarkerAsync, AttMarkerNoopDestroy, &markerFired);
+    ASSERT_TRUE(WaitAttMarker(&markerFired)) << "att queue did not drain";
+
+    AttConnectInfo *afterStale = nullptr;
+    ASSERT_TRUE(WaitAclSlot(kAclHandle, &afterStale)) << "stale event wiped the reused slot";
+    EXPECT_EQ(afterStale->retGattConnectHandle, handleValue);
+    EXPECT_EQ(afterStale->slotGeneration, generationA + 1);
+    EXPECT_EQ(afterStale->aclRefCount, refCountA);
+
+    /* B's own teardown is the current generation and must clear the slot. */
+    AttLeDisconnected(kAclHandle, BT_SUCCESS, 0);
+    std::atomic<bool> drainFired { false };
+    AttAsyncProcess(AttMarkerAsync, AttMarkerNoopDestroy, &drainFired);
+    ASSERT_TRUE(WaitAttMarker(&drainFired)) << "att queue did not drain";
+    AttConnectInfo *cleared = nullptr;
+    ASSERT_FALSE(WaitAclSlot(kAclHandle, &cleared, 500)) << "B slot should be cleared";
 }
 
 struct EattEstablishArg {

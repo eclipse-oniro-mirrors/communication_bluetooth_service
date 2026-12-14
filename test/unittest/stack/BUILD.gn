@@ -20,7 +20,12 @@ PART_DIR = "//foundation/communication/bluetooth_service/services/bluetooth"
 
 config("module_private_config") {
   visibility = [ ":*" ]
-  cflags = [ "-Wno-pragma-pack" ]
+  cflags = [
+    "-Wno-pragma-pack",
+    # bluetooth 仓 hardware/bluetooth.h 的匿名 struct typedef(bt_sensing_info_t/bt_oob_data_t
+    # 带 C++ 默认成员初始化器)触发 -Wnon-c-typedef-for-linkage;与 btstack 本体配置对齐。
+    "-Wno-non-c-typedef-for-linkage",
+  ]
   include_dirs = [
     "$STACK_DIR",
     "$STACK_DIR/include",
@@ -33,15 +38,19 @@ config("module_private_config") {
   defines = [
     "BTFW_LOG_TAG = \"bluetooth_test\"",
     "BTFW_LOG_DOMAIN = 0xD000103",
+    "BT_STACK_TEST",
   ]
 }
 
-# Pure protocol/state tests. These do not need a controller or a peer device
-# and are the only stack tests included in the default TDD group.
+# Pure protocol/state tests. They do not need a controller or a peer device;
+# together with btfw_ble_scan_unit_test they form the default TDD group.
 ohos_unittest("btfw_stack_unit_test") {
   module_out_path = module_output_path
 
   sources = [
+    "stack_ble_adv_parse_test.cpp",
+    "stack_ble_advertiser_sid_test.cpp",
+    "stack_buffer_zero_test.cpp",
     "stack_gap_le_5_1_event_parse_test.cpp",
     "stack_iso_data_plane_test.cpp",
     "stack_queue_test.cpp",
@@ -53,6 +62,7 @@ ohos_unittest("btfw_stack_unit_test") {
   deps = [ "$STACK_DIR:btstack" ]
 
   external_deps = [
+    "bluetooth:stack_interface",
     "bounds_checking_function:libsec_shared",
     "googletest:gtest",
     "googletest:gtest_main",
@@ -77,6 +87,10 @@ ohos_unittest("btfw_stack_device_test") {
     "stack_gap_le_6_0_test.cpp",
     "stack_gap_le_6_0_cs_test.cpp",
     "stack_gap_le_test.cpp",
+    # Island build: AttSetResponsePacketHookForTest lives in att_common.c behind
+    # BT_STACK_TEST which production libbtstack does not carry; compile it here so
+    # the hook links, the executable copy interposes over the shared lib symbols.
+    "$STACK_DIR/src/att/att_common.c",
   ]
 
   configs = [ ":module_private_config" ]
@@ -114,10 +128,53 @@ ohos_unittest("btfw_stack_peer_test") {
   ]
 }
 
+# BLE scan filter (soft filter + APCF engine + vendor batch scan) unit tests,
+# plus the core BLE scan state machine (0x0C extended-fallback recovery).
+# Island build: the engine, scanner and vendor HCI layer are compiled directly
+# into the test binary so the BT_STACK_TEST-gated hooks (CoreApcfResetForTest,
+# CoreBleScanner::ResetExtOnlyForTest, HCIVIF_SetSendCmdHook,
+# HciLeVendorCapabilitiesSetForTest) that production libbtstack does not carry
+# are exercised as a self-consistent copy.
+# CONSTRAINT: the island model relies on executable-symbol interposition over
+# libbtstack.so. Do NOT add -Bsymbolic, -fvisibility=hidden, or LTO symbol
+# localization to the btstack target: any of them silently binds the island
+# copies to the library's own symbols and the hooks fail open (tests pass
+# green without exercising anything). Long term: link btstack as a static
+# library for tests, or switch the hooks to registered-injection.
+ohos_unittest("btfw_ble_scan_unit_test") {
+  module_out_path = module_output_path
+
+  sources = [
+    "stack_ble_scan_test.cpp",
+    "stack_hci_le_vendor_test.cpp",
+    "$STACK_DIR/src/btif/core/core_ble_discovery.cpp",
+    "$STACK_DIR/src/btif/core/core_ble_scan_filter_internal.cpp",
+    "$STACK_DIR/src/btif/core/core_ble_scan_filter.cpp",
+    "$STACK_DIR/src/btif/core/core_ble_scanner.cpp",
+    "$STACK_DIR/src/hci/hci_le_vendor_capabilities.c",
+    "$STACK_DIR/src/hci/hci_le_vendor_packets.c",
+    "$STACK_DIR/src/hci/hci_vendor_if.c",
+  ]
+
+  configs = [ ":module_private_config" ]
+
+  deps = [ "$STACK_DIR:btstack" ]
+
+  external_deps = [
+    "bluetooth:stack_interface",
+    "bounds_checking_function:libsec_shared",
+    "googletest:gtest",
+    "hilog:libhilog",
+  ]
+}
+
 # Default TDD only builds the hermetic pure-logic target.
 group("unittest") {
   testonly = true
-  deps = [ ":btfw_stack_unit_test" ]
+  deps = [
+    ":btfw_ble_scan_unit_test",
+    ":btfw_stack_unit_test",
+  ]
 }
 
 # Explicit manual groups; they are intentionally not referenced by bundle.json.

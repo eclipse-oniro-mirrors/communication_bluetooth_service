@@ -34,12 +34,26 @@
 
 #include "log.h"
 
+static uint16_t ClampAttMtu(uint16_t mtu)
+{
+    if (mtu < DEFAULTLEATTMTU) {
+        return DEFAULTLEATTMTU;
+    }
+    return (mtu > ATT_MTU_MAX_SIZE) ? ATT_MTU_MAX_SIZE : mtu;
+}
+
 typedef struct SigedWriteCommandConfirmationContext {
     uint16_t connectHandle; // retGattConnectHandle captured at receive time: the connection
                             // slot may be cleared or reused while the off-queue signature
                             // verification runs, so the bearer is re-resolved by handle/cid
                             // instead of a raw slot pointer
     uint16_t cid;           // bearer identity: LE_CID / dynamic EATT lcid / 0 for BR/EDR
+    /* Address captured by value: the verifier runs off-queue and the slot's
+     * address must not be borrowed across a possible slot reuse. */
+    BtAddr addr;
+    /* Slot generation captured at receive time: the slot may be cleared and reused (same
+     * handle/cid, generation bumped) while the signature is verified off-queue. */
+    uint16_t slotGeneration;
     Buffer *bufferallPtr;
     uint8_t *data;
     uint16_t bufferSize;
@@ -96,9 +110,12 @@ static void AttGapSignatureConfirmationResultAsync(const void *context)
     sigedWriteCommandConfirmContextPtr = (SigedWriteCommandConfirmationContext *)BufferPtr(bufferSig);
     attWriteObj.signedWriteCommand.attHandleValueObj.attHandle =
         ((uint16_t *)(sigedWriteCommandConfirmContextPtr->data + 1))[0];
+    /* Vol 3 Part F 3.4.5,3 signed write layout: opcode(1) + handle(2) + value +
+     * signature(12); the value is bufferSize bytes, so the signature starts at
+     * data + STEP_THREE + bufferSize (aligned with the failure-path formula). */
     (void)memcpy_s(attWriteObj.signedWriteCommand.authSignature,
         GAPSIGNATURESIZE,
-        sigedWriteCommandConfirmContextPtr->data + STEP_TWO + sigedWriteCommandConfirmContextPtr->bufferSize,
+        sigedWriteCommandConfirmContextPtr->data + STEP_THREE + sigedWriteCommandConfirmContextPtr->bufferSize,
         GAPSIGNATURESIZE);
     attWriteObj.signedWriteCommand.authSignatureLen = GAPSIGNATURESIZE;
     attWriteObj.signedWriteCommand.result = (AttSignedWriteCommandResult)attGapSigConfirmationPtr->result;
@@ -106,12 +123,14 @@ static void AttGapSignatureConfirmationResultAsync(const void *context)
     // The connection slot captured at receive time may have been cleared or reused while the
     // signature was verified off-queue: re-resolve the bearer by the captured handle/cid and
     // drop the result if the connection is gone, instead of dispatching through a stale slot
-    // pointer that could carry a wrong handle or cid to the upper layer.
+    // pointer that could carry a wrong handle or cid to the upper layer. The generation compare
+    // beside the handle/cid rejects a recycled slot: both repeat after reuse, so the identity
+    // keys alone cannot separate the previous generation's verification from the live one.
     connect = AttGetConnectInfoByConnectHandleAndLeCid(
         sigedWriteCommandConfirmContextPtr->connectHandle, sigedWriteCommandConfirmContextPtr->cid);
-    if (connect == NULL) {
-        LOG_WARN("%{public}s: connection gone, drop signed write result, handle = %hu", __FUNCTION__,
-            sigedWriteCommandConfirmContextPtr->connectHandle);
+    if (connect == NULL || connect->slotGeneration != sigedWriteCommandConfirmContextPtr->slotGeneration) {
+        LOG_WARN("%{public}s: connection gone or slot reused, drop signed write result, handle = %hu",
+            __FUNCTION__, sigedWriteCommandConfirmContextPtr->connectHandle);
         BufferFree(sigedWriteCommandConfirmContextPtr->bufferallPtr);
         BufferFree(bufferSig);
         goto GAPSIGNATURECONFIRMATIONRESULT_END;
@@ -142,6 +161,18 @@ static void AttGapSignatureConfirmationResultAsyncDestroy(const void *context)
     }
 
     AttGapSignatureConfirmationAsync *attGapSigConfirmationPtr = (AttGapSignatureConfirmationAsync *)context;
+    /* Enqueue-failure cleanup only: the processing queue runs pending tasks
+     * before teardown, so this destroy never races the ran path. Release the
+     * confirmation buffer and its inner PDU buffer (both allocated before the
+     * enqueue); the ran path frees them at its two exits. */
+    if (attGapSigConfirmationPtr->context != NULL) {
+        SigedWriteCommandConfirmationContext *sigConfirmCtx =
+            (SigedWriteCommandConfirmationContext *)BufferPtr((Buffer *)attGapSigConfirmationPtr->context);
+        if (sigConfirmCtx->bufferallPtr != NULL) {
+            BufferFree(sigConfirmCtx->bufferallPtr);
+        }
+        BufferFree((Buffer *)attGapSigConfirmationPtr->context);
+    }
     MEM_MALLOC.free(attGapSigConfirmationPtr);
     return;
 }
@@ -435,7 +466,7 @@ void AttExchangeMTURequest(AttConnectInfo *connect, const Buffer *buffer)
     }
 
     data = (uint8_t *)BufferPtr(buffer);
-    attExchangeMTUObj.mtuSize = ((uint16_t *)data)[0];
+    attExchangeMTUObj.mtuSize = ClampAttMtu(((uint16_t *)data)[0]);
     connect->receiveMtu = attExchangeMTUObj.mtuSize;
     LOG_INFO("%{public}s connectHandle = %hu, callback para : mtuSize = %{public}d",
         __FUNCTION__,
@@ -477,7 +508,7 @@ void AttExchangeMTUResponse(AttConnectInfo *connect, const Buffer *buffer)
     }
 
     data = (uint16_t *)BufferPtr(buffer);
-    attExchangeMTUObj.mtuSize = data[0];
+    attExchangeMTUObj.mtuSize = ClampAttMtu(data[0]);
     connect->mtu = Min(connect->sendMtu, attExchangeMTUObj.mtuSize);
     LOG_INFO("%{public}s connectHandle = %hu,callback para : mtuSize = %{public}d",
         __FUNCTION__,
@@ -1158,6 +1189,37 @@ static void ReadByGroupTypeResponseErrorAssign(AttError *attErrorObjPtr, const A
     return;
 }
 
+/* Parse the Read By Group Type response PDU and compute the entry count.
+ * Returns false for a malformed PDU (error response already dispatched);
+ * num stays 0 for a zero-length list, which still dispatches as an empty
+ * response. */
+static bool AttReadByGroupTypeParsePdu(AttConnectInfo *connect, const Buffer *buffer,
+    AttRead *attReadObj, uint8_t **data)
+{
+    size_t dataLen = BufferGetSize(buffer);
+    if (dataLen < 1) {
+        LOG_WARN("%{public}s: invalid PDU, size=%{public}zu", __FUNCTION__, dataLen);
+        return false;
+    }
+    uint8_t *raw = (uint8_t *)BufferPtr(buffer);
+    attReadObj->readGroupResponse.length = *raw;
+    *data = raw + 1;
+    uint8_t len = attReadObj->readGroupResponse.length;
+    if (len == 0) {
+        LOG_ERROR("%{public}s len is 0", __FUNCTION__);
+        attReadObj->readGroupResponse.num = 0;
+        return true;
+    }
+    if ((dataLen - 1) % len) {
+        AttError attErrorObj;
+        ReadByGroupTypeResponseErrorAssign(&attErrorObj, connect);
+        AttClientCallbackDispatch(connect, ATT_ERROR_RESPONSE_ID, &attErrorObj, NULL);
+        return false;
+    }
+    attReadObj->readGroupResponse.num = (dataLen - 1) / len;
+    return true;
+}
+
 /**
  * @brief received readbygrouptype response.
  *
@@ -1172,11 +1234,8 @@ void AttReadByGroupTypeResponse(AttConnectInfo *connect, const Buffer *buffer)
         return;
     }
 
-    size_t dataLen;
     AttRead attReadObj;
-    uint8_t len;
     uint8_t *data = NULL;
-    AttError attErrorObj;
 
     AlarmCancel(connect->alarm);
 
@@ -1184,28 +1243,12 @@ void AttReadByGroupTypeResponse(AttConnectInfo *connect, const Buffer *buffer)
         LOG_WARN("%{public}s:buffer == NULL", __FUNCTION__);
         goto ATTREADBYGROUPTYPERESPONSE_END;
     }
-
-    dataLen = BufferGetSize(buffer);
-    if (dataLen < 1) {
-        LOG_WARN("%{public}s: invalid PDU, size=%{public}zu", __FUNCTION__, dataLen);
+    if (!AttReadByGroupTypeParsePdu(connect, buffer, &attReadObj, &data)) {
         goto ATTREADBYGROUPTYPERESPONSE_END;
-    }
-    data = ((uint8_t *)BufferPtr(buffer) + 1);
-    attReadObj.readGroupResponse.length = *(uint8_t *)BufferPtr(buffer);
-    len = attReadObj.readGroupResponse.length;
-    if (len == 0) {
-        LOG_ERROR("%{public}s len is 0", __FUNCTION__);
-        attReadObj.readGroupResponse.num = 0;
-    } else if ((dataLen - 1) % len) {
-        ReadByGroupTypeResponseErrorAssign(&attErrorObj, connect);
-        AttClientCallbackDispatch(connect, ATT_ERROR_RESPONSE_ID, &attErrorObj, NULL);
-        goto ATTREADBYGROUPTYPERESPONSE_END;
-    } else {
-        attReadObj.readGroupResponse.num = (dataLen - 1) / len;
     }
     attReadObj.readGroupResponse.attributeData = (AttReadGoupAttributeData *)MEM_MALLOC.alloc(
         sizeof(AttReadGoupAttributeData) * attReadObj.readGroupResponse.num);
-    AttReadAttrAssign(&attReadObj, len, data);
+    AttReadAttrAssign(&attReadObj, attReadObj.readGroupResponse.length, data);
     AttClientCallbackDispatch(connect, ATT_READ_BY_GROUP_TYPE_RESPONSE_ID, &attReadObj, NULL);
     AttReadFree(&attReadObj, attReadObj.readGroupResponse.num, READBYGROUPTYPERESPONSEFREE);
 
@@ -1408,13 +1451,14 @@ void AttSignedWriteCommand(AttConnectInfo *connect, const Buffer *buffer)
 
     uint8_t *arrayPtr = signature;
     ret = GAPIF_LeDataSignatureConfirmationAsync(
-        &(connect->addr), gapSignatureDataObj, arrayPtr, AttGapSignatureConfirmationResult, sigedWriteBuffPtr);
+        &(sigedWriteCommandConfirmContextPtr->addr), gapSignatureDataObj, arrayPtr,
+        AttGapSignatureConfirmationResult, sigedWriteBuffPtr);
     if (ret != BT_SUCCESS) {
         AttSignedWriteCommandGapRetErrorAssign(&attWriteObj, data);
         attWriteObj.signedWriteCommand.result = GAP_REJECT;
         (void)memcpy_s(attWriteObj.signedWriteCommand.authSignature,
             sizeof(signature),
-            data + (buffSize - sizeof(signature)),
+            data + (buffSize + 1 - sizeof(signature)),
             sizeof(signature));
         bufferNew = BufferSliceMalloc(buffer, STEP_TWO, buffSize - sizeof(signature) - sizeof(uint16_t));
         AttServerCallbackDispatch(connect, ATT_SIGNED_WRITE_COMMAND_ID, &attWriteObj, bufferNew);
@@ -1704,22 +1748,23 @@ void AttHandleValueConfirmation(AttConnectInfo *connect, const Buffer *buffer)
     AttWrite attWrite;
     attWrite.confirmation.attHandle = 0x0000;
 
-    // The confirmation ends the indication-confirmation transaction (Vol 3 Part F 3.3.3): cancel the
-    // server indication timeout and clear the pending gate (also covers a buffer-less confirmation).
-    // Known residual (pre-existing): when the indication timeout already tore the slot down, a
-    // late 0x1E arrives on the cleared/reused slot and dispatches the confirmation with
-    // connectHandle=0 to the upper layer - no crash, and the upper layer rejects the stale
-    // handle; AlarmCancel here is a safe no-op on a cleared alarm slot.
-    AlarmCancel(connect->indicationAlarm);
-    if (connect->serverSendFlag) {
-        connect->serverSendFlag = false;
-    }
-
-    if (buffer == NULL) {
-        LOG_WARN("%{public}s:buffer == NULL", __FUNCTION__);
+    /* Vol 3 Part F 3.3.3: the confirmation ends the indication-confirmation
+     * transaction. Validate the pending-indication handle FIRST: a bare 0x1E
+     * (buffer-less) or a stray confirmation while no indication is pending
+     * must not clear the gate and alarm an in-flight indication lives on.
+     * A 0x1E carries no payload, so the handle cannot be taken from the PDU -
+     * the armed pendingIndicationHandle is the only source of truth. */
+    if (connect->pendingIndicationHandle == 0x0000) {
+        LOG_WARN("%{public}s: no pending indication, drop stray confirmation", __FUNCTION__);
         goto ATTHANDLEVALUECONFIRMATION_END;
     }
 
+    AlarmCancel(connect->indicationAlarm);
+    connect->serverSendFlag = false;
+    connect->pendingIndicationHandle = 0x0000;
+
+    /* A bare 0x1E (buffer == NULL) is the normal confirmation shape and must
+     * still be dispatched; the framework matches the result by connection. */
     AttServerCallbackDispatch(connect, ATT_HANDLE_VALUE_CONFIRMATION_ID, &attWrite, NULL);
 
 ATTHANDLEVALUECONFIRMATION_END:
@@ -1749,6 +1794,8 @@ static void AttSignWriteCommConfContextAssign(SigedWriteCommandConfirmationConte
     sigedWriteCommandConfirmContextPtr->cid = (connect->transportType == BT_TRANSPORT_BR_EDR)
         ? 0
         : connect->AttConnectID.lecid;
+    sigedWriteCommandConfirmContextPtr->addr = connect->addr;
+    sigedWriteCommandConfirmContextPtr->slotGeneration = connect->slotGeneration;
     sigedWriteCommandConfirmContextPtr->data = (uint8_t *)data;
     sigedWriteCommandConfirmContextPtr->bufferallPtr = (Buffer *)bufferallPtr;
     sigedWriteCommandConfirmContextPtr->bufferSize = buffSize - STEP_TWO - GAPSIGNATURESIZE;

@@ -437,6 +437,61 @@ int GAPIF_RegisterExAdvCallback(const GapExAdvCallback *callback, void *context)
     return ret;
 }
 
+static void GapRegisterExAdvRouterCallbackTask(void *ctx)
+{
+    GapGeneralCallbackInfo *info = ctx;
+    info->result = GAP_RegisterExAdvRouterCallback(
+        (const GapExAdvRouterCallback *)info->callback, info->context);
+}
+
+int GAPIF_RegisterExAdvRouterCallback(const GapExAdvRouterCallback *callback, void *context)
+{
+    LOG_INFO("%{public}s: ", __FUNCTION__);
+    GapGeneralCallbackInfo *ctx = MEM_MALLOC.alloc(sizeof(GapGeneralCallbackInfo));
+    if (ctx == NULL) {
+        return BT_NO_MEMORY;
+    }
+
+    if (memset_s(ctx, sizeof(GapGeneralCallbackInfo), 0x00, sizeof(GapGeneralCallbackInfo)) != EOK) {
+        MEM_MALLOC.free(ctx);
+        return BT_OPERATION_FAILED;
+    }
+    ctx->callback = (void *)callback;
+    ctx->context = context;
+    int ret = GapRunTaskBlockProcess(GapRegisterExAdvRouterCallbackTask, ctx);
+    if (ret == BT_SUCCESS) {
+        ret = ctx->result;
+    }
+    MEM_MALLOC.free(ctx);
+    return ret;
+}
+
+static void GapDeregisterExAdvRouterCallbackTask(void *ctx)
+{
+    GapGeneralVoidInfo *info = ctx;
+    info->result = GAP_DeregisterExAdvRouterCallback();
+}
+
+int GAPIF_DeregisterExAdvRouterCallback(void)
+{
+    LOG_INFO("%{public}s: ", __FUNCTION__);
+    GapGeneralVoidInfo *ctx = MEM_MALLOC.alloc(sizeof(GapGeneralVoidInfo));
+    if (ctx == NULL) {
+        return BT_NO_MEMORY;
+    }
+
+    if (memset_s(ctx, sizeof(GapGeneralVoidInfo), 0x00, sizeof(GapGeneralVoidInfo)) != EOK) {
+        MEM_MALLOC.free(ctx);
+        return BT_OPERATION_FAILED;
+    }
+    int ret = GapRunTaskBlockProcess(GapDeregisterExAdvRouterCallbackTask, ctx);
+    if (ret == BT_SUCCESS) {
+        ret = ctx->result;
+    }
+    MEM_MALLOC.free(ctx);
+    return ret;
+}
+
 static void GapDeregisterExAdvCallbackTask(void *ctx)
 {
     GapGeneralVoidInfo *info = ctx;
@@ -1276,6 +1331,88 @@ int GAPIF_DeregisterLeConnCallback(void)
     return ret;
 }
 
+typedef struct {
+    int result;
+    void *callback;
+    void *context;
+    uint8_t handle;
+} GapLeConnCallbackExInfo;
+
+static void GapRegisterLeConnCallbackExTask(void *ctx)
+{
+    GapLeConnCallbackExInfo *info = ctx;
+    info->result = GAP_RegisterLeConnCallbackEx(
+        (const GapLeConnCallback *)info->callback,
+        info->context,
+        &info->handle);
+}
+
+int GAPIF_RegisterLeConnCallbackEx(const GapLeConnCallback *callback, void *context, uint8_t *handle)
+{
+    if (handle == NULL) {
+        return BT_BAD_PARAM;
+    }
+    *handle = GAP_LE_CONN_CALLBACK_EX_HANDLE_INVALID;
+
+    LOG_INFO("%{public}s: ", __FUNCTION__);
+    GapLeConnCallbackExInfo *ctx = MEM_MALLOC.alloc(sizeof(GapLeConnCallbackExInfo));
+    if (ctx == NULL) {
+        return BT_NO_MEMORY;
+    }
+
+    if (memset_s(ctx, sizeof(GapLeConnCallbackExInfo), 0x00, sizeof(GapLeConnCallbackExInfo)) != EOK) {
+        MEM_MALLOC.free(ctx);
+        return BT_OPERATION_FAILED;
+    }
+
+    ctx->callback = (void *)callback;
+    ctx->context = context;
+
+    int ret = GapRunTaskBlockProcess(GapRegisterLeConnCallbackExTask, ctx);
+    if (ret == BT_SUCCESS) {
+        ret = ctx->result;
+        *handle = ctx->handle;
+    }
+
+    MEM_MALLOC.free(ctx);
+    return ret;
+}
+
+typedef struct {
+    int result;
+    uint8_t handle;
+} GapLeConnCallbackExDeregInfo;
+
+static void GapDeregisterLeConnCallbackExTask(void *ctx)
+{
+    GapLeConnCallbackExDeregInfo *info = ctx;
+    info->result = GAP_DeregisterLeConnCallbackEx(info->handle);
+}
+
+int GAPIF_DeregisterLeConnCallbackEx(uint8_t handle)
+{
+    LOG_INFO("%{public}s: handle:%hhu", __FUNCTION__, handle);
+    GapLeConnCallbackExDeregInfo *ctx = MEM_MALLOC.alloc(sizeof(GapLeConnCallbackExDeregInfo));
+    if (ctx == NULL) {
+        return BT_NO_MEMORY;
+    }
+
+    if (memset_s(ctx, sizeof(GapLeConnCallbackExDeregInfo), 0x00, sizeof(GapLeConnCallbackExDeregInfo)) != EOK) {
+        MEM_MALLOC.free(ctx);
+        return BT_OPERATION_FAILED;
+    }
+
+    ctx->handle = handle;
+
+    int ret = GapRunTaskBlockProcess(GapDeregisterLeConnCallbackExTask, ctx);
+    if (ret == BT_SUCCESS) {
+        ret = ctx->result;
+    }
+
+    MEM_MALLOC.free(ctx);
+    return ret;
+}
+
 static void GapLeConnParamUpdateTask(void *ctx)
 {
     GapLeConnParamUpdateInfo *info = ctx;
@@ -1415,6 +1552,35 @@ int GAPIF_DeregisterLeSecurityCallback(void)
     (void)memset_s(ctx, sizeof(GapGeneralVoidInfo), 0x00, sizeof(GapGeneralVoidInfo));
 
     int ret = GapRunTaskBlockProcess(GapDeregisterLeSecurityCallbackTask, ctx);
+    if (ret == BT_SUCCESS) {
+        ret = ctx->result;
+    }
+
+    MEM_MALLOC.free(ctx);
+    return ret;
+}
+
+static void GapDeregisterLeSecurityCallbackByContextTask(void *ctx)
+{
+    GapGeneralCallbackInfo *info = ctx;
+    info->result = GAP_DeregisterLeSecurityCallbackByContext(info->context);
+}
+
+int GAPIF_DeregisterLeSecurityCallbackByContext(void *context)
+{
+    LOG_INFO("%{public}s: ", __FUNCTION__);
+    GapGeneralCallbackInfo *ctx = MEM_MALLOC.alloc(sizeof(GapGeneralCallbackInfo));
+    if (ctx == NULL) {
+        return BT_NO_MEMORY;
+    }
+
+    if (memset_s(ctx, sizeof(GapGeneralCallbackInfo), 0x00, sizeof(GapGeneralCallbackInfo)) != EOK) {
+        MEM_MALLOC.free(ctx);
+        return BT_OPERATION_FAILED;
+    }
+    ctx->context = context;
+
+    int ret = GapRunTaskBlockProcess(GapDeregisterLeSecurityCallbackByContextTask, ctx);
     if (ret == BT_SUCCESS) {
         ret = ctx->result;
     }
@@ -1750,6 +1916,12 @@ static void GapDeregisterLePairCallbackTask(void *ctx)
     info->result = GAP_DeregisterLePairCallback();
 }
 
+static void GapDeregisterLePairCallbackByContextTask(void *ctx)
+{
+    GapGeneralCallbackInfo *info = ctx;
+    info->result = GAP_DeregisterLePairCallbackByContext(info->context);
+}
+
 int GAPIF_DeregisterLePairCallback(void)
 {
     LOG_INFO("%{public}s: ", __FUNCTION__);
@@ -1761,6 +1933,29 @@ int GAPIF_DeregisterLePairCallback(void)
     (void)memset_s(ctx, sizeof(GapGeneralVoidInfo), 0x00, sizeof(GapGeneralVoidInfo));
 
     int ret = GapRunTaskBlockProcess(GapDeregisterLePairCallbackTask, ctx);
+    if (ret == BT_SUCCESS) {
+        ret = ctx->result;
+    }
+
+    MEM_MALLOC.free(ctx);
+    return ret;
+}
+
+int GAPIF_DeregisterLePairCallbackByContext(void *context)
+{
+    LOG_INFO("%{public}s: ", __FUNCTION__);
+    GapGeneralCallbackInfo *ctx = MEM_MALLOC.alloc(sizeof(GapGeneralCallbackInfo));
+    if (ctx == NULL) {
+        return BT_NO_MEMORY;
+    }
+
+    if (memset_s(ctx, sizeof(GapGeneralCallbackInfo), 0x00, sizeof(GapGeneralCallbackInfo)) != EOK) {
+        MEM_MALLOC.free(ctx);
+        return BT_OPERATION_FAILED;
+    }
+    ctx->context = context;
+
+    int ret = GapRunTaskBlockProcess(GapDeregisterLePairCallbackByContextTask, ctx);
     if (ret == BT_SUCCESS) {
         ret = ctx->result;
     }

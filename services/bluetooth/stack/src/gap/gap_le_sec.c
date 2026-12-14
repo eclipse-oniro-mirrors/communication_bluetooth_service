@@ -23,6 +23,8 @@
 #include "thread.h"
 
 #include "btm.h"
+#include "btm/btm_acl.h"
+#include "btm/btm_le_sec.h"
 #include "btm/btm_thread.h"
 
 typedef enum {
@@ -41,18 +43,125 @@ typedef struct {
     void *context;
 } SignatureRequestInfo;
 
+/* Multiple components (btif pairing manager, service security agent) register
+ * pair/security callbacks independently; the slots chain-dispatch every event
+ * to all registered owners instead of overwriting a single owner. */
+#define GAP_LE_CALLBACK_SLOT_COUNT 2
+
 typedef struct {
     GapLePairCallback callback;
     void *context;
-} LePairCallback;
+    bool used;
+} GapLePairCallbackSlot;
 
 typedef struct {
     GapLeSecurityCallback callback;
     void *context;
-} LeSecurityCallback;
+    bool used;
+} GapLeSecurityCallbackSlot;
 
-static LePairCallback g_lePairCallback;
-static LeSecurityCallback g_leSecurityCallback;
+static GapLePairCallbackSlot g_lePairCallbacks[GAP_LE_CALLBACK_SLOT_COUNT];
+static GapLeSecurityCallbackSlot g_leSecurityCallbacks[GAP_LE_CALLBACK_SLOT_COUNT];
+
+static bool GapHasLePairPassKeyNotification(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairPassKeyNotification) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GapHasLePairPassKeyReq(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairPassKeyReq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GapHasLePairScUserConfirmReq(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairScUserConfirmReq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GapHasLePairOobReq(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairOobReq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GapHasLePairScOobNotification(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairScOobNotification) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GapHasLePairScOobReq(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairScOobReq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GapHasLePairComplete(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairComplete) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GapHasLePairFeatureReq(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairFeatureReq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GapHasLeRemoteEncryptionKeyReqEvent(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_leSecurityCallbacks[i].used && g_leSecurityCallbacks[i].callback.leRemoteEncryptionKeyReqEvent) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool GapHasLeLocalEncryptionKeyReqEvent(void)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_leSecurityCallbacks[i].used && g_leSecurityCallbacks[i].callback.leLocalEncryptionKeyReqEvent) {
+            return true;
+        }
+    }
+    return false;
+}
 
 static int GapLePair(const BtAddr *addr);
 
@@ -100,9 +209,13 @@ static void GapLePasskeyRequestProcess(
     int ret;
 
     if (pairMethod == SMP_PAIR_METHOD_PASSKEY_DISPLAY) {
-        if (g_lePairCallback.callback.lePairPassKeyNotification) {
-            g_lePairCallback.callback.lePairPassKeyNotification(
-                addr, *(uint32_t *)displayValue, g_lePairCallback.context);
+        if (GapHasLePairPassKeyNotification()) {
+            for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+                if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairPassKeyNotification) {
+                    g_lePairCallbacks[i].callback.lePairPassKeyNotification(
+                        addr, *(uint32_t *)displayValue, g_lePairCallbacks[i].context);
+                }
+            }
             ret = SMP_AuthenticationRequestReply(handle, true, 0x00, pairMethod, displayValue);
             if (ret != BT_SUCCESS) {
                 LOG_WARN("%{public}s:pairMethod:%{public}d Call SMP failed:%{public}d.", __FUNCTION__, pairMethod, ret);
@@ -114,8 +227,12 @@ static void GapLePasskeyRequestProcess(
             }
         }
     } else if (pairMethod == SMP_PAIR_METHOD_PASSKEY_ENTRY) {
-        if (g_lePairCallback.callback.lePairPassKeyReq) {
-            g_lePairCallback.callback.lePairPassKeyReq(addr, g_lePairCallback.context);
+        if (GapHasLePairPassKeyReq()) {
+            for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+                if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairPassKeyReq) {
+                    g_lePairCallbacks[i].callback.lePairPassKeyReq(addr, g_lePairCallbacks[i].context);
+                }
+            }
         } else {
             ret = SMP_AuthenticationRequestReply(handle, false, SMP_PAIR_FAILED_UNSPECIFIED_REASION, pairMethod, NULL);
             if (ret != BT_SUCCESS) {
@@ -127,8 +244,13 @@ static void GapLePasskeyRequestProcess(
 
 static void GapLeUserConfirmProcess(const BtAddr *addr, uint16_t handle, uint8_t pairMethod, const void *displayValue)
 {
-    if (g_lePairCallback.callback.lePairScUserConfirmReq) {
-        g_lePairCallback.callback.lePairScUserConfirmReq(addr, *(uint32_t *)displayValue, g_lePairCallback.context);
+    if (GapHasLePairScUserConfirmReq()) {
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairScUserConfirmReq) {
+                g_lePairCallbacks[i].callback.lePairScUserConfirmReq(
+                    addr, *(uint32_t *)displayValue, g_lePairCallbacks[i].context);
+            }
+        }
     } else {
         int ret = SMP_AuthenticationRequestReply(handle, false, SMP_PAIR_FAILED_UNSPECIFIED_REASION, pairMethod, NULL);
         if (ret != BT_SUCCESS) {
@@ -139,8 +261,12 @@ static void GapLeUserConfirmProcess(const BtAddr *addr, uint16_t handle, uint8_t
 
 static void GapLeLegacyOOBProcess(const BtAddr *addr, uint16_t handle, uint8_t pairMethod, const void *displayValue)
 {
-    if (g_lePairCallback.callback.lePairOobReq) {
-        g_lePairCallback.callback.lePairOobReq(addr, g_lePairCallback.context);
+    if (GapHasLePairOobReq()) {
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairOobReq) {
+                g_lePairCallbacks[i].callback.lePairOobReq(addr, g_lePairCallbacks[i].context);
+            }
+        }
     } else {
         int ret = SMP_AuthenticationRequestReply(handle, false, SMP_PAIR_FAILED_UNSPECIFIED_REASION, pairMethod, NULL);
         if (ret != BT_SUCCESS) {
@@ -157,7 +283,7 @@ static void GapLeSecureConnectionOOBProcess(
 
     if (pairMethod == SMP_PAIR_METHOD_OOB_SC_LOCAL_SEND_PEER_RECV ||
         pairMethod == SMP_PAIR_METHOD_OOB_SC_BOTH_SIDE_SEND_RECV) {
-        if (g_lePairCallback.callback.lePairScOobNotification) {
+        if (GapHasLePairScOobNotification()) {
             GapOOBData oobData;
             const uint8_t *data = displayValue;
             if (memcpy_s(oobData.R,
@@ -172,7 +298,12 @@ static void GapLeSecureConnectionOOBProcess(
                     LOG_WARN("%{public}s: memcpy_s fail.", __FUNCTION__);
                     return;
                 }
-            g_lePairCallback.callback.lePairScOobNotification(addr, &oobData, g_lePairCallback.context);
+            for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+                if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairScOobNotification) {
+                    g_lePairCallbacks[i].callback.lePairScOobNotification(
+                        addr, &oobData, g_lePairCallbacks[i].context);
+                }
+            }
         } else {
             accept = false;
         }
@@ -180,8 +311,12 @@ static void GapLeSecureConnectionOOBProcess(
 
     if (pairMethod == SMP_PAIR_METHOD_OOB_SC_LOCAL_RECV_PEER_SEND ||
         pairMethod == SMP_PAIR_METHOD_OOB_SC_BOTH_SIDE_SEND_RECV) {
-        if (g_lePairCallback.callback.lePairScOobReq) {
-            g_lePairCallback.callback.lePairScOobReq(addr, g_lePairCallback.context);
+        if (GapHasLePairScOobReq()) {
+            for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+                if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairScOobReq) {
+                    g_lePairCallbacks[i].callback.lePairScOobReq(addr, g_lePairCallbacks[i].context);
+                }
+            }
         } else {
             accept = false;
         }
@@ -205,8 +340,6 @@ static void GapLeSecureConnectionOOBProcess(
 static void GapLeAuthenticationRequestProcess(
     BtAddr addr, uint16_t handle, uint8_t pairMethod, const uint8_t *displayValue)
 {
-    int ret;
-
     switch (pairMethod) {
         case SMP_PAIR_METHOD_PASSKEY_DISPLAY:
         case SMP_PAIR_METHOD_PASSKEY_ENTRY:
@@ -218,12 +351,21 @@ static void GapLeAuthenticationRequestProcess(
         case SMP_PAIR_METHOD_OOB_LEGACY:
             GapLeLegacyOOBProcess(&addr, handle, pairMethod, displayValue);
             break;
-        case SMP_PAIR_METHOD_JUST_WORK:
-            ret = SMP_AuthenticationRequestReply(handle, true, 0x00, pairMethod, NULL);
+        case SMP_PAIR_METHOD_JUST_WORK: {
+            /* Just Works 是无交互配对（Core 5.2, Vol 3, Part H, 2.3.5,1），由协议栈直接接受。
+             * 旧实现把 JW 交给 UI 确认（GapLeUserConfirmProcess → lePairScUserConfirmReq →
+             * 上层 GAPIF_LePairScUserConfirmRsp）。但上层的确认回复按“地址 + 传输类型”回查
+             * 设备：LE 对端常用 RPA，与设备管理里的 identity address 不一致时会查不到设备
+             * （日志表现：CheckPairWhiteList not find the device，甚至把确认请求弹到别的设备），
+             * 确认永远回不到 SMP，配对只能在 30s 后超时（SMP_PairTimeout）。
+             * 这里按规范直接回复接受，解除对上层 UI 的依赖。
+             * 若产品确实需要 JW 弹窗，应改为 UI 层按连接 handle（而非地址）应答。 */
+            int ret = SMP_AuthenticationRequestReply(handle, true, 0x00, pairMethod, NULL);
             if (ret != BT_SUCCESS) {
                 LOG_WARN("%{public}s:pairMethod:%{public}d Call SMP failed:%{public}d.", __FUNCTION__, pairMethod, ret);
             }
             break;
+        }
         case SMP_PAIR_METHOD_OOB_SC_LOCAL_SEND_PEER_RECV:
         case SMP_PAIR_METHOD_OOB_SC_LOCAL_RECV_PEER_SEND:
         case SMP_PAIR_METHOD_OOB_SC_BOTH_SIDE_SEND_RECV:
@@ -257,8 +399,10 @@ void GapLeAuthenticationRequest(uint16_t handle, uint8_t pairMethod, const uint8
             return;
         }
 
-        if (g_lePairCallback.callback.lePairMethodNotify) {
-            g_lePairCallback.callback.lePairMethodNotify(&addr, pairMethod, g_lePairCallback.context);
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairMethodNotify) {
+                g_lePairCallbacks[i].callback.lePairMethodNotify(&addr, pairMethod, g_lePairCallbacks[i].context);
+            }
         }
         GapLeAuthenticationRequestProcess(addr, handle, pairMethod, displayValue);
     } else {
@@ -375,8 +519,10 @@ static void GapCallbackKeyNotify(const BtAddr *addr, const SMP_PairResult *resul
 
     GapLePairKeyConvert(result, &keys);
 
-    if (g_lePairCallback.callback.lePairKeyNotify) {
-        g_lePairCallback.callback.lePairKeyNotify(addr, keys, g_lePairCallback.context);
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairKeyNotify) {
+            g_lePairCallbacks[i].callback.lePairKeyNotify(addr, keys, g_lePairCallbacks[i].context);
+        }
     }
 }
 
@@ -391,7 +537,7 @@ static void GapCallbackDerivedLinkKey(const BtAddr *addr, const SMP_PairResult *
 
     (void)memset_s(&linkKey, sizeof(GapLeLinkKey), 0x00, sizeof(GapLeLinkKey));
 
-    if (result == NULL || g_lePairCallback.callback.leDerivedLinkKey == NULL) {
+    if (result == NULL) {
         return;
     }
 
@@ -428,7 +574,11 @@ static void GapCallbackDerivedLinkKey(const BtAddr *addr, const SMP_PairResult *
         return;
     }
 
-    g_lePairCallback.callback.leDerivedLinkKey(addr, linkKey, g_lePairCallback.context);
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.leDerivedLinkKey) {
+            g_lePairCallbacks[i].callback.leDerivedLinkKey(addr, linkKey, g_lePairCallbacks[i].context);
+        }
+    }
     (void)memset_s(&linkKey, sizeof(GapLeLinkKey), 0x00, sizeof(GapLeLinkKey));
 }
 
@@ -467,8 +617,10 @@ static void GapSetEncryptionStatusForPairEnd(LeDeviceInfo *deviceInfo, uint8_t s
 
 void GapDoPairResultCallback(const BtAddr *addr, uint8_t status)
 {
-    if (g_lePairCallback.callback.lePairComplete) {
-        g_lePairCallback.callback.lePairComplete(addr, status, 0, g_lePairCallback.context);
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairComplete) {
+            g_lePairCallbacks[i].callback.lePairComplete(addr, status, 0, g_lePairCallbacks[i].context);
+        }
     }
 }
 
@@ -527,14 +679,18 @@ void GapLePairResult(uint16_t handle, uint8_t status, const SMP_PairResult *resu
             GapCallbackDerivedLinkKey(&addr, result);
             GapSetLeSigningInfo(handle, result);
         }
-        if (g_lePairCallback.callback.lePairComplete) {
+        if (GapHasLePairComplete()) {
             uint8_t authFlag = 0;
             if (result != NULL) {
                 authFlag = result->authFlag;
             } else {
                 LOG_WARN("%{public}s: pair result is NULL, falling authFlag back to 0", __FUNCTION__);
             }
-            g_lePairCallback.callback.lePairComplete(&addr, status, authFlag, g_lePairCallback.context);
+            for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+                if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairComplete) {
+                    g_lePairCallbacks[i].callback.lePairComplete(&addr, status, authFlag, g_lePairCallbacks[i].context);
+                }
+            }
         }
     }
 }
@@ -554,12 +710,17 @@ void GapLeRemotePairRequest(uint16_t handle, const SMP_PairParam *param)
     deviceInfo = ListForEachData(connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByHandle, &handle);
     if (deviceInfo != NULL) {
         (void)memcpy_s(&addr, sizeof(BtAddr), &deviceInfo->addr, sizeof(BtAddr));
+        deviceInfo->pairFeatureReqAnswered = false;
     }
 
     if (deviceInfo != NULL) {
-        if (g_lePairCallback.callback.lePairFeatureReq) {
-            g_lePairCallback.callback.lePairFeatureReq(
-                &deviceInfo->addr, deviceInfo->isLocalSecurityRequest, g_lePairCallback.context);
+        if (GapHasLePairFeatureReq()) {
+            for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+                if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairFeatureReq) {
+                    g_lePairCallbacks[i].callback.lePairFeatureReq(
+                        &deviceInfo->addr, deviceInfo->isLocalSecurityRequest, g_lePairCallbacks[i].context);
+                }
+            }
         } else {
             ret = SMP_RemotePairRequestReply(handle, SMP_PAIR_FAILED_UNSPECIFIED_REASION, NULL, NULL, NULL);
             if (ret != BT_SUCCESS) {
@@ -585,16 +746,18 @@ void GapLeRemotePairResponse(uint16_t handle, const SMP_PairParam *param)
     LeDeviceInfo *deviceInfo = NULL;
     deviceInfo = ListForEachData(connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByHandle, &handle);
     if (deviceInfo != NULL) {
-        if (g_lePairCallback.callback.lePairFeatureInd) {
-            GapLePairFeature remoteFeature = {0};
-            remoteFeature.ioCapability = param->ioCapability;
-            remoteFeature.oobDataFlag = param->oobDataFlag;
-            remoteFeature.authReq = param->authReq;
-            remoteFeature.maxEncKeySize = param->maxEncKeySize;
-            remoteFeature.initKeyDis = param->initKeyDist;
-            remoteFeature.respKeyDis = param->respKeyDist;
-            g_lePairCallback.callback.lePairFeatureInd(
-                &deviceInfo->addr, remoteFeature, g_lePairCallback.context);
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairFeatureInd) {
+                GapLePairFeature remoteFeature = {0};
+                remoteFeature.ioCapability = param->ioCapability;
+                remoteFeature.oobDataFlag = param->oobDataFlag;
+                remoteFeature.authReq = param->authReq;
+                remoteFeature.maxEncKeySize = param->maxEncKeySize;
+                remoteFeature.initKeyDis = param->initKeyDist;
+                remoteFeature.respKeyDis = param->respKeyDist;
+                g_lePairCallbacks[i].callback.lePairFeatureInd(
+                    &deviceInfo->addr, remoteFeature, g_lePairCallbacks[i].context);
+            }
         }
         if (GapLeSecurityNeedAuthentication(localInfo) && !(param->authReq & SMP_AUTH_REQ_BIT_MITM)) {
             SMP_RemotePairResponseReply(handle, false, SMP_PAIR_FAILED_AUTH_REQ);
@@ -616,10 +779,16 @@ void GapLeRemoteSecurityRequest(uint16_t handle, uint8_t authReq)
     if (deviceInfo != NULL) {
         (void)memcpy_s(&addr, sizeof(BtAddr), &deviceInfo->addr, sizeof(BtAddr));
         deviceInfo->isRemoteSecurityRequest = true;
+        deviceInfo->encKeyReqAnswered = false;
     }
 
-    if (g_leSecurityCallback.callback.leRemoteEncryptionKeyReqEvent) {
-        g_leSecurityCallback.callback.leRemoteEncryptionKeyReqEvent(&addr, g_leSecurityCallback.context);
+    if (GapHasLeRemoteEncryptionKeyReqEvent()) {
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (g_leSecurityCallbacks[i].used && g_leSecurityCallbacks[i].callback.leRemoteEncryptionKeyReqEvent) {
+                g_leSecurityCallbacks[i].callback.leRemoteEncryptionKeyReqEvent(
+                    &addr, g_leSecurityCallbacks[i].context);
+            }
+        }
     } else {
         int ret = SMP_RemoteSecurityRequestReply(handle, false, SMP_PAIR_FAILED_UNSPECIFIED_REASION);
         if (ret != BT_SUCCESS) {
@@ -637,11 +806,16 @@ void GapLeLongTermKeyRequest(uint16_t handle, const uint8_t *random, uint16_t ed
     deviceInfo = ListForEachData(connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByHandle, &handle);
     if (deviceInfo != NULL) {
         (void)memcpy_s(&addr, sizeof(BtAddr), &deviceInfo->addr, sizeof(BtAddr));
+        deviceInfo->encKeyReqAnswered = false;
     }
 
-    if (g_leSecurityCallback.callback.leLocalEncryptionKeyReqEvent) {
-        g_leSecurityCallback.callback.leLocalEncryptionKeyReqEvent(
-            &addr, *(uint64_t *)random, ediv, g_leSecurityCallback.context);
+    if (GapHasLeLocalEncryptionKeyReqEvent()) {
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (g_leSecurityCallbacks[i].used && g_leSecurityCallbacks[i].callback.leLocalEncryptionKeyReqEvent) {
+                g_leSecurityCallbacks[i].callback.leLocalEncryptionKeyReqEvent(
+                    &addr, *(uint64_t *)random, ediv, g_leSecurityCallbacks[i].context);
+            }
+        }
     } else {
         int ret = SMP_LongTermKeyRequestReply(handle, false, NULL);
         if (ret != BT_SUCCESS) {
@@ -674,8 +848,13 @@ void GapLeEncryptionComplete(uint16_t handle, uint8_t status)
         }
     }
 
-    if (deviceInfo != NULL && g_leSecurityCallback.callback.encryptionComplete) {
-        g_leSecurityCallback.callback.encryptionComplete(status, &addr, g_leSecurityCallback.context);
+    if (deviceInfo != NULL) {
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (g_leSecurityCallbacks[i].used && g_leSecurityCallbacks[i].callback.encryptionComplete) {
+                g_leSecurityCallbacks[i].callback.encryptionComplete(
+                    status, &addr, g_leSecurityCallbacks[i].context);
+            }
+        }
     }
 }
 
@@ -683,24 +862,62 @@ int GAP_RegisterLeSecurityCallback(const GapLeSecurityCallback *callback, void *
 {
     LOG_INFO("%{public}s:%{public}s", __FUNCTION__, callback ? "register" : "NULL");
     if (callback == NULL) {
-        (void)memset_s(&g_leSecurityCallback.callback,
-            sizeof(g_leSecurityCallback.callback),
-            0x00,
-            sizeof(g_leSecurityCallback.callback));
-    } else {
-        g_leSecurityCallback.callback = *callback;
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (memset_s(&g_leSecurityCallbacks[i].callback, sizeof(g_leSecurityCallbacks[i].callback),
+                    0x00, sizeof(g_leSecurityCallbacks[i].callback)) != EOK) {
+                LOG_ERROR("%{public}s: clear security callback slot failed", __FUNCTION__);
+            }
+            g_leSecurityCallbacks[i].context = NULL;
+            g_leSecurityCallbacks[i].used = false;
+        }
+        return GAP_SUCCESS;
     }
-    g_leSecurityCallback.context = context;
-    return GAP_SUCCESS;
+    /* Re-registering an identical callback must stay idempotent: a duplicate
+     * would occupy a second slot and every event would be dispatched twice. */
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_leSecurityCallbacks[i].used && g_leSecurityCallbacks[i].context == context &&
+            memcmp(&g_leSecurityCallbacks[i].callback, callback, sizeof(*callback)) == 0) {
+            LOG_WARN("%{public}s: identical security callback already registered", __FUNCTION__);
+            return GAP_SUCCESS;
+        }
+    }
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (!g_leSecurityCallbacks[i].used) {
+            g_leSecurityCallbacks[i].callback = *callback;
+            g_leSecurityCallbacks[i].context = context;
+            g_leSecurityCallbacks[i].used = true;
+            return GAP_SUCCESS;
+        }
+    }
+    LOG_WARN("%{public}s: security callback slots full, registration refused", __FUNCTION__);
+    return GAP_ERR_OUT_OF_RES;
 }
 
 int GAP_DeregisterLeSecurityCallback(void)
 {
-    (void)memset_s(&g_leSecurityCallback.callback,
-        sizeof(g_leSecurityCallback.callback),
-        0x00,
-        sizeof(g_leSecurityCallback.callback));
-    g_leSecurityCallback.context = NULL;
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (memset_s(&g_leSecurityCallbacks[i].callback, sizeof(g_leSecurityCallbacks[i].callback),
+                0x00, sizeof(g_leSecurityCallbacks[i].callback)) != EOK) {
+            LOG_ERROR("%{public}s: clear security callback slot failed", __FUNCTION__);
+        }
+        g_leSecurityCallbacks[i].context = NULL;
+        g_leSecurityCallbacks[i].used = false;
+    }
+    return GAP_SUCCESS;
+}
+
+int GAP_DeregisterLeSecurityCallbackByContext(void *context)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_leSecurityCallbacks[i].used && g_leSecurityCallbacks[i].context == context) {
+            if (memset_s(&g_leSecurityCallbacks[i].callback, sizeof(g_leSecurityCallbacks[i].callback),
+                    0x00, sizeof(g_leSecurityCallbacks[i].callback)) != EOK) {
+                LOG_ERROR("%{public}s: clear security callback slot failed", __FUNCTION__);
+            }
+            g_leSecurityCallbacks[i].context = NULL;
+            g_leSecurityCallbacks[i].used = false;
+        }
+    }
     return GAP_SUCCESS;
 }
 
@@ -719,13 +936,21 @@ int GAP_LeRemoteEncryptionKeyRsp(const BtAddr *addr, uint8_t accept, LeEncKey en
     LeDeviceInfo *deviceInfo = NULL;
     deviceInfo = ListForEachData(connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByAddr, (void *)addr);
     if (deviceInfo != NULL) {
+        if (deviceInfo->encKeyReqAnswered) {
+            /* Chained slots may both answer; only the first reply reaches SMP. */
+            LOG_WARN("%{public}s: encryption key request already answered, duplicate reply dropped", __FUNCTION__);
+            return GAP_ERR_INVAL_STATE;
+        }
         if (accept == GAP_ACCEPT) {
             deviceInfo->keyType = keyType;
             deviceInfo->keySize = encKey.keySize;
             if (deviceInfo->isRemoteSecurityRequest) {
                 ret = SMP_RemoteSecurityRequestReply(deviceInfo->handle, true, 0x00);
                 if (ret != BT_SUCCESS) {
+                    /* Do not continue into encryption startup after a failed
+                     * security-request answer; the latch stays open. */
                     LOG_WARN("%{public}s:SMP_RemoteSecurityRequestReply failed:%{public}d.", __FUNCTION__, ret);
+                    return ret;
                 }
             }
 
@@ -745,6 +970,12 @@ int GAP_LeRemoteEncryptionKeyRsp(const BtAddr *addr, uint8_t accept, LeEncKey en
         } else {
             ret = GAP_ERR_INVAL_PARAM;
         }
+        /* Arm the answer latch only on a successful dispatch: a failed reply
+         * stays unanswered so the caller can retry instead of being rejected
+         * as a duplicate. */
+        if (ret == GAP_SUCCESS) {
+            deviceInfo->encKeyReqAnswered = true;
+        }
     }
 
     return ret;
@@ -763,6 +994,11 @@ int GAP_LeLocalEncryptionKeyRsp(const BtAddr *addr, uint8_t accept, LeEncKey enc
     LeDeviceInfo *deviceInfo = NULL;
     deviceInfo = ListForEachData(connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByAddr, (void *)addr);
     if (deviceInfo != NULL) {
+        if (deviceInfo->encKeyReqAnswered) {
+            /* Chained slots may both answer; only the first reply reaches SMP. */
+            LOG_WARN("%{public}s: encryption key request already answered, duplicate reply dropped", __FUNCTION__);
+            return GAP_ERR_INVAL_STATE;
+        }
         deviceInfo->keyType = keyType;
         deviceInfo->keySize = encKey.keySize;
         if (accept == GAP_ACCEPT) {
@@ -771,6 +1007,11 @@ int GAP_LeLocalEncryptionKeyRsp(const BtAddr *addr, uint8_t accept, LeEncKey enc
             ret = SMP_LongTermKeyRequestReply(deviceInfo->handle, false, NULL);
         } else {
             ret = GAP_ERR_INVAL_PARAM;
+        }
+        /* Arm the answer latch only on a successful reply (see
+         * GAP_LeRemoteEncryptionKeyRsp). */
+        if (ret == GAP_SUCCESS) {
+            deviceInfo->encKeyReqAnswered = true;
         }
     }
 
@@ -811,7 +1052,7 @@ int GAP_RequestSigningAlgorithmInfoRsp(const BtAddr *addr, uint8_t accept, GapSi
     return ret;
 }
 
-static int GapLeRequestSecurityMaster(const LeDeviceInfo *deviceInfo)
+static int GapLeRequestSecurityMaster(LeDeviceInfo *deviceInfo)
 {
     int ret = GAP_SUCCESS;
     bool isCalled = false;
@@ -823,16 +1064,31 @@ static int GapLeRequestSecurityMaster(const LeDeviceInfo *deviceInfo)
         return ret;
     }
 
-    if (!isCalled) {
-        if (g_leSecurityCallback.callback.leRemoteEncryptionKeyReqEvent) {
-            g_leSecurityCallback.callback.leRemoteEncryptionKeyReqEvent(addr, g_leSecurityCallback.context);
-            isCalled = true;
+    deviceInfo->encKeyReqAnswered = false;
+    /* isCalled is necessarily false at this point (fresh local), so the first
+     * dispatch runs unconditionally; the later two only fire when nothing has
+     * dispatched yet. */
+    if (GapHasLeRemoteEncryptionKeyReqEvent()) {
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (g_leSecurityCallbacks[i].used &&
+                g_leSecurityCallbacks[i].callback.leRemoteEncryptionKeyReqEvent) {
+                g_leSecurityCallbacks[i].callback.leRemoteEncryptionKeyReqEvent(
+                    addr, g_leSecurityCallbacks[i].context);
+            }
         }
+        isCalled = true;
     }
     if (!isCalled) {
-        if (g_lePairCallback.callback.lePairFeatureReq) {
-            g_lePairCallback.callback.lePairFeatureReq(
-                addr, !deviceInfo->isRemoteSecurityRequest, g_lePairCallback.context);
+        if (GapHasLePairFeatureReq()) {
+            /* Arm the answer latch before dispatching, symmetric with the
+             * encKeyReqAnswered reset above. */
+            deviceInfo->pairFeatureReqAnswered = false;
+            for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+                if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairFeatureReq) {
+                    g_lePairCallbacks[i].callback.lePairFeatureReq(
+                        addr, !deviceInfo->isRemoteSecurityRequest, g_lePairCallbacks[i].context);
+                }
+            }
             isCalled = true;
         }
     }
@@ -905,9 +1161,11 @@ static void GapDoLePairFeatureReqCallback(void *data)
 {
     LeDeviceInfo *deviceInfo = data;
 
-    if (g_lePairCallback.callback.lePairFeatureReq) {
-        g_lePairCallback.callback.lePairFeatureReq(
-            &deviceInfo->addr, !deviceInfo->isRemoteSecurityRequest, g_lePairCallback.context);
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairFeatureReq) {
+            g_lePairCallbacks[i].callback.lePairFeatureReq(
+                &deviceInfo->addr, !deviceInfo->isRemoteSecurityRequest, g_lePairCallbacks[i].context);
+        }
     }
 }
 
@@ -915,20 +1173,62 @@ int GAP_RegisterLePairCallback(const GapLePairCallback *callback, void *context)
 {
     LOG_INFO("%{public}s:%{public}s", __FUNCTION__, callback ? "register" : "NULL");
     if (callback == NULL) {
-        (void)memset_s(
-            &g_lePairCallback.callback, sizeof(g_lePairCallback.callback), 0x00, sizeof(g_lePairCallback.callback));
-    } else {
-        g_lePairCallback.callback = *callback;
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (memset_s(&g_lePairCallbacks[i].callback, sizeof(g_lePairCallbacks[i].callback),
+                    0x00, sizeof(g_lePairCallbacks[i].callback)) != EOK) {
+                LOG_ERROR("%{public}s: clear pair callback slot failed", __FUNCTION__);
+            }
+            g_lePairCallbacks[i].context = NULL;
+            g_lePairCallbacks[i].used = false;
+        }
+        return GAP_SUCCESS;
     }
-    g_lePairCallback.context = context;
-    return GAP_SUCCESS;
+    /* Re-registering an identical callback must stay idempotent: a duplicate
+     * would occupy a second slot and every event would be dispatched twice. */
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].context == context &&
+            memcmp(&g_lePairCallbacks[i].callback, callback, sizeof(*callback)) == 0) {
+            LOG_WARN("%{public}s: identical pair callback already registered", __FUNCTION__);
+            return GAP_SUCCESS;
+        }
+    }
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (!g_lePairCallbacks[i].used) {
+            g_lePairCallbacks[i].callback = *callback;
+            g_lePairCallbacks[i].context = context;
+            g_lePairCallbacks[i].used = true;
+            return GAP_SUCCESS;
+        }
+    }
+    LOG_WARN("%{public}s: pair callback slots full, registration refused", __FUNCTION__);
+    return GAP_ERR_OUT_OF_RES;
 }
 
 int GAP_DeregisterLePairCallback(void)
 {
-    (void)memset_s(
-        &g_lePairCallback.callback, sizeof(g_lePairCallback.callback), 0x00, sizeof(g_lePairCallback.callback));
-    g_lePairCallback.context = NULL;
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (memset_s(&g_lePairCallbacks[i].callback, sizeof(g_lePairCallbacks[i].callback),
+                0x00, sizeof(g_lePairCallbacks[i].callback)) != EOK) {
+            LOG_ERROR("%{public}s: clear pair callback slot failed", __FUNCTION__);
+        }
+        g_lePairCallbacks[i].context = NULL;
+        g_lePairCallbacks[i].used = false;
+    }
+    return GAP_SUCCESS;
+}
+
+int GAP_DeregisterLePairCallbackByContext(void *context)
+{
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].context == context) {
+            if (memset_s(&g_lePairCallbacks[i].callback, sizeof(g_lePairCallbacks[i].callback),
+                    0x00, sizeof(g_lePairCallbacks[i].callback)) != EOK) {
+                LOG_ERROR("%{public}s: clear pair callback slot failed", __FUNCTION__);
+            }
+            g_lePairCallbacks[i].context = NULL;
+            g_lePairCallbacks[i].used = false;
+        }
+    }
     return GAP_SUCCESS;
 }
 
@@ -959,6 +1259,7 @@ static int GapLePair(const BtAddr *addr)
         if (deviceInfo->securityStatus == GAP_LE_SECURITY_STATUS_IDLE) {
             deviceInfo->securityStatus = GAP_LE_SECURITY_STATUS_PAIR;
             if (deviceInfo->role == LE_CONNECTION_ROLE_MASTER) {
+                deviceInfo->pairFeatureReqAnswered = false;
                 GapDoLePairFeatureReqCallback(deviceInfo);
             } else {
                 deviceInfo->isLocalSecurityRequest = true;
@@ -982,6 +1283,44 @@ void GapLeDoPair(const void *addr)
     }
 }
 
+/* Gate-1 early return succeeds without pairing, but the upper-layer pair state
+ * machines still need a completion event: deliver a synthesized pair-complete
+ * asynchronously so it lands after GAP_LePair returns. */
+struct Gate1PairCompleteCtx {
+    BtAddr addr;
+    uint8_t authFlag;
+};
+
+static void Gate1PairCompleteTask(void *param)
+{
+    struct Gate1PairCompleteCtx *ctx = param;
+    BtAddr addr = ctx->addr;
+    uint8_t authFlag = ctx->authFlag;
+    MEM_MALLOC.free(ctx);
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_lePairCallbacks[i].used && g_lePairCallbacks[i].callback.lePairComplete) {
+            g_lePairCallbacks[i].callback.lePairComplete(
+                &addr, SMP_PAIR_STATUS_SUCCESS, authFlag, g_lePairCallbacks[i].context);
+        }
+    }
+}
+
+static void GapLePostGate1PairComplete(const BtAddr *addr, GAP_LeSecurityStatus encryptionStatus)
+{
+    struct Gate1PairCompleteCtx *ctx = MEM_MALLOC.alloc(sizeof(struct Gate1PairCompleteCtx));
+    if (ctx == NULL) {
+        LOG_ERROR("%{public}s: alloc ctx failed", __FUNCTION__);
+        return;
+    }
+    ctx->addr = *addr;
+    ctx->authFlag = (encryptionStatus == GAP_LE_AUTHENTICATED_ENCRYPTION) ?
+        SMP_AUTH_FLAG_YES : SMP_AUTH_FLAG_NO;
+    int ret = BTM_RunTaskInProcessingQueue(PROCESSING_QUEUE_ID_GAP, Gate1PairCompleteTask, ctx);
+    if (ret != BT_SUCCESS) {
+        MEM_MALLOC.free(ctx);
+    }
+}
+
 int GAP_LePair(const BtAddr *addr)
 {
     int ret;
@@ -990,6 +1329,24 @@ int GAP_LePair(const BtAddr *addr)
 
     if (GapIsLeEnable() == false) {
         return GAP_ERR_NOT_ENABLE;
+    }
+
+    /* Unit 1d gate-1 (four-stack alignment; cf. Linux smp.c "sufficient security"):
+     * already connected + encrypted + bonded -> succeed without re-pairing.
+     * Without this the call fell through to the BTM_LeConnect branch and failed
+     * with "ACL up but no GAP device" for an already-connected bonded peer. */
+    {
+        LeConnectionInfoBlock *connInfoBlock = GapGetLeConnectionInfoBlock();
+        LeDeviceInfo *deviceInfo = ListForEachData(
+            connInfoBlock->deviceList, GapFindLeConnectionDeviceByAddr, (void *)addr);
+        BtAddr identity;
+        if (deviceInfo != NULL && deviceInfo->encryptionStatus != GAP_LE_NO_ENCRYPTION &&
+            deviceInfo->securityReq == NULL && !deviceInfo->isLocalSecurityRequest &&
+            BTM_GetRemoteIdentityAddress(addr, &identity) == BT_SUCCESS) {
+            LOG_WARN("lepair gate-1 satisfied: already connected+encrypted+bonded");
+            GapLePostGate1PairComplete(addr, deviceInfo->encryptionStatus);
+            return GAP_SUCCESS;
+        }
     }
 
     LeBondBlock *leBondBlock = GapGetLeBondBlock();
@@ -1001,11 +1358,49 @@ int GAP_LePair(const BtAddr *addr)
         deviceInfo = ListForEachData(connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByAddr, (void *)addr);
         if (deviceInfo != NULL) {
             ret = GapLePair(addr);
+            if (ret == GAP_SUCCESS) {
+                if (memcpy_s(&leBondBlock->addr, sizeof(BtAddr), addr, sizeof(BtAddr)) == EOK) {
+                    leBondBlock->isPairing = true;
+                } else {
+                    LOG_ERROR("%{public}s: record bond addr failed", __FUNCTION__);
+                    ret = GAP_ERR_OUT_OF_RES;
+                }
+            }
         } else {
+            /* Stop colliding initiator/scan before dedicated create-connection.
+             * Controllers often return HCI 0x0C (COMMAND_DISALLOWED) otherwise. */
+            (void)BtmStopAutoConnection();
+            /* The dm scan-arbiter inhibit went away with the core restructure;
+             * BTM_LeConnect suspends scanning through its own inhibit. */
             ret = BTM_LeConnect(addr);
+            if (ret == BT_SUCCESS) {
+                if (memcpy_s(&leBondBlock->addr, sizeof(BtAddr), addr, sizeof(BtAddr)) == EOK) {
+                    leBondBlock->isPairing = true;
+                } else {
+                    LOG_ERROR("%{public}s: record bond addr failed", __FUNCTION__);
+                    ret = GAP_ERR_OUT_OF_RES;
+                }
+            } else if (ret == BT_BAD_STATUS) {
+                /* ACL already CONNECTED at BTM but GAP device missing — reconnect
+                 * path: try locate by address bytes after a fresh connect complete
+                 * already added GAP device under a type-normalized addr. */
+                deviceInfo = ListForEachData(
+                    connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByAddr, (void *)addr);
+                if (deviceInfo != NULL) {
+                    ret = GapLePair(addr);
+                    if (ret == GAP_SUCCESS) {
+                        if (memcpy_s(&leBondBlock->addr, sizeof(BtAddr), addr, sizeof(BtAddr)) == EOK) {
+                            leBondBlock->isPairing = true;
+                        } else {
+                            LOG_ERROR("%{public}s: record bond addr failed", __FUNCTION__);
+                            ret = GAP_ERR_OUT_OF_RES;
+                        }
+                    }
+                } else {
+                    LOG_WARN("%{public}s: BTM ACL up but no GAP device, fail", __FUNCTION__);
+                }
+            }
         }
-        leBondBlock->isPairing = true;
-        (void)memcpy_s(&leBondBlock->addr, sizeof(BtAddr), addr, sizeof(BtAddr));
     }
 
     return ret;
@@ -1067,6 +1462,11 @@ int GAP_LePairFeatureRsp(const BtAddr *addr, GapLePairFeature localFeature)
 
     deviceInfo = ListForEachData(connectionInfoBlock->deviceList, GapFindLeConnectionDeviceByAddr, (void *)addr);
     if (deviceInfo != NULL) {
+        if (deviceInfo->pairFeatureReqAnswered) {
+            /* Chained slots may both answer; only the first reply reaches SMP. */
+            LOG_WARN("%{public}s: pair feature request already answered, duplicate reply dropped", __FUNCTION__);
+            return GAP_ERR_INVAL_STATE;
+        }
         if (localInfo->bondableMode == GAP_BONDABLE_MODE_NON) {
             localFeature.authReq &= ~SMP_AUTH_REQ_BONDING;
             localFeature.initKeyDis &= (deviceInfo->role == LE_CONNECTION_ROLE_MASTER) ? GAP_LE_KEY_DIST_ID_KEY : 0;
@@ -1076,6 +1476,13 @@ int GAP_LePairFeatureRsp(const BtAddr *addr, GapLePairFeature localFeature)
         if (deviceInfo->securityReq && deviceInfo->securityReq->secReqStatus == GAP_LE_AUTHENTICATED_ENCRYPTION) {
             localFeature.authReq |= SMP_AUTH_REQ_BIT_MITM;
         }
+
+        /* Cross-transport key derivation is supported in both directions (see
+         * SMP_DeriveBredrLinkKeyFromLeLtk / SMP_DeriveLeLtkFromBredrLinkKey), so the
+         * CT2 bit is set here for both the Pairing Request and the Pairing Response.
+         * The intermediate key uses h7 only when the peer also sets CT2 = 1
+         * (Vol 3, Part H, 2.4.2,4 / 2.4.2,5). */
+        localFeature.authReq |= SMP_AUTH_REQ_BIT_CT2;
 
         BtmLocalVersionInformation version;
         BTM_GetLocalVersionInformation(&version);
@@ -1097,6 +1504,11 @@ int GAP_LePairFeatureRsp(const BtAddr *addr, GapLePairFeature localFeature)
         } else {
             ret = SMP_RemotePairRequestReply(
                 deviceInfo->handle, SMP_PAIR_FAILED_NO_FAILED, &deviceInfo->ownAddr, &deviceInfo->peerAddr, &pairParam);
+        }
+        /* Arm the answer latch only on a successful dispatch (see
+         * GAP_LeRemoteEncryptionKeyRsp). */
+        if (ret == GAP_SUCCESS) {
+            deviceInfo->pairFeatureReqAnswered = true;
         }
     } else {
         ret = GAP_ERR_INVAL_STATE;
@@ -1378,9 +1790,12 @@ static void GapDoCallbackSignCounterChange(SignatureRequestInfo *info)
         }
         signKey->counter = info->counter + 1;
 
-        if (g_leSecurityCallback.callback.leSignCounterChangeNotification) {
-            g_leSecurityCallback.callback.leSignCounterChangeNotification(
-                &deviceInfo->addr, signCounterType, signKey->counter, g_leSecurityCallback.context);
+        for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+            if (g_leSecurityCallbacks[i].used &&
+                g_leSecurityCallbacks[i].callback.leSignCounterChangeNotification) {
+                g_leSecurityCallbacks[i].callback.leSignCounterChangeNotification(
+                    &deviceInfo->addr, signCounterType, signKey->counter, g_leSecurityCallbacks[i].context);
+            }
         }
     }
 }
@@ -1421,8 +1836,14 @@ void GapLeGenerateSignatureResult(uint8_t status, const uint8_t *sign)
 int GapRequestSigningAlgorithmInfo(const BtAddr *addr)
 {
     int ret;
-    if (g_leSecurityCallback.callback.GapRequestSigningAlgorithmInfo) {
-        g_leSecurityCallback.callback.GapRequestSigningAlgorithmInfo(addr, g_leSecurityCallback.context);
+    bool dispatched = false;
+    for (uint8_t i = 0; i < GAP_LE_CALLBACK_SLOT_COUNT; i++) {
+        if (g_leSecurityCallbacks[i].used && g_leSecurityCallbacks[i].callback.GapRequestSigningAlgorithmInfo) {
+            g_leSecurityCallbacks[i].callback.GapRequestSigningAlgorithmInfo(addr, g_leSecurityCallbacks[i].context);
+            dispatched = true;
+        }
+    }
+    if (dispatched) {
         ret = GAP_SUCCESS;
     } else {
         ret = GAP_ERR_NOT_SUPPORT;

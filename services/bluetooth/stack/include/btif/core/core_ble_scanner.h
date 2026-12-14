@@ -24,12 +24,15 @@
 
 enum class BtifBleScanCaller : uint8_t {
     GATT = 1,
-    // Bit 1 is reserved for the removed discovery caller.
+    DISCOVERY = 0x02,
     FRAMEWORK = 0x04,
 };
 
 BleScannerInterface *BtifGetBleScannerInstance();
 void BtifSetBleScanCallerActive(BtifBleScanCaller caller, bool active);
+/* Discovery scan parameters (max interval, low duty, duplicate filtering off
+ * so scan responses survive for the ADV+SCAN_RSP merge). */
+void BtifSetBleDiscoveryParam(uint16_t interval, uint16_t window);
 void BtifBleScanRecover();
 
 // GATT owns the callback registration; core scanner consumes the active
@@ -53,6 +56,12 @@ public:
     BleScannerInterface *GetInterface();
     void SetCallerActive(BtifBleScanCaller caller, bool active);
     void Recover();
+
+#ifdef BT_STACK_TEST
+    /* Test hook: clear the extended-scan fallback lock. It is sticky across
+     * sessions and recover by design, so tests reset it explicitly. */
+    static void ResetExtOnlyForTest();
+#endif
 
 private:
     CoreBleScanner(const CoreBleScanner &) = delete;

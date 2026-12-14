@@ -223,3 +223,10 @@ void HciEventOnInformationalParametersCommandComplete(uint16_t opCode, const voi
         func(param, length);
     }
 }
+
+bool HciEventOnInformationalParametersHasCompleteHandler(uint16_t opCode)
+{
+    uint16_t ocf = GET_OCF(opCode);
+    return (ocf <= INFORMATIONALPARAMETERS_OCF_MAX) &&
+           (g_informationalParametersCommandCompleteMap[ocf] != NULL);
+}

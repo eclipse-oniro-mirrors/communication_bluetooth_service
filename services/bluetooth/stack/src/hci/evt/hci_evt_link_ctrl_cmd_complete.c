@@ -437,3 +437,9 @@ void HciEventOnLinkControlCommandComplete(uint16_t opCode, const void *param, ui
         func(param, length);
     }
 }
+
+bool HciEventOnLinkControlHasCompleteHandler(uint16_t opCode)
+{
+    uint16_t ocf = GET_OCF(opCode);
+    return (ocf <= LINKCONTROL_OCF_MAX) && (g_linkControlCommandCompleteMap[ocf] != NULL);
+}

@@ -25,6 +25,7 @@
 
 #include "hci_evt.h"
 #include "log.h"
+#include "btm/btm_acl.h"
 
 typedef void (*HciLeCmdCompleteFunc)(const void *param, uint8_t length);
 
@@ -2220,6 +2221,23 @@ static void HciEventOnLeCsTestComplete(const void *param, uint8_t length)
     HCI_FOREACH_EVT_CALLBACKS_END;
 }
 
+/* 0x000D has no return parameters (Vol 4 Part E 7.8.12), so a Command_Complete
+ * here is malformed and may carry no payload at all - guard before reading the
+ * status octet, then hand it to the shared BTM entry. */
+static void HciEventOnLeCreateConnectionComplete(const void *param, uint8_t length)
+{
+    if (param == NULL || length < (uint8_t)sizeof(uint8_t)) {
+        LOG_WARN("%{public}s: malformed CC for LE_Create_Connection, len=%{public}u", __FUNCTION__, length);
+        return;
+    }
+    uint8_t status = *(const uint8_t *)param;
+    if (status == HCI_SUCCESS) {
+        LOG_WARN("%{public}s: malformed CC for LE_Create_Connection with status 0, ignored", __FUNCTION__);
+        return;
+    }
+    BtmNotifyLeCreateCmdStatus(status);
+}
+
 static HciLeCmdCompleteFunc g_leControllerCommandCompleteMap[] = {
     NULL,                                                                    // 0x0000
     HciEventOnLeSetEventMaskComplete,                                        // 0x0001
@@ -2234,7 +2252,7 @@ static HciLeCmdCompleteFunc g_leControllerCommandCompleteMap[] = {
     HciEventOnLeSetAdvertisingEnableComplete,                                // 0x000A
     HciEventOnLeSetScanParametersComplete,                                   // 0x000B
     HciEventOnLeSetScanEnableComplete,                                       // 0x000C
-    NULL,                                                                    // 0x000D
+    HciEventOnLeCreateConnectionComplete,                                    // 0x000D
     HciEventOnLeCreateConnectionCancelComplete,                              // 0x000E
     HciEventOnLeReadWhiteListSizeComplete,                                   // 0x000F
     HciEventOnLeClearWhiteListComplete,                                      // 0x0010
@@ -2419,4 +2437,10 @@ void HciEventOnLeCommandComplete(uint16_t opCode, const void *param, uint8_t len
     if (func != NULL) {
         func(param, length);
     }
+}
+
+bool HciEventOnLeHasCompleteHandler(uint16_t opCode)
+{
+    uint16_t ocf = GET_OCF(opCode);
+    return (ocf <= LECONTROLLER_OCF_MAX) && (g_leControllerCommandCompleteMap[ocf] != NULL);
 }

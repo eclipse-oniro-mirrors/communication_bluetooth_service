@@ -158,6 +158,10 @@ void BtmInitThread()
     g_processingThread = ThreadCreate("Stack");
     g_processingQueueList = ListCreate(FreeProcessingQueue);
     g_processingQueueLock = MutexCreate();
+    /* The BTM queue backs every BTM async task (deferred/soft-retry create,
+     * auto-conn restart, identity fallback); without this registration those
+     * posts fail silently with BT_BAD_STATUS. */
+    (void)BTM_CreateProcessingQueue(PROCESSING_QUEUE_ID_BTM, BTM_PROCESSING_QUEUE_SIZE_DEFAULT);
 }
 
 void BtmCloseThread()

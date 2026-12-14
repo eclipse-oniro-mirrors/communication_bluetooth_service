@@ -119,30 +119,6 @@ extern "C" __attribute__((visibility("default"))) const btgatt_server_interface_
     return BtifGetGattServerInterface();
 }
 
-extern "C" __attribute__((visibility("default"))) bool btif_get_address_type(
-    const RawAddress &bda, tBLE_ADDR_TYPE *pAddrType
-)
-{
-    (void)bda;
-    HILOGW("%{public}s: stub called, output=%{public}d", __FUNCTION__, pAddrType != nullptr ? 1 : 0);
-    if (pAddrType != nullptr) {
-        *pAddrType = BLE_ADDR_ANONYMOUS;
-    }
-    return false;
-}
-
-extern "C" __attribute__((visibility("default"))) bt_status_t btif_storage_get_remote_addr_type(
-    const RawAddress *remoteBdAddr, uint8_t *pRemoteAddrType
-)
-{
-    (void)remoteBdAddr;
-    HILOGW("%{public}s: stub called, output=%{public}d", __FUNCTION__, pRemoteAddrType != nullptr ? 1 : 0);
-    if (pRemoteAddrType != nullptr) {
-        *pRemoteAddrType = {};
-    }
-    return BT_STATUS_FAIL;
-}
-
 // Keep the C ABI symbol name; the service layer resolves it by name via dlsym.
 extern "C" __attribute__((visibility("default"))) void btif_sock_cleanup(void)
 {

@@ -25,6 +25,9 @@
 #include <string.h>
 
 #include "att_eatt.h"
+#include "btm.h"
+#include "btm/btm_acl.h"
+#include "gap_le_if.h"
 #include "log.h"
 
 #include "platform/include/allocator.h"
@@ -56,6 +59,8 @@ typedef struct AttLeConnectedAsyncContext {
 
 typedef struct AttLeDisconnectedAsyncContext {
     uint16_t aclHandle;
+    uint16_t gattConnectHandle;
+    uint16_t slotGeneration;
     uint8_t status;
     uint8_t reason;
 } AttLeDisconnectedAsyncContext;
@@ -391,6 +396,19 @@ static void AttClearConnectingInfo(AttConnectingInfo *connecting)
     return;
 }
 
+/* ACL references taken by the ACL-up/reuse paths of AttLeConnectProcess (BTM_AclAddRef) must be
+ * paired with BTM_AclRelease, otherwise the ACL refcount never reaches 0 and BtmReleaseConnection
+ * never sends HCI_Disconnect. The count lives on the connection object: a release can only drain
+ * the connection being torn down, never a new connection that reused the ACL handle (UATT only;
+ * EATT bearers never take a reference here). */
+static void AttAclRefReleaseAll(AttConnectInfo *connect)
+{
+    while (connect->aclRefCount > 0) {
+        connect->aclRefCount--;
+        (void)BTM_AclRelease(connect->aclHandle);
+    }
+}
+
 /**
  * @brief att clear connected information.
  *
@@ -403,6 +421,7 @@ void AttClearConnectInfo(AttConnectInfo *connect)
 {
     LOG_INFO("%{public}s enter", __FUNCTION__);
 
+    AttAclRefReleaseAll(connect);
     connect->aclHandle = 0;
     connect->AttConnectID.bredrcid = 0;
     connect->AttConnectID.lecid = 0;
@@ -414,6 +433,7 @@ void AttClearConnectInfo(AttConnectInfo *connect)
     connect->sendMtu = 0;
     connect->receiveMtu = 0;
     connect->serverSendFlag = false;
+    connect->pendingIndicationHandle = 0;
     (void)memset_s(&connect->addr, sizeof(connect->addr), 0, sizeof(BtAddr));
 
     if (connect->alarm != NULL) {
@@ -861,6 +881,7 @@ static void AttCopyToConnectInfo(const AttConnectingInfo *connecting, AttConnect
     (*connect)->aclHandle = connecting->aclHandle;
     (*connect)->AttConnectID.bredrcid = connecting->cid;
     (*connect)->retGattConnectHandle = index + 1;
+    (*connect)->slotGeneration++;
     (*connect)->transportType = BT_TRANSPORT_BR_EDR;
     (*connect)->initPassConnFlag = connecting->initPassConnFlag;
     (*connect)->addr.type = connecting->addr.type;
@@ -894,6 +915,7 @@ static void AttConnectInfoAddLe(
     (*connect)->aclHandle = aclHandle;
     (*connect)->AttConnectID.lecid = LE_CID;
     (*connect)->retGattConnectHandle = index + 1;
+    (*connect)->slotGeneration++;
     (*connect)->transportType = BT_TRANSPORT_LE;
     (*connect)->addr.type = addr->type;
     (*connect)->mtu = DEFAULTLEATTMTU;
@@ -931,7 +953,12 @@ static void L2cifLeConnectCallBackAsync(const void *context)
         LOG_WARN("%{public}s:L2CIF_ConnectReq error", __FUNCTION__);
         (void)memcpy_s(&data.addr, sizeof(BtAddr), connectCallContextPtr->addr, sizeof(BtAddr));
         data.status = LE_CONNECT_FAIL;
-        attConnectCallback->attConnect.attLEConnectCompleted(0, &data, attConnectCallback->context);
+        data.role = 0;
+        if ((attConnectCallback != NULL) && (attConnectCallback->attConnect.attLEConnectCompleted != NULL)) {
+            attConnectCallback->attConnect.attLEConnectCompleted(0, &data, attConnectCallback->context);
+        }
+        /* A failed establish must still be broadcast to every subscriber (Core 6.0 Vol 3 Part F 3.3.3). */
+        AttDispatchLeConnectCompleted(0, &data);
         AttClearConnectingInfo(connecting);
     }
 
@@ -1004,11 +1031,58 @@ static int AttLeConnectProcess(const BtAddr *addr, L2capLeConnectionParameter va
 {
     LOG_INFO("%{public}s enter", __FUNCTION__);
 
-    int ret;
+    /* Reuse the ACL when it is already up (e.g. created by pairing): a second
+     * LE_Create_Connection for an existing ACL is rejected, and a second
+     * AttConnectInfo for the same ACL breaks RX dispatch (first match wins). */
+    uint16_t aclHandle = 0;
+    if (addr != NULL && BtmGetLeAclHandleByAddress(addr, &aclHandle) == BT_SUCCESS && aclHandle != 0) {
+        AttConnectInfo *existing = AttGetConnectInfoByAclHandleAndLeCid(aclHandle, LE_CID);
+        if (existing != NULL && existing->retGattConnectHandle != 0) {
+            LOG_INFO("%{public}s: reuse existing ATT handle=%{public}hu on ACL=0x%{public}04X",
+                __FUNCTION__, existing->retGattConnectHandle, aclHandle);
+            AttLeConnectCallback data;
+            if (memset_s(&data, sizeof(data), 0, sizeof(data)) != EOK ||
+                memcpy_s(data.addr.addr, ADDRESSLEN, addr->addr, ADDRESSLEN) != EOK) {
+                LOG_ERROR("%{public}s: build LE connect notify data failed", __FUNCTION__);
+                /* Same cleanup obligation as the dispatch tail: the caller's
+                 * connecting info must not dangle on the reuse path. */
+                if (connecting != NULL) {
+                    AttClearConnectingInfo((AttConnectingInfo *)connecting);
+                }
+                return BT_BAD_STATUS;
+            }
+            data.status = LE_CONNECT_SUCCESS;
+            data.role = LEROLEMASTER;
+            data.addr.type = addr->type;
 
-    ret = L2CIF_LeConnect(addr, &var, L2cifLeConnectCallBack);
+            AttConnectedCallback *attConnectCallback = AttGetATTConnectCallback();
+            if ((attConnectCallback != NULL) &&
+                (attConnectCallback->attConnect.attLEConnectCompleted != NULL)) {
+                attConnectCallback->attConnect.attLEConnectCompleted(
+                    existing->retGattConnectHandle, &data, attConnectCallback->context);
+            }
+            AttDispatchLeConnectCompleted(existing->retGattConnectHandle, &data);
 
-    return ret;
+            if (connecting != NULL) {
+                AttClearConnectingInfo((AttConnectingInfo *)connecting);
+            }
+            /* The reference is taken on the reused connection object itself;
+             * its release is bound to that object, never to the bare handle. */
+            if (BTM_AclAddRef(aclHandle) == BT_SUCCESS) {
+                existing->aclRefCount++;
+            }
+            return BT_SUCCESS;
+        }
+
+        LOG_INFO("%{public}s: ACL up, create ATT on handle=0x%{public}04X", __FUNCTION__, aclHandle);
+        /* The reference is taken in AttLeConnectedAsync once the ATT context
+         * exists, so the count is bound to the connection object from birth;
+         * there is deliberately no handle-keyed pre-context tracking window. */
+        AttLeConnected(addr, aclHandle, LEROLEMASTER, BT_SUCCESS);
+        return BT_SUCCESS;
+    }
+
+    return L2CIF_LeConnect(addr, &var, L2cifLeConnectCallBack);
 }
 
 /**
@@ -1182,6 +1256,12 @@ static void AttConnectRequestAsync(const void *context)
                 connecting->initPassConnFlag = INITIATIVECONNECT;
                 break;
             }
+        }
+        // Table full: stop connecting at one-past-the-end; NULL signals "no slot" to the
+        // reuse branch below, which would otherwise clear an out-of-bounds entry.
+        if (index == MAXCONNECT) {
+            LOG_ERROR("%{public}s: connecting table full, no free slot", __FUNCTION__);
+            connecting = NULL;
         }
         AttLeConnectProcess(attConnectReqAsyncPtr->btAddress, l2capObj, connecting);
     }
@@ -1738,26 +1818,59 @@ NO_SANITIZE("cfi") static void AttLeConnectedAsync(const void *context)
         initPassConnFlag = PASSIVECONNECT;
     }
 
-    if ((attConnectCallback == NULL) || (attConnectCallback->attConnect.attLEConnectCompleted == NULL)) {
-        LOG_WARN("%{public}s attConnectCallback or attLEConnectCompleted is NULL", __FUNCTION__);
-        goto ATTLECONNECTED_END;
-    }
-
     leConnectCallbackParaObj.addr.type = attLeConnectedAsyncPtr->addr->type;
     leConnectCallbackParaObj.role = attLeConnectedAsyncPtr->role;
     (void)memcpy_s(leConnectCallbackParaObj.addr.addr, ADDRESSLEN, attLeConnectedAsyncPtr->addr->addr, ADDRESSLEN);
 
     if (attLeConnectedAsyncPtr->status == BT_SUCCESS) {
         leConnectCallbackParaObj.status = LE_CONNECT_SUCCESS;
-        AttConnectInfoAddLe(
-            attLeConnectedAsyncPtr->addr, attLeConnectedAsyncPtr->aclHandle, &connect, initPassConnFlag);
+        /* One ATT context per ACL: a duplicate slot makes RX dispatch hit the
+         * stale first slot while GATT owns the second (discovery then hangs). */
+        connect = AttGetConnectInfoByAclHandleAndLeCid(attLeConnectedAsyncPtr->aclHandle, LE_CID);
+        if ((connect != NULL) && (connect->retGattConnectHandle != 0)) {
+            /* The context already dispatched LE_CONNECT_SUCCESS when it was created, and every
+             * context creation dispatches once. A second delivery here (direct ACL-up call plus
+             * fixed channel callback) must not repeat it, or the GATT open/connection callback
+             * reaches the upper layer twice for the same handle. */
+            LOG_INFO("%{public}s: ACL 0x%{public}04X already has ATT handle=%{public}hu, "
+                "connect-complete already dispatched",
+                __FUNCTION__, attLeConnectedAsyncPtr->aclHandle, connect->retGattConnectHandle);
+            goto ATTLECONNECTED_END;
+        } else {
+            AttConnectInfoAddLe(
+                attLeConnectedAsyncPtr->addr, attLeConnectedAsyncPtr->aclHandle, &connect, initPassConnFlag);
+        }
         if (connect != NULL) {
-            attConnectCallback->attConnect.attLEConnectCompleted(
-                connect->retGattConnectHandle, &leConnectCallbackParaObj, attConnectCallback->context);
+            /* Take the ACL reference on the fresh context: the count is bound
+             * to the connection object, and only this success branch exists to
+             * release it later (disconnect clears the slot). */
+            if (BTM_AclAddRef(attLeConnectedAsyncPtr->aclHandle) == BT_SUCCESS) {
+                connect->aclRefCount++;
+            }
+            if ((attConnectCallback != NULL) && (attConnectCallback->attConnect.attLEConnectCompleted != NULL)) {
+                attConnectCallback->attConnect.attLEConnectCompleted(
+                    connect->retGattConnectHandle, &leConnectCallbackParaObj, attConnectCallback->context);
+            }
+            AttDispatchLeConnectCompleted(connect->retGattConnectHandle, &leConnectCallbackParaObj);
+        } else {
+            /* Establish succeeded but the ATT context creation failed: the upper layer must still see it,
+             * No ACL reference was taken on this path (the AddRef below the
+             * context creation), so there is nothing to pair here. */
+            LOG_ERROR("%{public}s: ATT context is NULL, report failure", __FUNCTION__);
+            leConnectCallbackParaObj.status = LE_CONNECT_FAIL;
+            if ((attConnectCallback != NULL) && (attConnectCallback->attConnect.attLEConnectCompleted != NULL)) {
+                attConnectCallback->attConnect.attLEConnectCompleted(
+                    0, &leConnectCallbackParaObj, attConnectCallback->context);
+            }
+            AttDispatchLeConnectCompleted(0, &leConnectCallbackParaObj);
         }
     } else {
         leConnectCallbackParaObj.status = LE_CONNECT_FAIL;
-        attConnectCallback->attConnect.attLEConnectCompleted(0, &leConnectCallbackParaObj, attConnectCallback->context);
+        if ((attConnectCallback != NULL) && (attConnectCallback->attConnect.attLEConnectCompleted != NULL)) {
+            attConnectCallback->attConnect.attLEConnectCompleted(
+                0, &leConnectCallbackParaObj, attConnectCallback->context);
+        }
+        AttDispatchLeConnectCompleted(0, &leConnectCallbackParaObj);
     }
 
 ATTLECONNECTED_END:
@@ -1846,6 +1959,16 @@ static void AttLeDisconnectedAsync(const void *context)
     if (connect == NULL) {
         goto ATTLEDISCONNECTED_END;
     }
+    /* Generation compare beside the handle: after slot recycling both the slot
+     * and retGattConnectHandle repeat, so the handle alone cannot separate a
+     * duplicate teardown report of the previous generation from the live one. */
+    if (connect->retGattConnectHandle != attLeDisconnectedPtr->gattConnectHandle ||
+        connect->slotGeneration != attLeDisconnectedPtr->slotGeneration) {
+        LOG_WARN("%{public}s: stale disconnect event, handle reused (old=0x%04X new=0x%04X gen=%hu/%hu), skip",
+            __FUNCTION__, attLeDisconnectedPtr->gattConnectHandle, connect->retGattConnectHandle,
+            attLeDisconnectedPtr->slotGeneration, connect->slotGeneration);
+        goto ATTLEDISCONNECTED_END;
+    }
 
     if ((attConnectCallback == NULL) || (attConnectCallback->attConnect.attLEDisconnectCompleted == NULL)) {
         LOG_WARN("%{public}s attConnectCallback or attLEDisconnectCompleted is NULL", __FUNCTION__);
@@ -1853,6 +1976,7 @@ static void AttLeDisconnectedAsync(const void *context)
         attConnectCallback->attConnect.attLEDisconnectCompleted(
             connect->retGattConnectHandle, &leDisConnCallbackObj, attConnectCallback->context);
     }
+    AttDispatchLeDisconnectedCompleted(connect->retGattConnectHandle, &leDisConnCallbackObj);
 
     if (leDisConnCallbackObj.status == LE_DISCONNECT_SUCCESS) {
         listSize = ListGetSize(connect->instruct);
@@ -1860,6 +1984,10 @@ static void AttLeDisconnectedAsync(const void *context)
         for (; listSize > 0; --listSize) {
             ListRemoveLast(connect->instruct);
         }
+        /* The remaining ACL reference (ACL-up/reuse paths, UATT only) is paired
+         * inside AttClearConnectInfo below: the count is bound to this connection
+         * object, and this idempotent path already ran for a local disconnect
+         * request that released the shares beforehand. */
         AttClearConnectInfo(connect);
     }
 
@@ -1904,6 +2032,18 @@ void AttLeDisconnected(uint16_t aclHandle, uint8_t status, uint8_t reason)
     attLeDisconnectedPtr->aclHandle = aclHandle;
     attLeDisconnectedPtr->status = status;
     attLeDisconnectedPtr->reason = reason;
+    /* Snapshot the connection that owns the handle now: if the ACL is torn down
+     * and the handle is reused before this task runs, the re-lookup below must
+     * not fire disconnect processing (nor blanket-release refs) for the new one.
+     * The generation comes along because a recycled slot repeats the handle.
+     * Thread contract: this read and the AttAsyncProcess enqueue below both run
+     * on the ATT processing queue, so no lock is needed between them today; the
+     * generation snapshot exists for stale events across queue boundaries. If a
+     * future caller enqueues from off the queue, this read must move under the
+     * connect-list lock. */
+    AttConnectInfo *snapshot = AttGetConnectInfoByAclHandleAndLeCid(aclHandle, LE_CID);
+    attLeDisconnectedPtr->gattConnectHandle = (snapshot != NULL) ? snapshot->retGattConnectHandle : 0;
+    attLeDisconnectedPtr->slotGeneration = (snapshot != NULL) ? snapshot->slotGeneration : 0;
 
     AttAsyncProcess(AttLeDisconnectedAsync, AttLeDisconnectedAsyncDestroy, attLeDisconnectedPtr);
 
@@ -2763,6 +2903,12 @@ void InitiativeDisconnect(uint16_t connectHandle)
     if (transportType == BT_TRANSPORT_BR_EDR) {
         L2CIF_DisconnectionReq(connect->AttConnectID.bredrcid, L2cifBREDRDisconnectReqCallBack);
     } else if (transportType == BT_TRANSPORT_LE) {
+        /* Release this connection's ACL references first: the L2CAP release
+         * below must be the last one, or the ACL refcount never reaches 0.
+         * Object-bound count: only the connection being disconnected drains. */
+        if (connect->AttConnectID.lecid == LE_CID) {
+            AttAclRefReleaseAll(connect);
+        }
         L2CIF_LeDisconnect(connect->aclHandle, LeDisconnectReqCallback);
     }
 

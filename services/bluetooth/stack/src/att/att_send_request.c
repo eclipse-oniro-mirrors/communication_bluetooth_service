@@ -108,8 +108,10 @@ void AttGapSignatureGenerationResultAsync(const void *context)
     // dereferencing a raw slot pointer (same pattern as the receive path, att_receive.c).
     connect = AttGetConnectInfoByConnectHandleAndLeCid(
         sigedWriteCommandGenerContextPtr->connectHandle, sigedWriteCommandGenerContextPtr->lecid);
-    if (connect == NULL) {
-        LOG_INFO("%{public}s connect == NULL, drop the stale signed write result", __FUNCTION__);
+    /* Generation compare beside the handle/cid: after slot recycling both repeat, so the
+     * identity keys alone cannot separate a stale result of the previous generation. */
+    if (connect == NULL || connect->slotGeneration != sigedWriteCommandGenerContextPtr->slotGeneration) {
+        LOG_INFO("%{public}s stale signed write result (connection gone or slot reused), drop", __FUNCTION__);
         // The connection is gone: the write cannot be sent, so report only the failure (mirrors
         // AttSignedWriteCommandErrorFree) and release the packet and the buffered context.
         if (g_attClientSendDataCB.attSendDataCB != NULL) {
@@ -574,7 +576,7 @@ static void AttReadByTypeRequestAsyncDestroy(const void *context)
  * @param4 uuid Indicates the pointer to const 2 or 16 octet UUID.
  * @return Returns <b>0</b> if the operation is successful; returns <b>!0</b> if the operation fails.
  */
-void ATT_ReadByTypeRequest(uint16_t connectHandle, uint16_t startHandle, uint16_t endHandle, const BtUuid *uuid)
+int ATT_TryReadByTypeRequest(uint16_t connectHandle, uint16_t startHandle, uint16_t endHandle, const BtUuid *uuid)
 {
     LOG_INFO("%{public}s enter,connectHandle = %hu,startHandle=%{public}d,endHandle=%{public}d",
         __FUNCTION__,
@@ -585,7 +587,7 @@ void ATT_ReadByTypeRequest(uint16_t connectHandle, uint16_t startHandle, uint16_
     BtUuid *attReadUuidPtr = MEM_MALLOC.alloc(sizeof(BtUuid));
     if (attReadUuidPtr == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        return BT_BAD_STATUS;
     }
     if (uuid->type == BT_UUID_16) {
         attReadUuidPtr->type = BT_UUID_16;
@@ -598,7 +600,8 @@ void ATT_ReadByTypeRequest(uint16_t connectHandle, uint16_t startHandle, uint16_
     ReadByTypeRequestAsync *attReadByTypeReqAsyncPtr = MEM_MALLOC.alloc(sizeof(ReadByTypeRequestAsync));
     if (attReadByTypeReqAsyncPtr == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        MEM_MALLOC.free(attReadUuidPtr);
+        return BT_BAD_STATUS;
     }
     attReadByTypeReqAsyncPtr->connectHandle = connectHandle;
     attReadByTypeReqAsyncPtr->attReadByTypeReqContext.handleRange.startHandle = startHandle;
@@ -606,8 +609,12 @@ void ATT_ReadByTypeRequest(uint16_t connectHandle, uint16_t startHandle, uint16_
     attReadByTypeReqAsyncPtr->attReadByTypeReqContext.uuid = attReadUuidPtr;
 
     AttAsyncProcess(AttReadByTypeRequestAsync, AttReadByTypeRequestAsyncDestroy, attReadByTypeReqAsyncPtr);
+    return BT_SUCCESS;
+}
 
-    return;
+void ATT_ReadByTypeRequest(uint16_t connectHandle, uint16_t startHandle, uint16_t endHandle, const BtUuid *uuid)
+{
+    (void)ATT_TryReadByTypeRequest(connectHandle, startHandle, endHandle, uuid);
 }
 
 /**
@@ -672,21 +679,25 @@ static void AttReadRequestAsyncDestroy(const void *context)
  * @param2 attHandle Indicates the handle of the attribute to be read.
  * @return Returns <b>0</b> if the operation is successful; returns <b>!0</b> if the operation fails.
  */
-void ATT_ReadRequest(uint16_t connectHandle, uint16_t attHandle)
+int ATT_TryReadRequest(uint16_t connectHandle, uint16_t attHandle)
 {
     LOG_INFO("%{public}s enter,connectHandle = %hu,attHandle=%{public}d", __FUNCTION__, connectHandle, attHandle);
 
     ReadRequestAsync *readReqAsyncPtr = MEM_MALLOC.alloc(sizeof(ReadRequestAsync));
     if (readReqAsyncPtr == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        return BT_BAD_STATUS;
     }
     readReqAsyncPtr->connectHandle = connectHandle;
     readReqAsyncPtr->attHandle = attHandle;
 
     AttAsyncProcess(AttReadRequestAsync, AttReadRequestAsyncDestroy, readReqAsyncPtr);
+    return BT_SUCCESS;
+}
 
-    return;
+void ATT_ReadRequest(uint16_t connectHandle, uint16_t attHandle)
+{
+    (void)ATT_TryReadRequest(connectHandle, attHandle);
 }
 
 /**
@@ -756,7 +767,7 @@ static void AttReadBlobRequestAsyncDestroy(const void *context)
  * @param3 offset Indicates the offset of the first octet to be read.
  * @return Returns <b>0</b> if the operation is successful; returns <b>!0</b> if the operation fails.
  */
-void ATT_ReadBlobRequest(uint16_t connectHandle, uint16_t attHandle, uint16_t offset)
+int ATT_TryReadBlobRequest(uint16_t connectHandle, uint16_t attHandle, uint16_t offset)
 {
     LOG_INFO("%{public}s enter,connectHandle = %hu,attHandle = %{public}d,offset=%{public}d",
         __FUNCTION__, connectHandle, attHandle, offset);
@@ -764,15 +775,19 @@ void ATT_ReadBlobRequest(uint16_t connectHandle, uint16_t attHandle, uint16_t of
     ReadBlobRequestAsync *readBlobReqAsyncPtr = MEM_MALLOC.alloc(sizeof(ReadBlobRequestAsync));
     if (readBlobReqAsyncPtr == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        return BT_BAD_STATUS;
     }
     readBlobReqAsyncPtr->connectHandle = connectHandle;
     readBlobReqAsyncPtr->attReadBlobContext.attHandle = attHandle;
     readBlobReqAsyncPtr->attReadBlobContext.offset = offset;
 
     AttAsyncProcess(AttReadBlobRequestAsync, AttReadBlobRequestAsyncDestroy, readBlobReqAsyncPtr);
+    return BT_SUCCESS;
+}
 
-    return;
+void ATT_ReadBlobRequest(uint16_t connectHandle, uint16_t attHandle, uint16_t offset)
+{
+    (void)ATT_TryReadBlobRequest(connectHandle, attHandle, offset);
 }
 
 /**
@@ -1097,18 +1112,19 @@ static void AttWriteRequestAsyncDestroy(const void *context)
  * @param3 attValue Indicates the pointer to the value to be written to the attribute.
  * @return Returns <b>0</b> if the operation is successful; returns <b>!0</b> if the operation fails.
  */
-void ATT_WriteRequest(uint16_t connectHandle, uint16_t attHandle, const Buffer *attValue)
+int ATT_TryWriteRequest(uint16_t connectHandle, uint16_t attHandle, const Buffer *attValue)
 {
     LOG_INFO("%{public}s enter, connectHandle = %hu, attHandle=%{public}d", __FUNCTION__, connectHandle, attHandle);
 
-    Buffer *bufferPtr = NULL;
-    WriteAsync *writeRequestAsyncPtr = NULL;
-
-    bufferPtr = BufferRefMalloc(attValue);
-    writeRequestAsyncPtr = MEM_MALLOC.alloc(sizeof(WriteAsync));
+    Buffer *bufferPtr = BufferRefMalloc(attValue);
+    if (bufferPtr == NULL) {
+        return BT_BAD_STATUS;
+    }
+    WriteAsync *writeRequestAsyncPtr = MEM_MALLOC.alloc(sizeof(WriteAsync));
     if (writeRequestAsyncPtr == NULL) {
         LOG_ERROR("point to NULL");
-        return;
+        BufferFree(bufferPtr);
+        return BT_BAD_STATUS;
     }
     writeRequestAsyncPtr->connectHandle = connectHandle;
     writeRequestAsyncPtr->cid = 0;
@@ -1116,8 +1132,12 @@ void ATT_WriteRequest(uint16_t connectHandle, uint16_t attHandle, const Buffer *
     writeRequestAsyncPtr->attValue = bufferPtr;
 
     AttAsyncProcess(AttWriteRequestAsync, AttWriteRequestAsyncDestroy, writeRequestAsyncPtr);
+    return BT_SUCCESS;
+}
 
-    return;
+void ATT_WriteRequest(uint16_t connectHandle, uint16_t attHandle, const Buffer *attValue)
+{
+    (void)ATT_TryWriteRequest(connectHandle, attHandle, attValue);
 }
 
 /**
@@ -1787,6 +1807,7 @@ static void AttSingedWriteCommandContextAssign(SigedWriteCommandGenerationContex
     // AttConnectID is a union: for LE the CID discriminates the bearer, BR/EDR has none.
     sigedWriteCommandGenerContextPtr->lecid =
         (connect->transportType == BT_TRANSPORT_LE) ? connect->AttConnectID.lecid : 0;
+    sigedWriteCommandGenerContextPtr->slotGeneration = connect->slotGeneration;
     (void)memcpy_s(
         &sigedWriteCommandGenerContextPtr->addr, sizeof(BtAddr), &connect->addr, sizeof(BtAddr));
     sigedWriteCommandGenerContextPtr->data = data;

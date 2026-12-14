@@ -33,6 +33,34 @@
 #include "hci_evt_status_params_cmd_complete.h"
 #include "hci_vendor_if.h"
 
+#include "log.h"
+
+// Whether any module owns a Command_Complete handler for opCode. Commands whose spec defines
+// no Command_Complete form (e.g. LE Create Connection, Vol 4 Part E 7.8.12) have no handler;
+// a Complete arriving for them is a controller event-form violation, see hci_cmd.c.
+bool HciEvtHasCommandCompleteHandler(uint16_t opCode)
+{
+    switch (GET_OGF(opCode)) {
+        case HCI_COMMAND_OGF_LINK_CONTROL:
+            return HciEventOnLinkControlHasCompleteHandler(opCode);
+        case HCI_COMMAND_OGF_LINK_POLICY:
+            return HciEventOnLinkPolicyHasCompleteHandler(opCode);
+        case HCI_COMMAND_OGF_CONTTOLLER_AND_BASEBAND:
+            return HciEventOnControllerBasebandHasCompleteHandler(opCode);
+        case HCI_COMMAND_OGF_INFORMATIONAL_PARAMETERS:
+            return HciEventOnInformationalParametersHasCompleteHandler(opCode);
+        case HCI_COMMAND_OGF_STATUS_PARAMETERS:
+            return HciEventOnStatusParametersHasCompleteHandler(opCode);
+        case HCI_COMMAND_OGF_LE_CONTROLLER:
+            return HciEventOnLeHasCompleteHandler(opCode);
+        case HCI_COMMAND_OGF_VENDOR_SPECIFIC:
+            // Vendor Completes go through the single unified vendor entry.
+            return true;
+        default:
+            return false;
+    }
+}
+
 void HciEventOnCommandCompleteEvent(Packet *packet)
 {
     Buffer *payloadBuffer = PacketContinuousPayload(packet);
@@ -49,9 +77,22 @@ void HciEventOnCommandCompleteEvent(Packet *packet)
         return;
     }
     uint8_t returnParametersLength = BufferGetSize(payloadBuffer) - sizeof(HciCommandCompleteEventParam);
-    // false when the Complete is the late answer of a timed-out command (it must not complete a
-    // newer command with the same opcode), matches no pending command, or has an empty body
-    if (!HciCmdOnCommandComplete(param->commandOpcode, returnParametersLength)) {
+    // The first return parameter byte is the command status (Vol 4 Part E 7.7.14); absent only
+    // on an empty body, which the tracking layer reports as a malformed Complete.
+    uint8_t completeStatus =
+        (returnParametersLength > 0) ? *((uint8_t *)param + sizeof(HciCommandCompleteEventParam)) : 0xFF;
+    HciCcHandleResult result = HciCmdOnCommandComplete(param->commandOpcode, completeStatus, returnParametersLength);
+    if (result == HCI_CC_RESULT_FORM_VIOLATION) {
+        LOG_WARN("CommandComplete form violation handled as command failure: "
+                 "opcode=0x%{public}04x status=0x%{public}02x",
+            param->commandOpcode, completeStatus);
+        return;
+    }
+    // DROPPED: late answer of a timed-out command, no pending command of this opcode, empty
+    // body, or a success-status Complete for an opcode that has no Complete handler.
+    if (result != HCI_CC_RESULT_DISPATCHED) {
+        LOG_WARN("CommandComplete dropped (late/unmatched) opcode=0x%{public}04x status=0x%{public}02x",
+            param->commandOpcode, completeStatus);
         return;
     }
 

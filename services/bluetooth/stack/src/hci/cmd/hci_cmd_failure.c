@@ -17,6 +17,7 @@
 
 #include "hci/hci.h"
 #include "hci/hci_def.h"
+#include "hci_vendor_if.h"
 
 #include "hci_cmd_failure_controller_baseband.h"
 #include "hci_cmd_failure_info_params.h"
@@ -60,9 +61,12 @@ void HciOnCmdFailed(uint16_t opCode, uint8_t status, const void *param)
             HciOnLeControllerCmdFailed(opCode, status, param);
             break;
         default:
-            // No failure table for this OGF (0x3F vendor-specific included): this log is the only
-            // trace the rejection leaves.
-            LOG_WARN("%{public}s: no failure table for opCode 0x%04x", __FUNCTION__, opCode);
+            if (GET_OGF(opCode) == HCI_COMMAND_OGF_VENDOR_SPECIFIC) {
+                HciEventOnVendorCommandFailed(opCode, status);
+            } else {
+                // No failure table for this OGF: this log is the only trace the rejection leaves.
+                LOG_WARN("%{public}s: no failure table for opCode 0x%04x", __FUNCTION__, opCode);
+            }
             break;
     }
 }

@@ -28,6 +28,7 @@
 #include "platform/include/queue.h"
 
 #include "hci/acl/hci_acl.h"
+#include "hci/evt/hci_evt_cmd_complete.h"
 #include "hci/hci.h"
 #include "hci/hci_def.h"
 #include "hci/hci_error.h"
@@ -617,12 +618,13 @@ bool HciCmdOnCommandStatus(uint16_t opCode, uint8_t status)
         return false;
     }
 
-    LOG_INFO("HCI Command_Status opcode=0x%{public}04x status=0x%{public}02x gen=%{public}u elapsedMs=%{public}u pending=%{public}d",
+    LOG_INFO("HCI Command_Status opcode=0x%{public}04x status=0x%{public}02x "
+        "gen=%{public}u elapsedMs=%{public}u pending=%{public}d",
         opCode, status, cmdGeneration, (unsigned int)elapsedMs, pendingBefore - 1);
 
     HciSetNumberOfHciCmd(1);
 
-    if (opCode == HCI_DISCONNECT && status == HCI_SUCCESS) {
+    if (opCode == HCI_DISCONNECT && status == HCI_SUCCESS && param != NULL) {
         HciDisconnectParam *discParam = (HciDisconnectParam *)param;
         HciAclOnDisconnectStatus(discParam->connectionHandle);
     }
@@ -638,20 +640,22 @@ bool HciCmdOnCommandStatus(uint16_t opCode, uint8_t status)
     return true;
 }
 
-// False when the Complete must not be dispatched to the upper layers: it was absorbed as the late
-// answer of a timed-out command of the same opcode, no pending command of that opcode is tracked,
-// or the return body is empty. An empty body is a Controller violation (Vol 4 Part E 4.5: the
-// Status shall always be returned) with no Status to dispatch, so the failure row of opCode is
-// invoked with the original parameter block instead of dispatching - the same shape the timeout
-// path and HciCmdOnCommandStatus use, and the reason the block is taken off the command before the
-// removal below frees it.
-bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength)
+// Outcome categories for the caller's log line; see hci_cmd.h. Besides the late-answer,
+// no-pending and empty-body cases, a Complete is also consumed here when the opcode has no
+// registered handler: with a failing Status it is a controller event-form violation (the command
+// has no Command_Complete form, e.g. Vol 4 Part E 7.8.12, and only Command_Status shall be
+// sent), reported through the failure row with the embedded Status; with a success Status the
+// command stays pending per spec (7.8.12: until the connection event arrives) and the Complete
+// is dropped with a warning.
+HciCcHandleResult HciCmdOnCommandComplete(uint16_t opCode, uint8_t status, uint8_t returnParametersLength)
 {
     HciCmd *cmd = NULL;
     bool malformed = (returnParametersLength == 0);
     uint64_t elapsedMs = 0;
     uint32_t cmdGeneration = 0;
     int pendingBefore = 0;
+    bool formViolation = false;
+    bool hasHandler = true;
 
     MutexLock(g_lockProcessingCmds);
     pendingBefore = HciPendingCountLocked();
@@ -660,7 +664,7 @@ bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength)
         LOG_WARN("HCI Command_Complete stale absorbed opcode=0x%{public}04x pending=%{public}d",
             opCode, pendingBefore);
         MutexUnlock(g_lockProcessingCmds);
-        return false;
+        return HCI_CC_RESULT_DROPPED;
     }
 
     ListNode *node = ListGetFirstNode(g_processingCmds);
@@ -682,9 +686,11 @@ bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength)
         elapsedMs = HciGetMonotonicMs() - cmd->sentMs;
         cmdGeneration = cmd->generation;
         AlarmCancel(cmd->alarm);
-        if (malformed) {
-            // The removal below runs HciFreeCmd, which would free the block the empty-body
-            // row needs: take it off first, exactly as the timeout path does.
+        hasHandler = HciEvtHasCommandCompleteHandler(opCode);
+        formViolation = !malformed && !hasHandler && (status != HCI_SUCCESS);
+        if (malformed || formViolation) {
+            // The removal below runs HciFreeCmd, which would free the block the failure row
+            // needs: take it off first, exactly as the timeout path does.
             param = cmd->param;
             cmd->param = NULL;
         }
@@ -700,10 +706,11 @@ bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength)
         // tracked in g_processingCmds, so a legitimate answer always has a pending match.
         LOG_WARN("HCI Command_Complete opcode: 0x%{public}04x has no pending command, dropped pending=%{public}d",
             opCode, pendingBefore);
-        return false;
+        return HCI_CC_RESULT_DROPPED;
     }
 
-    LOG_INFO("HCI Command_Complete opcode=0x%{public}04x gen=%{public}u elapsedMs=%{public}u pending=%{public}d malformed=%{public}d",
+    LOG_INFO("HCI Command_Complete opcode=0x%{public}04x gen=%{public}u "
+        "elapsedMs=%{public}u pending=%{public}d malformed=%{public}d",
         opCode, cmdGeneration, (unsigned int)elapsedMs, pendingBefore - 1, malformed ? 1 : 0);
 
     HciSetNumberOfHciCmd(1);
@@ -714,7 +721,25 @@ bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength)
         if (param != NULL) {
             MEM_MALLOC.free(param);
         }
-        return false;
+        return HCI_CC_RESULT_DROPPED;
     }
-    return true;
+    if (formViolation) {
+        // Failing Complete for a command whose spec defines no Complete form (7.8.12: the
+        // Controller sends Command_Status instead): the embedded Status is what the Status
+        // event would have carried (7.7.15), so report it through the failure row.
+        LOG_WARN("CC form violation: opcode=0x%{public}04x status=0x%{public}02x routed to failure",
+            opCode, status);
+        HciOnCmdFailed(opCode, status, param);
+        if (param != NULL) {
+            MEM_MALLOC.free(param);
+        }
+        return HCI_CC_RESULT_FORM_VIOLATION;
+    }
+    if (!hasHandler) {
+        // Success-status Complete for a no-handler opcode: per 7.8.12 the command remains
+        // pending until its terminal event; nothing to dispatch to a NULL handler row.
+        LOG_WARN("CC success but no Complete handler: opcode=0x%{public}04x, dropped", opCode);
+        return HCI_CC_RESULT_DROPPED;
+    }
+    return HCI_CC_RESULT_DISPATCHED;
 }

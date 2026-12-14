@@ -158,6 +158,21 @@ typedef struct AttConnectInfo {
     Alarm *alarm;
     Alarm *indicationAlarm;
     bool serverSendFlag;
+    /* Attribute handle of the indication awaiting the peer's 0x1E confirmation:
+     * armed together with serverSendFlag, cleared on confirmation or timeout.
+     * A bare 0x1E arriving while this is 0 has no transaction to close and
+     * must not clear the gate of an unrelated in-flight indication. */
+    uint16_t pendingIndicationHandle;
+    /* ACL references (BTM_AclAddRef) held for this connection: taken on the
+     * ACL-up/reuse paths, bound to the connection object so a reused handle's
+     * new connection can never be drained by another connection's teardown.
+     * Released one-for-one; UATT only, EATT bearers never take one here. */
+    uint16_t aclRefCount;
+    /* Slot generation: incremented at every slot allocation. The disconnect
+     * snapshot records it, so a duplicate teardown report of an earlier
+     * generation is rejected even after slot recycling repeats
+     * retGattConnectHandle. Never reset by AttClearConnectInfo. */
+    uint16_t slotGeneration;
     // EATT establishment in flight on this connection (initiator side): the caller's
     // completion callback and local config, resolved by the 0x18 connection response
     // (AttEattConnectionRsp) or by an abnormal teardown of the batch channels
@@ -356,6 +371,9 @@ typedef struct {
 typedef struct SigedWriteCommandGenerationContext {
     uint16_t connectHandle;
     uint16_t lecid;
+    /* Slot generation captured at arm time: the slot may be cleared and reused (same
+     * handle/cid, generation bumped) while the signature is generated off-queue. */
+    uint16_t slotGeneration;
     Packet *packet;
     uint8_t *data;
     uint16_t bufferSize;
@@ -721,7 +739,28 @@ void AttRecvLeData(uint16_t aclHandle, const Packet *packet);
 
 AttConnectedCallback *AttGetATTConnectCallback();
 
+void AttDispatchLeConnectCompleted(uint16_t connectHandle, AttLeConnectCallback *data);
+/* Subscriber-table mutex lifecycle: create from the ATT module startup,
+ * delete at cleanup; the table tolerates a NULL mutex (unlocked) before init. */
+void AttLeSubscriberLockInit(void);
+void AttLeSubscriberLockDeinit(void);
+
+void AttDispatchLeDisconnectedCompleted(uint16_t connectHandle, AttLeDisconnectCallback *data);
+
 int AttResponseSendData(const AttConnectInfo *connect, const Packet *packet);
+
+#ifdef BT_STACK_TEST
+/* Test hook: invoked on the server-response send choke point with the final
+ * packet, before it is handed to L2CAP. */
+typedef void (*AttResponsePacketHook)(uint16_t gattConnectHandle, uint16_t lecid, const Packet *packet);
+void AttSetResponsePacketHookForTest(AttResponsePacketHook hook);
+/* Test-only (BT_STACK_TEST island): birth an LE context directly into a free slot
+ * on the calling thread. The same-handle reuse sequence needs the slot recycled
+ * while a disconnect async snapshotted for the previous generation is still
+ * queued; no single-queue public API can interleave that, so the test recreates
+ * the cross-queue race the way the EATT clearing path does. */
+void AttConnectInfoAddLeForTest(const BtAddr *addr, uint16_t aclHandle);
+#endif
 
 /**
  * @brief received error opcode.

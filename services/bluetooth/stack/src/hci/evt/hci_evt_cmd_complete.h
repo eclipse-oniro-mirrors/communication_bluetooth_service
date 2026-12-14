@@ -16,6 +16,8 @@
 #ifndef HCI_EVT_CMD_COMPLETE_H
 #define HCI_EVT_CMD_COMPLETE_H
 
+#include <stdbool.h>
+
 #include "packet.h"
 
 #ifdef __cplusplus
@@ -23,6 +25,8 @@ extern "C" {
 #endif
 
 void HciEventOnCommandCompleteEvent(Packet *packet);
+
+bool HciEvtHasCommandCompleteHandler(uint16_t opCode);
 
 typedef void (*HciEventCommandCompleteFunc)(const void *param, uint8_t length);
 

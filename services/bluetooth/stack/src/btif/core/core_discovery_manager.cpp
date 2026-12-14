@@ -29,6 +29,7 @@
 #include "btif/common/btif_constants.h"
 #include "btif/common/btif_task_scheduler.h"
 #include "btif/core/core_callbacks.h"
+#include "btif/core/core_ble_discovery.h"
 #include "btif/core/core_device_store.h"
 #include "btif/core/core_pairing_manager.h"
 #include "btif/core/core_util.h"
@@ -585,11 +586,16 @@ void CoreDiscoveryManager::DispatchDeviceFound(std::shared_ptr<DeviceFoundEvent>
 
 void CoreDiscoveryManager::NotifyDiscoveryStarted()
 {
+    // Interim orchestration: run the BLE discovery channel for the same
+    // session. Removed once the bluetooth repo drives BLE discovery through
+    // its own entry (BR/BLE path split).
+    CoreBleDiscovery::Start();
     CoreBootstrapNotifyDiscoveryState(BT_DISCOVERY_STARTED);
 }
 
 void CoreDiscoveryManager::NotifyDiscoveryStopped()
 {
+    CoreBleDiscovery::Cancel();
     CoreBootstrapNotifyDiscoveryState(BT_DISCOVERY_STOPPED);
 }
 

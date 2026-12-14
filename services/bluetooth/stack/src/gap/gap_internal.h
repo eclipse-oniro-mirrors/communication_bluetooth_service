@@ -197,6 +197,9 @@ bool GapAddrIsIdentityAddress(const BtAddr *addr);
 bool GapFindLeConnectionDeviceByAddr(void *nodeData, void *param);
 bool GapFindLeConnectionDeviceByHandle(void *nodeData, void *param);
 
+int GAP_RegisterExAdvRouterCallback(const GapExAdvRouterCallback *callback, void *context);
+int GAP_DeregisterExAdvRouterCallback(void);
+
 void GapLeReadMaximumAdvertisingDataLengthComplete(const HciLeReadMaximumAdvertisingDataLengthReturnParam *param);
 void GapLeReadNumberofSupportedAdvertisingSetsComplete(
     const HciLeReadNumberofSupportedAdvertisingSetsReturnParam *param);

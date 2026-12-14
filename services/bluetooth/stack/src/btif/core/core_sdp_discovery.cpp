@@ -665,6 +665,29 @@ void CoreSdpDiscovery::ReportCachedUuids()
 {
     CoreSdpReportCachedUuids();
 }
+void CoreSdpDiscovery::CacheRemoteUuids(const RawAddress &address, const std::vector<Uuid> &uuids)
+{
+    if (uuids.empty()) {
+        return;
+    }
+    std::string key(reinterpret_cast<const char *>(address.address), RawAddress::kLength);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(::CoreSdpDiscovery::GetInstance().GetState().mutex);
+        auto &cached = ::CoreSdpDiscovery::GetInstance().GetState().uuidCache[key];
+        for (const Uuid &uuid : uuids) {
+            if (std::find(cached.begin(), cached.end(), uuid) == cached.end()) {
+                cached.push_back(uuid);
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        SaveSdpStore();
+        HILOGI("cached remote uuids addr=%{public}s count=%{public}d",
+            bluetooth::btif::GetEncryptAddrCStr(address.ToString()), static_cast<int>(uuids.size()));
+    }
+}
 void CoreSdpDiscovery::Cleanup()
 {
     CoreSdpCacheCleanup();
