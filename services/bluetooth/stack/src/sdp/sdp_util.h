@@ -57,9 +57,13 @@ extern "C" {
 /// The maximum number of parameters in an SDP protocol element.
 #define SDP_MAX_PROTOCOL_PARAMS 4
 /// Other attribute count
-#define SDP_ATTRIBUTE_COUNT 8
+/* HID (0x1124) records carry 0x0200-0x020A plus 10+ vendor attributes; a lower limit
+ * fails to parse the record and the service is dropped. */
+#define SDP_ATTRIBUTE_COUNT 32
 /// Other sequence attribute count
-#define SDP_SEQUENCE_ATTRIBUTE_COUNT 5
+/* HID records also carry several sequence attributes (HIDDescriptorList,
+ * HIDLANGIDBaseList); a lower limit fails on some devices. */
+#define SDP_SEQUENCE_ATTRIBUTE_COUNT 16
 /// The number of SdpService arrays
 #define SDP_SERVICE_ARRAY_NUMBER 60
 /// The mtu size for the L2CAP configuration.
@@ -159,7 +163,11 @@ typedef enum {
     SDP_SERVICE_SEARCH_ATTRIBUTE_RESPONSE
 } SdpPduId;
 
-typedef union {
+/* The three callbacks have different signatures and are selected by pduId, so they
+ * must NOT share storage: with a union any non-NULL value makes all three members
+ * appear non-NULL, which turns a wrong pduId into a call through a mismatched
+ * function pointer (and makes concurrent access to one request ambiguous). */
+typedef struct {
     void (*ServiceSearchCb)(const BtAddr *addr, const uint32_t *handleArray, uint16_t handleNum, void *context);
     void (*ServiceAttributeCb)(const BtAddr *addr, const SdpService *service, void *context);
     void (*ServiceSearchAttributeCb)(
@@ -184,7 +192,8 @@ bool SdpGetEnableState();
 void SdpReverseForBigEndian(const uint8_t *src, uint8_t *dst, int length);
 uint16_t SdpAddAttributeForUuid(uint8_t *buffer, uint16_t offset, const BtUuid *uuid);
 uint16_t SdpGetLengthFromType(const uint8_t *buffer, uint8_t type, uint32_t *length);
-uint16_t SdpGetUuid(uint8_t *buffer, BtUuid *uuid);
+/* remainLength bounds the read; returns the consumed bytes, or 0 when truncated. */
+uint16_t SdpGetUuid(uint8_t *buffer, uint16_t remainLength, BtUuid *uuid);
 
 #if defined __cplusplus
 }

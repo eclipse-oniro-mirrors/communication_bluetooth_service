@@ -16,63 +16,59 @@
 #include "btif/profiles/hid/hid.h"
 #include "btif/profiles/profile_interfaces.h"
 
+#include "BrHidDevice.h"
+
+using namespace OHOS::bluetooth;
+
 namespace {
 
-static bt_status_t BtifHidDeviceInit(bthd_callbacks_t* callbacks)
+bt_status_t BtifHidDeviceInit(bthd_callbacks_t* callbacks)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BrHidDevice::GetInstance().Init(callbacks);
 }
 
-static void BtifHidDeviceCleanup(void)
+void BtifHidDeviceCleanup(void)
 {
-    // Stub: the stack API for this profile is not wired up yet.
+    BrHidDevice::GetInstance().Cleanup();
 }
 
-static bt_status_t BtifHidDeviceRegisterApp(bthd_app_param_t* app_param, bthd_qos_param_t* in_qos,
+bt_status_t BtifHidDeviceRegisterApp(bthd_app_param_t* app_param, bthd_qos_param_t* in_qos,
     bthd_qos_param_t* out_qos)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BrHidDevice::GetInstance().RegisterApp(app_param, in_qos, out_qos);
 }
 
-static bt_status_t BtifHidDeviceUnregisterApp(void)
+bt_status_t BtifHidDeviceUnregisterApp(void)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BrHidDevice::GetInstance().UnregisterApp();
 }
 
-static bt_status_t BtifHidDeviceConnect(RawAddress* bd_addr)
+bt_status_t BtifHidDeviceConnect(RawAddress* bd_addr)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BrHidDevice::GetInstance().Connect(bd_addr);
 }
 
-static bt_status_t BtifHidDeviceDisconnect(void)
+bt_status_t BtifHidDeviceDisconnect(void)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BrHidDevice::GetInstance().Disconnect();
 }
 
-static bt_status_t BtifHidDeviceSendReport(bthd_report_type_t type, uint8_t id, uint16_t len, uint8_t* p_data)
+bt_status_t BtifHidDeviceSendReport(bthd_report_type_t type, uint8_t id, uint16_t len, uint8_t* p_data)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BrHidDevice::GetInstance().SendReport(type, id, len, p_data);
 }
 
-static bt_status_t BtifHidDeviceReportError(uint8_t error)
+bt_status_t BtifHidDeviceReportError(uint8_t error)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BrHidDevice::GetInstance().ReportError(error);
 }
 
-static bt_status_t BtifHidDeviceVirtualCableUnplug(void)
+bt_status_t BtifHidDeviceVirtualCableUnplug(void)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    return BrHidDevice::GetInstance().VirtualCableUnplug();
 }
 
-} // namespace
+}  // namespace
 
 const void *ProfileInterfaces::GetHidDevice()
 {

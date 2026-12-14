@@ -16,84 +16,220 @@
 #include "btif/profiles/hid/hid.h"
 #include "btif/profiles/profile_interfaces.h"
 
+#include <mutex>
+
+#include "securec.h"
+#include "btstack.h"
+#include "hid_host_profile.h"
+#include "log.h"
+
+/* BR/EDR part of the btif HID Host. The BLE/HOGP path (ConnectLe, address type
+ * resolution) is not ported, and the callback signature is (RawAddress*, state). */
+
 namespace {
 
-static bt_status_t BtifHidHostInit(bthh_callbacks_t* callbacks)
+using namespace OHOS::bluetooth;
+
+std::mutex g_lock;
+bthh_callbacks_t g_cbs = {};
+bool g_inited = false;
+
+void RawToBtAddr(const RawAddress &in, BtAddr *out)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    if (out == nullptr) {
+        return;
+    }
+    if (memcpy_s(out->addr, sizeof(out->addr), in.address, BT_ADDRESS_SIZE) != EOK) {
+        HILOGE("memcpy_s failed");
+        return;
+    }
+    out->type = BT_PUBLIC_DEVICE_ADDRESS;
 }
 
-static bt_status_t BtifHidHostConnect(RawAddress* bd_addr)
+void BtAddrToRaw(const BtAddr &in, RawAddress *out)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    if (out == nullptr) {
+        return;
+    }
+    if (memcpy_s(out->address, sizeof(out->address), in.addr, BT_ADDRESS_SIZE) != EOK) {
+        HILOGE("memcpy_s failed");
+        return;
+    }
 }
 
-static bt_status_t BtifHidHostDisconnect(RawAddress* bd_addr)
+bthh_connection_state_t ToBthhState(HidHostConnState state)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    switch (state) {
+        case HidHostConnState::CONNECTING:
+            return BTHH_CONN_STATE_CONNECTING;
+        case HidHostConnState::CONNECTED:
+            return BTHH_CONN_STATE_CONNECTED;
+        case HidHostConnState::DISCONNECTING:
+            return BTHH_CONN_STATE_DISCONNECTING;
+        case HidHostConnState::DISCONNECTED:
+        default:
+            return BTHH_CONN_STATE_DISCONNECTED;
+    }
 }
 
-static bt_status_t BtifHidHostVirtualUnplug(RawAddress* bd_addr)
+void OnProfileConnState(const BtAddr &addr, HidHostConnState state)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    bthh_connection_state_callback cb = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        cb = g_cbs.connection_state_cb;
+    }
+    if (cb == nullptr) {
+        return;
+    }
+    RawAddress raw {};
+    BtAddrToRaw(addr, &raw);
+    HILOGI("btif connection_state=%{public}d", static_cast<int>(state));
+    cb(&raw, ToBthhState(state));
 }
 
-static bt_status_t BtifHidHostSetInfo(RawAddress* bd_addr, bthh_hid_info_t hid_info)
+bt_status_t BtifHidHostInit(bthh_callbacks_t* callbacks)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    if (callbacks == nullptr) {
+        return BT_STATUS_PARM_INVALID;
+    }
+    std::lock_guard<std::mutex> lock(g_lock);
+    g_cbs = *callbacks;
+    if (g_inited) {
+        return BT_STATUS_SUCCESS;
+    }
+    int ret = HidHostProfile::GetInstance().Init(OnProfileConnState);
+    if (ret != BT_SUCCESS) {
+        g_cbs = {};
+        HILOGE("Init failed ret=%{public}d", ret);
+        return BT_STATUS_FAIL;
+    }
+    g_inited = true;
+    HILOGI("btif init ok");
+    return BT_STATUS_SUCCESS;
 }
 
-static bt_status_t BtifHidHostGetProtocol(RawAddress* bd_addr, bthh_protocol_mode_t protocolMode)
+bt_status_t BtifHidHostConnect(RawAddress* bd_addr)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    if (bd_addr == nullptr) {
+        return BT_STATUS_PARM_INVALID;
+    }
+    BtAddr addr {};
+    RawToBtAddr(*bd_addr, &addr);
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (!g_inited) {
+            return BT_STATUS_NOT_READY;
+        }
+    }
+    int ret = HidHostProfile::GetInstance().Connect(addr);
+    return (ret == BT_SUCCESS) ? BT_STATUS_SUCCESS : BT_STATUS_FAIL;
 }
 
-static bt_status_t BtifHidHostSetProtocol(RawAddress* bd_addr, bthh_protocol_mode_t protocolMode)
+bt_status_t BtifHidHostDisconnect(RawAddress* bd_addr)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    if (bd_addr == nullptr) {
+        return BT_STATUS_PARM_INVALID;
+    }
+    BtAddr addr {};
+    RawToBtAddr(*bd_addr, &addr);
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (!g_inited) {
+            return BT_STATUS_NOT_READY;
+        }
+    }
+    int ret = HidHostProfile::GetInstance().Disconnect(addr);
+    return (ret == BT_SUCCESS) ? BT_STATUS_SUCCESS : BT_STATUS_FAIL;
 }
 
-static bt_status_t BtifHidHostGetIdleTime(RawAddress* bd_addr)
+bt_status_t BtifHidHostVirtualUnplug(RawAddress* bd_addr)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    /* The profile has no VUP message, so treat it as a plain disconnect. */
+    return BtifHidHostDisconnect(bd_addr);
 }
 
-static bt_status_t BtifHidHostSetIdleTime(RawAddress* bd_addr, uint8_t idleTime)
+/* The calls below are part of bthh_interface_t but the host profile has no HIDP request
+ * path yet: nothing is sent on the control channel and no report_cb/protocol_mode_cb/
+ * idle_time_cb is fired. Returning SUCCESS would tell the caller an operation happened
+ * when nothing went over the air, so report UNSUPPORTED instead. */
+bt_status_t BtifHidHostSetInfo(RawAddress* bd_addr, bthh_hid_info_t hid_info)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    (void)bd_addr;
+    (void)hid_info;
+    /* Every attribute comes from SDP; there is no per-device info store to update. */
+    return BT_STATUS_UNSUPPORTED;
 }
 
-static bt_status_t BtifHidHostGetReport(RawAddress* bd_addr, bthh_report_type_t reportType, uint8_t reportId,
+bt_status_t BtifHidHostGetProtocol(RawAddress* bd_addr, bthh_protocol_mode_t protocolMode)
+{
+    (void)bd_addr;
+    (void)protocolMode;
+    return BT_STATUS_UNSUPPORTED;
+}
+
+bt_status_t BtifHidHostSetProtocol(RawAddress* bd_addr, bthh_protocol_mode_t protocolMode)
+{
+    (void)bd_addr;
+    (void)protocolMode;
+    return BT_STATUS_UNSUPPORTED;
+}
+
+bt_status_t BtifHidHostGetIdleTime(RawAddress* bd_addr)
+{
+    (void)bd_addr;
+    return BT_STATUS_UNSUPPORTED;
+}
+
+bt_status_t BtifHidHostSetIdleTime(RawAddress* bd_addr, uint8_t idleTime)
+{
+    (void)bd_addr;
+    (void)idleTime;
+    return BT_STATUS_UNSUPPORTED;
+}
+
+bt_status_t BtifHidHostGetReport(RawAddress* bd_addr, bthh_report_type_t reportType, uint8_t reportId,
     int bufferSize)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    (void)bd_addr;
+    (void)reportType;
+    (void)reportId;
+    (void)bufferSize;
+    return BT_STATUS_UNSUPPORTED;
 }
 
-static bt_status_t BtifHidHostSetReport(RawAddress* bd_addr, bthh_report_type_t reportType, char* report)
+bt_status_t BtifHidHostSetReport(RawAddress* bd_addr, bthh_report_type_t reportType, char* report)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    (void)bd_addr;
+    (void)reportType;
+    (void)report;
+    return BT_STATUS_UNSUPPORTED;
 }
 
-static bt_status_t BtifHidHostSendData(RawAddress* bd_addr, char* data)
+bt_status_t BtifHidHostSendData(RawAddress* bd_addr, char* data)
 {
-    // Stub: the stack API for this profile is not wired up yet.
-    return {};
+    (void)bd_addr;
+    (void)data;
+    return BT_STATUS_UNSUPPORTED;
 }
 
-static void BtifHidHostCleanup(void)
+void BtifHidHostCleanup(void)
 {
-    // Stub: the stack API for this profile is not wired up yet.
+    {
+        std::lock_guard<std::mutex> lock(g_lock);
+        if (!g_inited) {
+            g_cbs = {};
+            return;
+        }
+        /* Drop the callback table first: the profile reports DISCONNECTED while tearing down. */
+        g_cbs = {};
+        g_inited = false;
+    }
+    /* Never hold g_lock here: Cleanup() joins the profile dispatcher, and the callbacks
+     * running on that thread take g_lock, so holding it would deadlock this thread
+     * against the dispatcher and leave the join pending forever. */
+    HidHostProfile::GetInstance().Cleanup();
+    HILOGI("btif cleanup");
 }
 
 } // namespace

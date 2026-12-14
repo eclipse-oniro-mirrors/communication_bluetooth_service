@@ -16,7 +16,10 @@
 
 group("stack_unittest") {
   testonly = true
-  deps = [ "unittest/stack:unittest" ]
+  deps = [
+    "unittest/stack:unittest",
+    "unittest/hid:hid_stack_unit_test",
+  ]
 }
 
 group("vendor_unittest") {

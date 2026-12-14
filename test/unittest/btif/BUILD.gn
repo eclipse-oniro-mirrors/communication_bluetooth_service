@@ -36,6 +36,7 @@ ohos_unittest("btif_unit_test") {
   module_out_path = module_output_path
 
   sources = [
+    "btif_hid_profile_test.cpp",
     "core_ble_scan_policy_test.cpp",
     "btif_task_scheduler_test.cpp",
     "core_callback_registry_test.cpp",

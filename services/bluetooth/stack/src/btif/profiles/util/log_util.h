@@ -13,8 +13,8 @@
  * limitations under the License.
  */
 
-#ifndef HFP_UTIL_LOG_UTIL_H
-#define HFP_UTIL_LOG_UTIL_H
+#ifndef BT_PROFILES_UTIL_LOG_UTIL_H
+#define BT_PROFILES_UTIL_LOG_UTIL_H
 
 #include "btif/common/btif_util.h"
 
@@ -29,4 +29,4 @@ inline std::string GetEncryptAddr(const std::string &addr)
 } // namespace bluetooth
 } // namespace OHOS
 
-#endif // HFP_UTIL_LOG_UTIL_H
+#endif // BT_PROFILES_UTIL_LOG_UTIL_H

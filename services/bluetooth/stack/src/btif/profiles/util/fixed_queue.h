@@ -16,6 +16,7 @@
 #ifndef FIXED_QUEUE_H
 #define FIXED_QUEUE_H
 
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -31,7 +32,7 @@ public:
      * @param capacity Queue's capacity, default is 20.
      * @since 6
      */
-    explicit FixedQueue(const size_t capacity = 20);
+    explicit FixedQueue(const size_t capacity = defaultCapacity);
 
     /**
      * @brief Destroy the Fixed Queue object
@@ -74,12 +75,23 @@ public:
      */
     void Pop(T &record);
 
+    /**
+     * @brief Check whether the queue holds no record.
+     *
+     * @return true when empty, false otherwise.
+     * @since 6
+     */
+    bool Empty();
+
 private:
+    /* Default capacity of one queue. */
+    static constexpr size_t defaultCapacity = 20;
+
     std::queue<T> queue_ {};
     std::mutex mutex_ {};
     std::unique_ptr<Semaphore> enqueue_ {};
     std::unique_ptr<Semaphore> dequeue_ {};
-    size_t capacity_ {20};
+    size_t capacity_ {defaultCapacity};
 
     FixedQueue(const FixedQueue &) = delete;
 
@@ -153,6 +165,13 @@ void FixedQueue<T>::Pop(T &record)
         queue_.pop();
     }
     enqueue_->Post();
+}
+
+template<class T>
+bool FixedQueue<T>::Empty()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return queue_.empty();
 }
 }  // namespace utility
 
