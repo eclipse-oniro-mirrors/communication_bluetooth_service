@@ -231,7 +231,7 @@ bool SendConnectSignal(int fd, const SockSlot &slot, int status, int acceptFd)
 bool UseShortConnectInfo(const bluetooth::Uuid &uuid)
 {
     uint16_t classId = uuid.As16Bit();
-    return classId == 0x1105 || classId == 0x1133;
+    return classId == 0x1105 || classId == 0x1133 || classId == 0x112F;
 }
 
 bool SendRfcConnectInfo(int fd, const SockSlot &slot, int status)
@@ -814,6 +814,15 @@ bool CreateSocketPair(SockSlot &slot)
     return true;
 }
 
+static void ApplyConnectedMtu(SockSlot &slot, const RfcommConnectedInfo *info)
+{
+    if (info == nullptr) {
+        return;
+    }
+    slot.txMtu = info->sendMTU != 0 ? info->sendMTU : K_DEFAULT_RFC_MTU;
+    slot.rxMtu = info->recvMTU != 0 ? info->recvMTU : K_DEFAULT_RFC_MTU;
+}
+
 static SockSlot MakeAcceptedSlot(const SockSlot &listenSlot, const PendingIncoming &pending, uint16_t handle)
 {
     SockSlot acceptSlot {};
@@ -833,7 +842,7 @@ static SockSlot MakeAcceptedSlot(const SockSlot &listenSlot, const PendingIncomi
     return acceptSlot;
 }
 
-void AcceptServerConnection(uint16_t handle, const PendingIncoming &pendingRef)
+void AcceptServerConnection(uint16_t handle, const PendingIncoming &pendingRef, const void *eventData)
 {
     PendingIncoming pending = pendingRef;
     g_pendingIncoming.erase(handle);
@@ -849,6 +858,7 @@ void AcceptServerConnection(uint16_t handle, const PendingIncoming &pendingRef)
     LOG_INFO("%{public}s listenSlot=%{public}d scn=%{public}d handle=%{public}u", __func__,
         listenSlot.id, listenSlot.scn, handle);
     SockSlot acceptSlot = MakeAcceptedSlot(listenSlot, pending, handle);
+    ApplyConnectedMtu(acceptSlot, static_cast<const RfcommConnectedInfo *>(eventData));
     if (static_cast<int>(g_slots.size()) >= K_MAX_SLOTS) {
         LOG_ERROR("%{public}s too many slots scn=%{public}d", __func__, listenSlot.scn);
         g_handleToSlot.erase(handle);
@@ -993,7 +1003,7 @@ void RfcEventCallback(uint16_t handle, uint32_t eventId, const void *eventData, 
         auto pending = g_pendingIncoming.find(handle);
         if (pending != g_pendingIncoming.end()) {
             if (eventId == RFCOMM_CHANNEL_EV_CONNECT_SUCCESS) {
-                AcceptServerConnection(handle, pending->second);
+                AcceptServerConnection(handle, pending->second, eventData);
             } else {
                 LOG_WARN("%{public}s pending handle=%{public}u event=0x%{public}x dropped",
                     __func__, handle, eventId);
