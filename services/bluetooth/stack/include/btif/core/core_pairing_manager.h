@@ -39,6 +39,7 @@ public:
     static void NotifyBondedDevices();
     static void RememberLeAddress(const RawAddress &address, uint8_t addressType);
     static void RememberBrAddress(const RawAddress &address);
+    static uint8_t GetLeAddressType(const RawAddress &address);
     static void OnLeAclConnected(const RawAddress &address);
     static void OnLeAclDisconnected(const RawAddress &address);
     static int CreateBond(const RawAddress *bdAddr, int transport);

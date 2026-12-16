@@ -1188,6 +1188,12 @@ void CorePairingManager::RememberBrAddress(const RawAddress &address)
 {
     CorePairingRememberBrAddress(address);
 }
+
+uint8_t CorePairingManager::GetLeAddressType(const RawAddress &address)
+{
+    return ::GetLeAddressType(CoreUtil::AddressKey(address));
+}
+
 void CorePairingManager::OnLeAclConnected(const RawAddress &address)
 {
     CorePairingOnLeAclConnected(address);

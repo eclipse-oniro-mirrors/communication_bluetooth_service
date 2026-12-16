@@ -308,10 +308,16 @@ config("btstack_config") {
 }
 
 ohos_shared_library("btstack") {
-  # sanitize = {
-  #   cfi = true
-  #   blocklist = "./btstack_blocklist.txt"
-  # }
+  # The service library (libbtservice) is built with cfi_cross_dso and calls
+  # into this library through the profile interface tables. A callee built
+  # without cross-DSO CFI exports no __cfi_check, so musl's cfi_slowpath traps
+  # on the first such call and kills bluetooth_service. Keep the same CFI
+  # instrumentation here, with the historical exclusions.
+  sanitize = {
+    cfi = true
+    cfi_cross_dso = true
+    blocklist = "./btstack_blocklist.txt"
+  }
   stack_protector_ret = true
   # hal_util.cpp dlopen's this exact name (lib + base + .z.so).
   output_name = "bt_bluetooth"

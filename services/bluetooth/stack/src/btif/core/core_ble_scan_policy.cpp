@@ -23,7 +23,11 @@ namespace btif {
 CoreBleScanPolicy::CoreBleScanPolicy(uint16_t defaultInterval, uint16_t defaultWindow, uint16_t noCallerWindow)
     : defaultInterval_(defaultInterval), noCallerWindow_(noCallerWindow)
 {
-    gatt_ = { defaultInterval, defaultWindow, true, true };
+    // Controller-side duplicate filtering reports each advertiser once per scan
+    // session. If that single report is delivered before the GATT client has
+    // attached its scan filter, the peer stays invisible for the whole session.
+    // The pre-HAL service scanned with duplicate filtering disabled.
+    gatt_ = { defaultInterval, defaultWindow, false, true };
     discovery_ = { defaultInterval, defaultWindow, false, true };
 }
 

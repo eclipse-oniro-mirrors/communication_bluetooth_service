@@ -51,7 +51,11 @@ void HciSetNumberOfHciCmd(uint8_t numberOfHciCmd);
 // the Status shall always be returned) carrying no Status to dispatch, so the failure row of
 // opCode is invoked here instead with the original parameter block; the caller has no separate
 // empty-body branch. Returns true when a pending command matched and the body is non-empty.
-bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength);
+// status is the first byte of the return body (the Command Status), ignored when
+// returnParametersLength is 0. It is logged so that a Controller which answers a command it
+// cannot serve with Command_Complete instead of Command_Status (e.g. LE_Create_Connection) no
+// longer hides the failure.
+bool HciCmdOnCommandComplete(uint16_t opCode, uint8_t returnParametersLength, uint8_t status);
 bool HciCmdOnCommandStatus(uint16_t opCode, uint8_t status);
 
 HciCmd *HciAllocCmd(uint16_t opCode, const void *param, size_t paramLength);

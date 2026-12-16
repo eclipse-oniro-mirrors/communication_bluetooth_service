@@ -20,6 +20,7 @@
 #include <functional>
 #include <cstdint>
 #include <cstring>
+#include <list>
 #include <map>
 #include <mutex>
 #include <string>
@@ -28,6 +29,7 @@
 #include "btif/common/btif_task_scheduler.h"
 #include "btif/core/core_ble_scan_policy.h"
 #include "btif/core/core_pairing_manager.h"
+#include "btm.h"
 #include "btstack.h"
 #include "gap_comm.h"
 #include "gap_le_if.h"
@@ -71,6 +73,15 @@ struct AlarmDeleter {
 
 using AlarmPtr = std::unique_ptr<Alarm, AlarmDeleter>;
 
+// A scannable legacy advertisement is followed by a scan response that carries
+// the rest of the advertising data (usually the local name). Clients parse a
+// single combined payload, so the two reports are merged here.
+struct AdvDataCacheEntry {
+    uint8_t addressType;
+    RawAddress address;
+    std::vector<uint8_t> data;
+};
+
 struct CoreBleScanner::State {
     std::mutex scanMutex;
     // Keep advertising-report delivery independent from scanMutex. The scan
@@ -86,12 +97,14 @@ struct CoreBleScanner::State {
     CoreBleScanPolicy::Caller scanTrigger = CoreBleScanPolicy::Caller::NONE;
     uint8_t scanRetryCount = 0;
     bool extendedRetryTried = false;
+    bool legacyRetryTried = false;
     bool scanReconfigure = false;
     bool bleReportLogged = false;
     bool bleRoleSet = false;
     bool scanFault = false;
     BtifBleDiscoveryCallback bleDiscoveryCallback = nullptr;
     std::map<std::string, uint64_t> bleDiscoveryReportTime;
+    std::list<AdvDataCacheEntry> advDataCache;
     BleScanMode scanMode = BleScanMode::LEGACY;
     BleScanState scanState = BleScanState::IDLE;
     GapExScanCallback exScanCallback = {};
@@ -198,29 +211,103 @@ static void HandleGattScanResult(
     ReportScanResult(eventType, addressType, reportAddress, rssi, data);
 }
 
+// LE Extended Advertising Report event-type flags (Vol 4, Part E, 7.7.65,13).
+constexpr uint8_t kExtAdvEventScannable = 0x02;
+constexpr uint8_t kExtAdvEventScanResponse = 0x08;
+constexpr uint8_t kExtAdvEventLegacyPdu = 0x10;
+
+// Legacy HCI advertising report event types.
+constexpr uint8_t kLegacyAdvInd = 0x00;
+constexpr uint8_t kLegacyAdvDirectInd = 0x01;
+constexpr uint8_t kLegacyAdvScanInd = 0x02;
+constexpr uint8_t kLegacyAdvNonConnInd = 0x03;
+constexpr uint8_t kLegacyScanRsp = 0x04;
+
+// The HAL scan-result contract uses the extended event-type flags even for
+// legacy advertising (0x13 = legacy connectable scannable, 0x1B = scan
+// response to ADV_IND, and so on), and the discovery clients decode those
+// values. Map the codes of a legacy-only scan to the same encoding.
+uint8_t LegacyToHalEventType(uint8_t advType)
+{
+    switch (advType) {
+        case kLegacyAdvInd:
+            return 0x13;
+        case kLegacyAdvDirectInd:
+            return 0x15;
+        case kLegacyAdvScanInd:
+            return 0x12;
+        case kLegacyAdvNonConnInd:
+            return 0x10;
+        case kLegacyScanRsp:
+            return 0x1B;
+        default:
+            return advType;
+    }
+}
+
 static void DispatchToGattScanner(
-    uint8_t advType, const BtAddr *address, const GapAdvReportParam &report, const RawAddress &rawAddress)
+    uint16_t advType, uint8_t addressType, int8_t rssi, const std::vector<uint8_t> &data, const RawAddress &rawAddress)
 {
     const btgatt_scanner_callbacks_t *callbacks = BtifGetGattScannerCallbacks();
     if (callbacks == nullptr || callbacks->scan_result_cb == nullptr) {
         return;
     }
-    std::vector<uint8_t> data;
-    if (report.data != nullptr && report.dataLen > 0) {
-        data.assign(report.data, report.data + report.dataLen);
-    }
     // The scanner callback enters the service/GATT layer. Do not run it on the
     // GAP task: GAP commands are synchronous and will deadlock with discovery
     // start/cancel if the service callback waits for the Settings thread.
-    uint16_t eventType = advType;
-    uint8_t addressType = address->type;
-    int8_t rssi = report.rssi;
-    RawAddress reportAddress = rawAddress;
-    auto task = std::bind(HandleGattScanResult, eventType, addressType, reportAddress, rssi, data);
+    auto task = std::bind(HandleGattScanResult, advType, addressType, rawAddress, rssi, data);
     if (!bluetooth::btif::TaskScheduler::Post(
         bluetooth::btif::BtifTaskLane::CALLBACK, task)) {
         HILOGW("drop GATT scan result: callback lane unavailable");
     }
+}
+
+// Advertisements and scan responses of an active scan arrive as separate
+// reports; discovery clients parse one combined payload, so the scan response
+// is merged into the cached advertisement. The cache only holds advertisements
+// that are waiting for a response, and a busy radio fills it quickly, so keep
+// room for a full page of advertisers instead of the old service's handful.
+constexpr size_t kAdvDataCacheMax = 32;
+
+const std::vector<uint8_t> &CacheAdvData(
+    bool start, uint8_t addressType, const RawAddress &address, const std::vector<uint8_t> &data)
+{
+    auto &cache = ::CoreBleScanner::GetInstance().GetState().advDataCache;
+    auto iter = std::find_if(cache.begin(), cache.end(), [&address, addressType](const AdvDataCacheEntry &entry) {
+        return entry.addressType == addressType && entry.address == address;
+    });
+    if (iter != cache.end()) {
+        if (start) {
+            iter->data = data;
+        } else {
+            iter->data.insert(iter->data.end(), data.begin(), data.end());
+        }
+        return iter->data;
+    }
+    if (cache.size() >= kAdvDataCacheMax) {
+        cache.pop_back();
+    }
+    cache.push_front(AdvDataCacheEntry{addressType, address, data});
+    return cache.front().data;
+}
+
+void ClearCachedAdvData(uint8_t addressType, const RawAddress &address)
+{
+    auto &cache = ::CoreBleScanner::GetInstance().GetState().advDataCache;
+    cache.remove_if([&address, addressType](const AdvDataCacheEntry &entry) {
+        return entry.addressType == addressType && entry.address == address;
+    });
+}
+
+void ReportAdvertisingData(uint16_t eventType, const BtAddr &address, const RawAddress &rawAddress, int8_t rssi,
+    const std::vector<uint8_t> &data)
+{
+    std::string name;
+    if (!data.empty()) {
+        name = FindAdLocalName(data.data(), static_cast<uint8_t>(data.size()));
+    }
+    DispatchToDiscovery(rawAddress, name, rssi, static_cast<uint8_t>(data.size()));
+    DispatchToGattScanner(eventType, address.type, rssi, data, rawAddress);
 }
 
 void OnAdvertisingReport(
@@ -233,22 +320,55 @@ void OnAdvertisingReport(
     }
 
     RawAddress rawAddress = ToRawAddress(*address);
-    std::string name;
+    std::vector<uint8_t> data;
     if (report.data != nullptr && report.dataLen > 0) {
-        name = FindAdLocalName(report.data, report.dataLen);
+        data.assign(report.data, report.data + report.dataLen);
     }
-    DispatchToDiscovery(rawAddress, name, report.rssi, report.dataLen);
-    DispatchToGattScanner(advType, address, report, rawAddress);
+
+    bool scannable = (advType == kLegacyAdvInd || advType == kLegacyAdvScanInd);
+    bool scanResponse = (advType == kLegacyScanRsp);
+    if (scannable) {
+        // Remember the advertisement so the following scan response is merged
+        // into one payload, but never withhold it: the controller reports each
+        // advertisement once per scan session when duplicate filtering is on,
+        // so a lost or evicted scan response would hide the device until the
+        // scan restarts.
+        (void)CacheAdvData(true, address->type, rawAddress, data);
+    } else if (scanResponse) {
+        data = CacheAdvData(false, address->type, rawAddress, data);
+        ClearCachedAdvData(address->type, rawAddress);
+    }
+    ReportAdvertisingData(LegacyToHalEventType(advType), *address, rawAddress, report.rssi, data);
 }
 
 void OnExtendedAdvertisingReport(
     uint8_t advType, const BtAddr *address, GapExAdvReportParam report, const BtAddr *currentAddress, void *context)
 {
-    GapAdvReportParam legacyReport = {};
-    legacyReport.dataLen = report.dataLen;
-    legacyReport.data = report.data;
-    legacyReport.rssi = report.rssi;
-    OnAdvertisingReport(advType, address, legacyReport, currentAddress, context);
+    (void)currentAddress;
+    (void)context;
+    if (address == nullptr) {
+        return;
+    }
+
+    RawAddress rawAddress = ToRawAddress(*address);
+    std::vector<uint8_t> data;
+    if (report.data != nullptr && report.dataLen > 0) {
+        data.assign(report.data, report.data + report.dataLen);
+    }
+
+    if ((advType & kExtAdvEventLegacyPdu) != 0) {
+        bool scannable = (advType & kExtAdvEventScannable) != 0;
+        bool scanResponse = (advType & kExtAdvEventScanResponse) != 0;
+        if (scannable && !scanResponse) {
+            // Same as the legacy path: cache for the merge, but still report
+            // the advertisement now so a missing scan response cannot hide it.
+            (void)CacheAdvData(true, address->type, rawAddress, data);
+        } else if (scanResponse) {
+            data = CacheAdvData(false, address->type, rawAddress, data);
+            ClearCachedAdvData(address->type, rawAddress);
+        }
+    }
+    ReportAdvertisingData(advType, *address, rawAddress, report.rssi, data);
 }
 
 void AdvanceScanStateLocked();
@@ -371,10 +491,21 @@ bool NeedScanLocked()
     return ::CoreBleScanner::GetInstance().GetState().scanPolicy.NeedScan();
 }
 
+// Scan mode for a new scan session. A legacy scan never reports ADV_EXT_IND,
+// so preferring it (the framework requests legacy by default) makes peers that
+// advertise with extended PDUs invisible. Extended scan receives both legacy
+// and extended PDUs, which the pre-HAL service relied on when it picked
+// extended scanning whenever the controller supported it.
+BleScanMode SelectScanMode()
+{
+    return BTM_IsControllerSupportLeExtendedAdvertising() ? BleScanMode::EXTENDED : BleScanMode::LEGACY;
+}
+
 void ResetScanSessionLocked()
 {
-    ::CoreBleScanner::GetInstance().GetState().scanMode = BleScanMode::LEGACY;
+    ::CoreBleScanner::GetInstance().GetState().scanMode = SelectScanMode();
     ::CoreBleScanner::GetInstance().GetState().extendedRetryTried = false;
+    ::CoreBleScanner::GetInstance().GetState().legacyRetryTried = false;
     ::CoreBleScanner::GetInstance().GetState().scanRetryCount = 0;
 }
 
@@ -388,7 +519,7 @@ void GetOptimalParamLocked(uint16_t &interval, uint16_t &window, bool &filterDup
 
 void CancelScanStageTimeoutLocked();
 
-void FailScan(const char *stage, int status, bool allowExtendedFallback = false)
+void FailScan(const char *stage, int status, bool allowModeFallback = false)
 {
     CancelScanStageTimeoutLocked();
     HILOGI(
@@ -396,19 +527,31 @@ void FailScan(const char *stage, int status, bool allowExtendedFallback = false)
         static_cast<int>(::CoreBleScanner::GetInstance().GetState().scanMode),
         ::CoreBleScanner::GetInstance().GetState().scanPolicy.GetCallerMask());
 
-    if (allowExtendedFallback && ::CoreBleScanner::GetInstance().GetState().scanMode == BleScanMode::LEGACY &&
-        !::CoreBleScanner::GetInstance().GetState().extendedRetryTried && status == HCI_COMMAND_DISALLOWED) {
-        ::CoreBleScanner::GetInstance().GetState().extendedRetryTried = true;
-        ::CoreBleScanner::GetInstance().GetState().scanMode = BleScanMode::EXTENDED;
-        ::CoreBleScanner::GetInstance().GetState().scanState = BleScanState::IDLE;
-        ::CoreBleScanner::GetInstance().GetState().scanning = false;
-        ::CoreBleScanner::GetInstance().GetState().scanFault = false;
-        ::CoreBleScanner::GetInstance().GetState().scanRetryCount = 1;
-        HILOGI(
-            "BLE legacy scan 0x0c, retry with extended scan callers=0x%{public}02x",
-            ::CoreBleScanner::GetInstance().GetState().scanPolicy.GetCallerMask());
-        AdvanceScanStateLocked();
-        return;
+    if (allowModeFallback && status == HCI_COMMAND_DISALLOWED) {
+        bool retryOtherMode = false;
+        if (::CoreBleScanner::GetInstance().GetState().scanMode == BleScanMode::LEGACY &&
+            !::CoreBleScanner::GetInstance().GetState().extendedRetryTried) {
+            ::CoreBleScanner::GetInstance().GetState().extendedRetryTried = true;
+            ::CoreBleScanner::GetInstance().GetState().scanMode = BleScanMode::EXTENDED;
+            retryOtherMode = true;
+        } else if (::CoreBleScanner::GetInstance().GetState().scanMode == BleScanMode::EXTENDED &&
+            !::CoreBleScanner::GetInstance().GetState().legacyRetryTried) {
+            ::CoreBleScanner::GetInstance().GetState().legacyRetryTried = true;
+            ::CoreBleScanner::GetInstance().GetState().scanMode = BleScanMode::LEGACY;
+            retryOtherMode = true;
+        }
+        if (retryOtherMode) {
+            ::CoreBleScanner::GetInstance().GetState().scanState = BleScanState::IDLE;
+            ::CoreBleScanner::GetInstance().GetState().scanning = false;
+            ::CoreBleScanner::GetInstance().GetState().scanFault = false;
+            ::CoreBleScanner::GetInstance().GetState().scanRetryCount = 1;
+            HILOGI(
+                "BLE scan 0x0c, retry with mode=%{public}d callers=0x%{public}02x",
+                static_cast<int>(::CoreBleScanner::GetInstance().GetState().scanMode),
+                ::CoreBleScanner::GetInstance().GetState().scanPolicy.GetCallerMask());
+            AdvanceScanStateLocked();
+            return;
+        }
     }
 
     if (::CoreBleScanner::GetInstance().GetState().scanTrigger != BleScanCaller::NONE) {
@@ -507,7 +650,7 @@ bool RequestScanParam()
             "BLE extended scan param request interval=%{public}u window=%{public}u ret=%{public}d", interval, window,
             ret);
         if (ret != BT_SUCCESS) {
-            FailScan("ex-param", ret);
+            FailScan("ex-param", ret, true);
             return false;
         }
         return true;
@@ -538,7 +681,7 @@ bool RequestScanEnable()
         HILOGI("BLE extended scan enable request filterDuplicates=%{public}d ret=%{public}d",
             filterDuplicates ? 1 : 0, ret);
         if (ret != BT_SUCCESS) {
-            FailScan("ex-enable", ret);
+            FailScan("ex-enable", ret, true);
             return false;
         }
         return true;
@@ -833,6 +976,8 @@ class BtifBleScanner : public BleScannerInterface {
         uint32_t scanInterval, uint32_t scanWindow, uint8_t legacy, uint8_t scanPhy,
         std::function<void(uint8_t status)> callback) override
     {
+        // The framework's legacy flag is only a hint: like the pre-HAL service,
+        // the mode is chosen from the controller capability in SelectScanMode.
         (void)legacy;
         (void)scanPhy;
         uint16_t interval = static_cast<uint16_t>(scanInterval);
@@ -848,7 +993,7 @@ class BtifBleScanner : public BleScannerInterface {
         }
         {
             std::lock_guard<std::mutex> lock(::CoreBleScanner::GetInstance().GetState().scanMutex);
-            ::CoreBleScanner::GetInstance().GetState().scanPolicy.SetGattParam({interval, window, true, true});
+            ::CoreBleScanner::GetInstance().GetState().scanPolicy.SetGattParam({interval, window, false, true});
         }
         ScheduleScanStateUpdate();
         if (callback != nullptr) {
@@ -1006,7 +1151,8 @@ void BtifBleScanRecover()
     ::CoreBleScanner::GetInstance().GetState().scanning = false;
     ::CoreBleScanner::GetInstance().GetState().scanFault = false;
     ::CoreBleScanner::GetInstance().GetState().extendedRetryTried = false;
-    ::CoreBleScanner::GetInstance().GetState().scanMode = BleScanMode::LEGACY;
+    ::CoreBleScanner::GetInstance().GetState().legacyRetryTried = false;
+    ::CoreBleScanner::GetInstance().GetState().scanMode = SelectScanMode();
     ::CoreBleScanner::GetInstance().GetState().scanRetryCount = 0;
     ApplyCallerChangeLocked();
 }
