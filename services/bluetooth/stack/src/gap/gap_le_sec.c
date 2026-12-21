@@ -16,6 +16,8 @@
 #include "gap_le.h"
 #include "gap_internal.h"
 
+#include "smp/smp_common.h"
+
 #include <securec.h>
 
 #include "allocator.h"
@@ -43,10 +45,8 @@ typedef struct {
     void *context;
 } SignatureRequestInfo;
 
-/* Multiple components (btif pairing manager, service security agent) register
- * pair/security callbacks independently; the slots chain-dispatch every event
- * to all registered owners instead of overwriting a single owner. */
-#define GAP_LE_CALLBACK_SLOT_COUNT 2
+/* Callback slots: chain-dispatch pair/security events to all registered owners. */
+#define GAP_LE_CALLBACK_SLOT_COUNT 3
 
 typedef struct {
     GapLePairCallback callback;
@@ -634,6 +634,19 @@ static bool GapLeIsLtkAllZeros(const uint8_t *ltk)
     return true;
 }
 
+static bool GapLePairIsAllZeroLtk(const SMP_PairResult *result, uint8_t status)
+{
+    if (result == NULL || status != SMP_PAIR_STATUS_SUCCESS ||
+        result->bondedFlag != SMP_BONDED_FLAG_YES) {
+        return false;
+    }
+    bool peerLtkZero = (result->peerKeyDist & SMP_KEY_DIST_BIT_ENC_KEY) != 0 &&
+        GapLeIsLtkAllZeros(result->peerLTK);
+    bool localLtkZero = (result->localKeyDist & SMP_KEY_DIST_BIT_ENC_KEY) != 0 &&
+        GapLeIsLtkAllZeros(result->localLTK);
+    return peerLtkZero || localLtkZero;
+}
+
 void GapLePairResult(uint16_t handle, uint8_t status, const SMP_PairResult *result)
 {
     BtAddr addr = {0};
@@ -654,13 +667,9 @@ void GapLePairResult(uint16_t handle, uint8_t status, const SMP_PairResult *resu
     // A distributed all-zero LTK is a spec-invalid value that must be treated as a pairing failure.
     // This check must run before updating the link encryption status or notifying the security request
     // so that every downstream observer sees the failed status.
-    if (result != NULL && status == SMP_PAIR_STATUS_SUCCESS && result->bondedFlag == SMP_BONDED_FLAG_YES) {
-        bool peerLtkZero = (result->peerKeyDist & SMP_KEY_DIST_BIT_ENC_KEY) && GapLeIsLtkAllZeros(result->peerLTK);
-        bool localLtkZero = (result->localKeyDist & SMP_KEY_DIST_BIT_ENC_KEY) && GapLeIsLtkAllZeros(result->localLTK);
-        if (peerLtkZero || localLtkZero) {
-            LOG_ERROR("%{public}s: distributed LTK is all zeros, treat pairing as failed", __FUNCTION__);
-            status = SMP_PAIR_STATUS_FAILED;
-        }
+    if (GapLePairIsAllZeroLtk(result, status)) {
+        LOG_ERROR("%{public}s: distributed LTK is all zeros, treat pairing as failed", __FUNCTION__);
+        status = SMP_PAIR_STATUS_FAILED;
     }
 
     if (deviceInfo != NULL) {
@@ -672,6 +681,8 @@ void GapLePairResult(uint16_t handle, uint8_t status, const SMP_PairResult *resu
     }
 
     GapClearPairingStatus(&addr);
+    /* Clear SMP session before callbacks so re-entry cannot be cleared by this result. */
+    SMP_ClearPairSessionHandle(handle);
 
     if (deviceInfo != NULL || isPairing) {
         if (status == SMP_PAIR_STATUS_SUCCESS && result != NULL && result->bondedFlag == SMP_BONDED_FLAG_YES) {
@@ -845,6 +856,12 @@ void GapLeEncryptionComplete(uint16_t handle, uint8_t status)
             } else {
                 deviceInfo->encryptionStatus = GAP_LE_UNAUTHENTICATED_ENCRYPTION;
             }
+            if (deviceInfo->securityReq != NULL &&
+                deviceInfo->encryptionStatus >= deviceInfo->securityReq->secReqStatus) {
+                deviceInfo->securityReq->result = GAP_STATUS_SUCCESS;
+                GapDoLeSecurityCallback(&handle);
+            }
+            /* Keep pending until the link reaches the required level. */
         }
     }
 
@@ -1059,8 +1076,13 @@ static int GapLeRequestSecurityMaster(LeDeviceInfo *deviceInfo)
     const BtAddr *addr = &deviceInfo->addr;
 
     if (deviceInfo->encryptionStatus >= deviceInfo->securityReq->secReqStatus) {
-        deviceInfo->securityReq->callback(
-            &deviceInfo->addr, GAP_STATUS_SUCCESS, deviceInfo->encryptionStatus, deviceInfo->securityReq->context);
+        GapLeRequestSecurityResult callback = deviceInfo->securityReq->callback;
+        void *context = deviceInfo->securityReq->context;
+        MEM_MALLOC.free(deviceInfo->securityReq);
+        deviceInfo->securityReq = NULL;
+        if (callback != NULL) {
+            callback(&deviceInfo->addr, GAP_STATUS_SUCCESS, deviceInfo->encryptionStatus, context);
+        }
         return ret;
     }
 
@@ -1108,6 +1130,9 @@ int GapLeRequestSecurityProcess(LeDeviceInfo *deviceInfo)
         return ret;
     }
     if (deviceInfo->role == LE_CONNECTION_ROLE_MASTER) {
+        if (deviceInfo->securityReq == NULL) {
+            return GAP_ERR_INVAL_STATE;
+        }
         ret = GapLeRequestSecurityMaster(deviceInfo);
     } else {
         if (deviceInfo->securityReq != NULL && deviceInfo->securityReq->secReqStatus == GAP_LE_NO_ENCRYPTION) {
@@ -1147,6 +1172,11 @@ int GAP_LeRequestSecurity(
             deviceInfo->securityReq->context = context;
 
             ret = GapLeRequestSecurityProcess(deviceInfo);
+            if (ret != GAP_SUCCESS && deviceInfo->securityReq != NULL) {
+                /* Release the slot so a later request is not rejected as busy. */
+                MEM_MALLOC.free(deviceInfo->securityReq);
+                deviceInfo->securityReq = NULL;
+            }
         } else {
             ret = GAP_ERR_OUT_OF_RES;
         }
@@ -1655,10 +1685,14 @@ void GapDoSignatureCallback(void *data)
 
     if (info->type == SIGNATURE_GENERATION) {
         GAPSignatureGenerationResult callback = info->callback;
-        callback(info->result, info->signature, info->context);
+        if (callback != NULL) {
+            callback(info->result, info->signature, info->context);
+        }
     } else if (info->type == SIGNATURE_CONFIRMATION) {
         GAPSignatureConfirmationResult callback = info->callback;
-        callback(info->result, info->context);
+        if (callback != NULL) {
+            callback(info->result, info->context);
+        }
     }
 
     ListRemoveNode(GapGetLeSignatureBlock()->RequestList, data);
@@ -1669,6 +1703,7 @@ static SignatureRequestInfo *GapAllocSignatureRequestInfo(
 {
     SignatureRequestInfo *info = MEM_MALLOC.alloc(sizeof(SignatureRequestInfo));
     if (info != NULL) {
+        (void)memset_s(info, sizeof(SignatureRequestInfo), 0x00, sizeof(SignatureRequestInfo));
         info->handle = handle;
         info->callback = callback;
         info->context = context;
@@ -1851,3 +1886,133 @@ int GapRequestSigningAlgorithmInfo(const BtAddr *addr)
 
     return ret;
 }
+
+/* Detach before notifying so the callback may re-enter safely. */
+static void GapLeFailSignatureRequest(List *list, SignatureRequestInfo *info)
+{
+    if (list == NULL || info == NULL) {
+        return;
+    }
+    SignatureType type = info->type;
+    void *callback = info->callback;
+    void *context = info->context;
+    uint8_t signature[GAP_SIGNATURE_SIZE] = {0};
+    (void)memcpy_s(signature, sizeof(signature), info->signature, GAP_SIGNATURE_SIZE);
+
+    ListRemoveNode(list, info);
+
+    if (type == SIGNATURE_GENERATION) {
+        GAPSignatureGenerationResult generationCallback = (GAPSignatureGenerationResult)callback;
+        if (generationCallback != NULL) {
+            generationCallback(GAP_SIGNATURE_ERR_EXECUTION, signature, context);
+        }
+    } else if (type == SIGNATURE_CONFIRMATION) {
+        GAPSignatureConfirmationResult confirmationCallback = (GAPSignatureConfirmationResult)callback;
+        if (confirmationCallback != NULL) {
+            confirmationCallback(GAP_SIGNATURE_ERR_EXECUTION, context);
+        }
+    }
+}
+
+/* Fail pending signing requests of this handle on disconnect. */
+static void GapLeCancelSignatureRequests(uint16_t handle)
+{
+    LeSignatureBlock *signatureBlock = GapGetLeSignatureBlock();
+    List *list = (signatureBlock != NULL) ? signatureBlock->RequestList : NULL;
+    if (list == NULL) {
+        return;
+    }
+
+    ListNode *node = ListGetFirstNode(list);
+    while (node != NULL) {
+        ListNode *next = ListGetNextNode(node);
+        SignatureRequestInfo *info = ListGetNodeData(node);
+        if (info != NULL && info->handle == handle && !info->processing) {
+            GapLeFailSignatureRequest(list, info);
+        }
+        node = next;
+    }
+}
+
+/* Cleanup LE security state on disconnect; runs before deviceInfo is freed. */
+void GapLeSecurityDisconnectCleanup(LeDeviceInfo *deviceInfo)
+{
+    if (deviceInfo == NULL) {
+        return;
+    }
+
+    uint16_t handle = deviceInfo->handle;
+    BtAddr addr = deviceInfo->addr;
+    GapLeRequestSecurityResult securityCallback = NULL;
+    void *securityContext = NULL;
+
+    if (deviceInfo->securityReq != NULL) {
+        securityCallback = deviceInfo->securityReq->callback;
+        securityContext = deviceInfo->securityReq->context;
+        MEM_MALLOC.free(deviceInfo->securityReq);
+        deviceInfo->securityReq = NULL;
+    }
+    deviceInfo->encryptionStatus = GAP_LE_NO_ENCRYPTION;
+
+    LeBondBlock *leBondBlock = GapGetLeBondBlock();
+    bool pairingInFlight = leBondBlock->isPairing && GapAddrCompare(&addr, &leBondBlock->addr);
+    if (pairingInFlight) {
+        if (SMP_IsPairSessionActive(handle)) {
+            /* Keep latch while SMP still owns the pairing result. */
+            pairingInFlight = false;
+        } else {
+            GapClearPairingStatus(&addr);
+        }
+    }
+
+    if (securityCallback != NULL) {
+        securityCallback(&addr, GAP_STATUS_FAILED, deviceInfo->encryptionStatus, securityContext);
+    }
+    if (pairingInFlight) {
+        GapDoPairResultCallback(&addr, SMP_PAIR_STATUS_FAILED);
+    }
+    GapLeCancelSignatureRequests(handle);
+}
+
+#ifdef BT_STACK_TEST
+bool GapLeSignatureAddGenerationRequestForTest(uint16_t handle, uint32_t counter, bool processing,
+    GAPSignatureGenerationResult callback, void *context)
+{
+    LeSignatureBlock *signatureBlock = GapGetLeSignatureBlock();
+    if (signatureBlock == NULL || signatureBlock->RequestList == NULL) {
+        return false;
+    }
+    SignatureRequestInfo *info =
+        GapAllocSignatureRequestInfo(handle, SIGNATURE_GENERATION, counter, callback, context);
+    if (info == NULL) {
+        return false;
+    }
+    info->processing = processing;
+    ListAddLast(signatureBlock->RequestList, info);
+    return true;
+}
+
+uint32_t GapLeSignaturePendingCountForTest(void)
+{
+    LeSignatureBlock *signatureBlock = GapGetLeSignatureBlock();
+    if (signatureBlock == NULL || signatureBlock->RequestList == NULL) {
+        return 0;
+    }
+    uint32_t count = 0;
+    ListNode *node = ListGetFirstNode(signatureBlock->RequestList);
+    while (node != NULL) {
+        count++;
+        node = ListGetNextNode(node);
+    }
+    return count;
+}
+
+void GapLeSignatureClearPendingForTest(void)
+{
+    LeSignatureBlock *signatureBlock = GapGetLeSignatureBlock();
+    if (signatureBlock == NULL || signatureBlock->RequestList == NULL) {
+        return;
+    }
+    ListClear(signatureBlock->RequestList);
+}
+#endif

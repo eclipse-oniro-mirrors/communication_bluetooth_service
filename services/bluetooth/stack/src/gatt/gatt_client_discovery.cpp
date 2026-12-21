@@ -31,7 +31,6 @@ namespace bluetooth {
 
 namespace {
 constexpr uint8_t BITS_PER_BYTE = 8;
-constexpr size_t TASKS_PER_PRIMARY_SERVICE = 2;
 constexpr size_t PRIMARY_SVC_INDEX_UUID = 2;
 }
 
@@ -127,6 +126,7 @@ void GattClientDiscovery::EnqueuePrimaryServiceTasks(uint16_t connectHandle)
     if (primaryRanges.empty()) {
         return;
     }
+    size_t queuedTasks = 0;
     {
         std::lock_guard<std::mutex> lock(discoveryCtxMutex_);
         auto it = discoveryContexts_.find(connectHandle);
@@ -137,12 +137,16 @@ void GattClientDiscovery::EnqueuePrimaryServiceTasks(uint16_t connectHandle)
         for (const auto &r : primaryRanges) {
             uint16_t start, end;
             std::tie(start, end) = r;
-            ctx.tasks.push_back({DiscoveryTaskType::FIND_INCLUDED, start, end});
+            if (!ctx.skipIncludedServices) {
+                ctx.tasks.push_back({DiscoveryTaskType::FIND_INCLUDED, start, end});
+                ++queuedTasks;
+            }
             ctx.tasks.push_back({DiscoveryTaskType::DISCOVER_CHAR, start, end});
+            ++queuedTasks;
         }
     }
     HILOGD("[DISCOVER_PRIMARY] conn=%{public}04x enqueued %{public}zu primary tasks (helper)",
-        connectHandle, primaryRanges.size() * TASKS_PER_PRIMARY_SERVICE);
+        connectHandle, queuedTasks);
 }
 
 /* Compute the [startHandle..endHandle] range used for ATT_FindInformationRequest
@@ -877,6 +881,14 @@ bt_status_t GattClientDiscovery::SearchService(int connId, const ::bluetooth::Uu
         return BT_STATUS_BUSY;
     }
     ResetSearchState(ch);
+    {
+        std::lock_guard<std::mutex> lock(discoveryCtxMutex_);
+        auto it = discoveryContexts_.find(ch);
+        if (it != discoveryContexts_.end()) {
+            /* Skip included-service tasks when filtered. */
+            it->second.skipIncludedServices = (filterUuid != nullptr);
+        }
+    }
 
     if (filterUuid != nullptr) {
         /* Filtered search goes on air: the peer returns only primary services

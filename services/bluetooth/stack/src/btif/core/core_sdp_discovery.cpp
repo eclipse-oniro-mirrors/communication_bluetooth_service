@@ -665,10 +665,10 @@ void CoreSdpDiscovery::ReportCachedUuids()
 {
     CoreSdpReportCachedUuids();
 }
-void CoreSdpDiscovery::CacheRemoteUuids(const RawAddress &address, const std::vector<Uuid> &uuids)
+bool CoreSdpDiscovery::CacheRemoteUuids(const RawAddress &address, const std::vector<Uuid> &uuids)
 {
     if (uuids.empty()) {
-        return;
+        return false;
     }
     std::string key(reinterpret_cast<const char *>(address.address), RawAddress::kLength);
     bool changed = false;
@@ -687,6 +687,12 @@ void CoreSdpDiscovery::CacheRemoteUuids(const RawAddress &address, const std::ve
         HILOGI("cached remote uuids addr=%{public}s count=%{public}d",
             bluetooth::btif::GetEncryptAddrCStr(address.ToString()), static_cast<int>(uuids.size()));
     }
+    return changed;
+}
+
+void CoreSdpDiscovery::ReportRemoteUuids(const RawAddress &address, const std::vector<Uuid> &uuids)
+{
+    QueueReportUuids(address, uuids);
 }
 void CoreSdpDiscovery::Cleanup()
 {

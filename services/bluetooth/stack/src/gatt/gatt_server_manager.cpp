@@ -741,6 +741,9 @@ bt_status_t GattServerManager::SendResponse(int connId, int transId, int status,
             result = SendReadOrBlobResponse(connectHandle, req.lecid, response, true);
             break;
         case ATT_WRITE_REQUEST_ID:
+            if (req.commitCccdOnResponse) {
+                UpdateCccdValue(req.connectHandle, req.cccdHandle, req.cccdValue);
+            }
             ATT_WriteResponseCid(connectHandle, req.lecid);
             break;
         default:
@@ -1609,7 +1612,7 @@ void GattServerManager::UpdateCccdValue(uint16_t connectHandle, uint16_t handle,
  * Command takes no response (3.4.5,3) and is dropped without an error. */
 void GattServerManager::ForwardWriteToFramework(uint16_t connectHandle, uint16_t cid, uint16_t event,
     uint16_t reqOpcode, uint16_t handle, bool isDesc, bool needResponse, bool reportUnserved,
-    const std::vector<uint8_t> &value)
+    const std::vector<uint8_t> &value, bool deferCccdCommit)
 {
     const btgatt_server_callbacks_t callbacks = BtifGetGattServerCallbacksSnapshot();
     bool hasWriteCb = isDesc ? (callbacks.request_write_descriptor_cb != nullptr)
@@ -1622,7 +1625,13 @@ void GattServerManager::ForwardWriteToFramework(uint16_t connectHandle, uint16_t
         }
         return;
     }
-    uint16_t transId = AllocateTransId({connectHandle, cid, event, false});
+    PendingAttRequest pending = {connectHandle, cid, event, false};
+    if (deferCccdCommit) {
+        pending.commitCccdOnResponse = true;
+        pending.cccdHandle = handle;
+        pending.cccdValue = value;
+    }
+    uint16_t transId = AllocateTransId(pending);
     RawAddress peer = GetPeerAddr(connectHandle);
     if (isDesc) {
         callbacks.request_write_descriptor_cb(
@@ -1657,9 +1666,15 @@ void GattServerManager::HandleAttWrite(uint16_t connectHandle, uint16_t cid, uin
         return;
     }
     if (isCccd) {
-        UpdateCccdValue(connectHandle, handle, value);
-        HILOGI("GattServerAttCallback: CCCD subscribed handle=%04x", handle);
-        ATT_WriteResponseCid(connectHandle, cid);
+        if (internal) {
+            UpdateCccdValue(connectHandle, handle, value);
+            HILOGI("GattServerAttCallback: internal CCCD subscribed handle=%04x", handle);
+            ATT_WriteResponseCid(connectHandle, cid);
+            return;
+        }
+        /* Commit stack CCCD copy in SendResponse only if the framework accepts. */
+        HILOGI("GattServerAttCallback: application CCCD write forwarded handle=%04x", handle);
+        ForwardWriteToFramework(connectHandle, cid, event, WRITE_REQUEST, handle, true, true, true, value, true);
         return;
     }
     ForwardWriteToFramework(connectHandle, cid, event, WRITE_REQUEST, handle, isDesc, true, true, value);
@@ -1765,6 +1780,10 @@ uint8_t GattServerManager::CheckPrepareWrite(uint16_t connectHandle, uint16_t ha
          * Handle (0x01); Attribute Not Found is not a valid code for this PDU. */
         return ATT_INVALID_HANDLE;
     }
+    if (!attr->internal) {
+        /* Reject reliable writes to application attributes. */
+        return ATT_REQUEST_NOT_SUPPORTED;
+    }
     /* Core v6.0 Vol 3 Part F §3.4.6,1 note: value validation happens when the
      * ATT_EXECUTE_WRITE_REQ is received; only handle/permissions/queue space here. */
     if (prepareWriteQueue_[connectHandle].size() >= PREPARE_WRITE_QUEUE_MAX_LEN) {
@@ -1854,8 +1873,7 @@ uint8_t GattServerManager::ApplyPreparedWrites(uint16_t connectHandle, uint16_t 
                 attr->value.resize(entry.offset + entry.value.size());
             }
             std::copy(entry.value.begin(), entry.value.end(), attr->value.begin() + entry.offset);
-            /* A notify bit set via prepare/execute must arm Service Changed the
-             * same way the direct-write paths do (W18): refresh the subscription. */
+            /* Execute has no per-attribute result: optimistic commit. */
             if (attr->uuid == ::bluetooth::Uuid::From16Bit(0x2902)) {
                 UpdateCccdValueLocked(connectHandle, entry.handle, attr->value);
             }
@@ -2006,8 +2024,14 @@ void GattServerManager::HandleAttWriteCommand(uint16_t connectHandle, uint16_t c
         return;
     }
     if (isCccd) {
+        /* Write Command has no response: optimistic commit. */
         UpdateCccdValue(connectHandle, handle, value);
-        HILOGI("GattServerAttCallback: CCCD subscribed via WRITE COMMAND handle=%04x", handle);
+        if (internal) {
+            HILOGI("GattServerAttCallback: internal CCCD subscribed via WRITE COMMAND handle=%04x", handle);
+            return;
+        }
+        HILOGI("GattServerAttCallback: application CCCD write command forwarded handle=%04x", handle);
+        ForwardWriteToFramework(connectHandle, cid, event, WRITE_COMMAND, handle, true, false, false, value);
         return;
     }
     ForwardWriteToFramework(connectHandle, cid, event, WRITE_COMMAND, handle, isDesc, false, false, value);

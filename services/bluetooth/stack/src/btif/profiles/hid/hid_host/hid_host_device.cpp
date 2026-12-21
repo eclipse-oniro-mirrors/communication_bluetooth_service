@@ -24,6 +24,7 @@
 #include "btm.h"
 #include "buffer.h"
 #include "hid_host_profile.h"
+#include "hid_common.h"
 #include "log.h"
 #include "log_util.h"
 #include "packet.h"
@@ -33,13 +34,7 @@ namespace OHOS {
 namespace bluetooth {
 
 namespace {
-/* HID profile PSM values (Bluetooth Assigned Numbers). */
-constexpr uint16_t HID_CONTROL_PSM = 0x0011;
-constexpr uint16_t HID_INTERRUPT_PSM = 0x0013;
-
 constexpr uint16_t HID_HOST_MTU = 640;
-
-constexpr int HID_HOST_SUCCESS = 0;
 
 /* HID service class UUIDs. */
 constexpr uint16_t HID_HOST_UUID_SERVCLASS_HID = 0x1124;

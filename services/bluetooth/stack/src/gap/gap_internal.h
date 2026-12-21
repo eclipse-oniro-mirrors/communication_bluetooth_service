@@ -244,6 +244,14 @@ void GapLeGenerateSignatureResult(uint8_t status, const uint8_t *sign);
 int GapRequestSigningAlgorithmInfo(const BtAddr *addr);
 void GapClearPairingStatus(const BtAddr *addr);
 void GapDoPairResultCallback(const BtAddr *addr, uint8_t status);
+void GapLeSecurityDisconnectCleanup(LeDeviceInfo *deviceInfo);
+#ifdef BT_STACK_TEST
+/* Test-only hooks for signature disconnect/reconnect interleaving tests. */
+bool GapLeSignatureAddGenerationRequestForTest(
+    uint16_t handle, uint32_t counter, bool processing, GAPSignatureGenerationResult callback, void *context);
+uint32_t GapLeSignaturePendingCountForTest(void);
+void GapLeSignatureClearPendingForTest(void);
+#endif
 
 void GapWriteAuthenticatedPayloadTimeoutComplete(const HciWriteAuthenticatedPayloadTimeoutReturnParam *param);
 void GapOnAuthenticatedPayloadTimeoutExpiredEvent(const HciAuthenticatedPayloadTimeoutExpiredEventParam *eventParam);

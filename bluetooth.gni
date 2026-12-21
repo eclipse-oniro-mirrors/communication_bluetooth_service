@@ -30,5 +30,8 @@ declare_args() {
   bluetooth_service_hid_host_feature = true
   bluetooth_service_pan_feature = false
 
+  # HID Device transport: false = BR/EDR (default), true = BLE/HOGP. Exclusive.
+  bluetooth_hid_device_transport_ble = false
+
   bt_enable_coverage = false
 }

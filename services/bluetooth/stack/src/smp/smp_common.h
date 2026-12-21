@@ -33,6 +33,10 @@ void SMP_GenerateSignatureStep2(const SMP_StepParam *param);
 void SMP_GenerateSignatureStep3(const SMP_StepParam *param);
 bool SMP_GetSecureConnOnlyMode();
 SMP_PairMng *SMP_GetPairMng();
+#define SMP_INVALID_PAIR_SESSION_HANDLE 0xFFFFU
+void SMP_SetPairSessionHandle(uint16_t handle);
+bool SMP_IsPairSessionActive(uint16_t handle);
+void SMP_ClearPairSessionHandle(uint16_t handle);
 void SMP_NotifyCbAuthReq(uint16_t handle, uint8_t pairMethod, const uint8_t *displayValue);
 void SMP_NotifyCbPairRet(uint16_t handle, uint8_t status, const SMP_PairResult *result);
 void SMP_NotifyCbPairReq(uint16_t handle, const SMP_PairParam *param);

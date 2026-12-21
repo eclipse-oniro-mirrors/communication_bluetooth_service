@@ -48,11 +48,89 @@ constexpr uint8_t K_ADV_REPORT_IND = 0x00;
 constexpr uint8_t K_ADV_REPORT_SCAN_IND = 0x02;
 constexpr uint8_t K_ADV_REPORT_SCAN_RSP = 0x04;
 
+/* Class of Device major device class bits: 0x05 = Peripheral. */
+constexpr uint32_t K_COD_MAJOR_CLASS_MASK = 0x1F00U;
+constexpr uint32_t K_COD_MAJOR_CLASS_PERIPHERAL = 0x0500U;
+/* HID service UUID and classic HID service class UUID. */
+constexpr uint16_t K_HID_SERVICE_UUID = 0x1812;
+constexpr uint16_t K_HID_CLASSIC_SERVICE_UUID = 0x1124;
+
 std::mutex g_stateMutex;
 bool g_active = false;
 
 std::mutex g_dedupMutex;
 std::map<std::string, uint64_t> g_reportTimeMs;
+
+/* Synthesized HID CoD cached until bonding. */
+constexpr uint64_t K_PENDING_HID_COD_TTL_MS = 10 * 60 * 1000;
+/* Capacity bound for the pending table, matching the adv cache bound. */
+constexpr size_t K_PENDING_HID_COD_MAX = 32;
+struct PendingHidCod {
+    uint32_t cod = 0;
+    uint64_t timeMs = 0;
+};
+std::mutex g_pendingHidCodMutex;
+std::map<std::string, PendingHidCod> g_pendingHidCod;
+
+std::string RawAddressKey(const RawAddress &address)
+{
+    return std::string(reinterpret_cast<const char *>(address.address), RawAddress::kLength);
+}
+
+uint64_t SteadyNowMs()
+{
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void RememberPendingHidCod(const RawAddress &address, uint32_t cod)
+{
+    const uint64_t now = SteadyNowMs();
+    const std::string key = RawAddressKey(address);
+    std::lock_guard<std::mutex> lock(g_pendingHidCodMutex);
+    for (auto iter = g_pendingHidCod.begin(); iter != g_pendingHidCod.end();) {
+        if (now - iter->second.timeMs > K_PENDING_HID_COD_TTL_MS) {
+            iter = g_pendingHidCod.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+    if (g_pendingHidCod.find(key) == g_pendingHidCod.end() && g_pendingHidCod.size() >= K_PENDING_HID_COD_MAX) {
+        /* Evict the oldest entry so fresh addresses cannot grow the table without bound. */
+        auto oldest = g_pendingHidCod.begin();
+        for (auto iter = g_pendingHidCod.begin(); iter != g_pendingHidCod.end(); ++iter) {
+            if (iter->second.timeMs < oldest->second.timeMs) {
+                oldest = iter;
+            }
+        }
+        g_pendingHidCod.erase(oldest);
+    }
+    g_pendingHidCod[key] = {cod, now};
+}
+
+bool TakePendingHidCod(const RawAddress &address, uint32_t &cod)
+{
+    const uint64_t now = SteadyNowMs();
+    std::lock_guard<std::mutex> lock(g_pendingHidCodMutex);
+    auto iter = g_pendingHidCod.find(RawAddressKey(address));
+    if (iter == g_pendingHidCod.end()) {
+        return false;
+    }
+    if (now - iter->second.timeMs > K_PENDING_HID_COD_TTL_MS) {
+        /* An expired entry must not be written into the device record. */
+        g_pendingHidCod.erase(iter);
+        return false;
+    }
+    cod = iter->second.cod;
+    g_pendingHidCod.erase(iter);
+    return true;
+}
+
+void ErasePendingHidCod(const RawAddress &address)
+{
+    std::lock_guard<std::mutex> lock(g_pendingHidCodMutex);
+    g_pendingHidCod.erase(RawAddressKey(address));
+}
 
 /* Extract the complete or shortened local name from an AD payload. */
 std::string FindAdLocalName(const uint8_t *data, uint8_t length)
@@ -77,10 +155,7 @@ std::string FindAdLocalName(const uint8_t *data, uint8_t length)
     return {};
 }
 
-/* Cache the synthesized HID class and service UUIDs against the bond-store
- * record address so it lines up with the bond store and the boot replay,
- * regardless of how the peer's address has rotated since pairing. No-op
- * unless the report synthesised a HID class and the peer is bonded. */
+/* Report synthesized HID CoD and HOGP/HID UUIDs once bonded. */
 void SeedBondedHidServiceUuids(const BtAddr *address, uint32_t cod)
 {
     if (address == nullptr || cod == 0) {
@@ -91,18 +166,27 @@ void SeedBondedHidServiceUuids(const BtAddr *address, uint32_t cod)
     if (BTM_ConvertToPairedAddress(address, &converted) == BT_SUCCESS) {
         paired = converted;
     }
+    RawAddress pairedRaw = CoreUtil::ToRawAddress(paired);
     if (!BtmIsLeBondedDevice(&paired)) {
-        /* Visible-layer miss reason: when this never appears and no
-         * "cached remote" line follows, the report synthesised no HID class
-         * at all (the other possible skip gate). */
-        HILOGI("seed skip not bonded addr=%{public}s cod=0x%{public}x",
-            BtLogAnonAddr(CoreUtil::ToRawAddress(paired).ToString()).c_str(), cod);
+        /* Keep in memory until bonded; pair-complete then publishes UUIDs. */
+        RememberPendingHidCod(pairedRaw, cod);
+        HILOGI("seed defer until bonded addr=%{public}s cod=0x%{public}x",
+            BtLogAnonAddr(pairedRaw.ToString()).c_str(), cod);
         return;
     }
-    RawAddress pairedRaw = CoreUtil::ToRawAddress(paired);
+    ErasePendingHidCod(pairedRaw);
     ::CoreDeviceStore::CacheRemoteClass(pairedRaw, cod);
-    std::vector<bluetooth::Uuid> uuids = {bluetooth::Uuid::From16Bit(0x1812), bluetooth::Uuid::From16Bit(0x1124)};
-    ::CoreSdpDiscovery::CacheRemoteUuids(pairedRaw, uuids);
+    std::vector<bluetooth::Uuid> uuids = {
+        bluetooth::Uuid::From16Bit(K_HID_SERVICE_UUID), bluetooth::Uuid::From16Bit(K_HID_CLASSIC_SERVICE_UUID)};
+    bool changed = ::CoreSdpDiscovery::CacheRemoteUuids(pairedRaw, uuids);
+    if (changed) {
+        ::CoreSdpDiscovery::ReportRemoteUuids(pairedRaw, uuids);
+    }
+}
+
+bool IsHidPeripheralClass(uint32_t cod)
+{
+    return (cod & K_COD_MAJOR_CLASS_MASK) == K_COD_MAJOR_CLASS_PERIPHERAL;
 }
 
 /* Per-address report suppression inside the discovery dedup window. */
@@ -184,6 +268,28 @@ void PostDeviceFound(const BtAddr &address, const std::string &name, int8_t rssi
 }
 
 } // namespace
+
+bool CoreBleDiscovery::PublishBondedHidUuids(const RawAddress &address)
+{
+    uint32_t cod = 0;
+    bool hasCod = ::CoreDeviceStore::GetRemoteClass(address, cod);
+    if (!hasCod && TakePendingHidCod(address, cod)) {
+        hasCod = true;
+        ::CoreDeviceStore::CacheRemoteClass(address, cod);
+    }
+    if (!hasCod || !IsHidPeripheralClass(cod)) {
+        return false;
+    }
+    std::vector<bluetooth::Uuid> uuids = {
+        bluetooth::Uuid::From16Bit(K_HID_SERVICE_UUID), bluetooth::Uuid::From16Bit(K_HID_CLASSIC_SERVICE_UUID)};
+    bool changed = ::CoreSdpDiscovery::CacheRemoteUuids(address, uuids);
+    if (changed) {
+        ::CoreSdpDiscovery::ReportRemoteUuids(address, uuids);
+    }
+    HILOGI("bonded hid seed addr=%{public}s cod=0x%{public}x changed=%{public}d",
+        BtLogAnonAddr(address.ToString()).c_str(), cod, changed ? 1 : 0);
+    return true;
+}
 
 void CoreBleDiscovery::Start()
 {

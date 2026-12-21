@@ -28,6 +28,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "btif/common/btif_constants.h"
@@ -74,6 +75,9 @@ constexpr uint8_t FLAG_AUTHENTICATED = 0x04;
 struct StoreState {
     std::mutex mutex;
     std::map<std::string, bluetooth::btif::DeviceStoreRecord> records;
+    /* In-memory recency per record for store eviction order. */
+    std::map<std::string, uint64_t> recordSeqs;
+    uint64_t nextRecordSeq = 0;
     bool loaded = false;
 };
 
@@ -555,11 +559,72 @@ bool IsNameOnly(const DeviceStoreRecord &record)
         !record.hasPnp && record.uuids.empty();
 }
 
+/* Structured binding fails to compile on new fields, forcing SameRecord updates. */
+auto RecordFields(const DeviceStoreRecord &record)
+{
+    const auto &[address, paired, hasBond, keyType, linkKey, name, uuids, transport, addressType,
+        hasIdentity, irk, identityAddr, identityAddrType, hasEncParams, ediv, rand, hasCod, cod,
+        hasPnp, pnpVendor, pnpProduct, pnpVersion, bondedSeq, authenticated] = record;
+    return std::forward_as_tuple(address, paired, hasBond, keyType, linkKey, name, uuids, transport,
+        addressType, hasIdentity, irk, identityAddr, identityAddrType, hasEncParams, ediv, rand,
+        hasCod, cod, hasPnp, pnpVendor, pnpProduct, pnpVersion, bondedSeq, authenticated);
+}
+
+bool SameRecord(const DeviceStoreRecord &a, const DeviceStoreRecord &b)
+{
+    return RecordFields(a) == RecordFields(b);
+}
+
+bool IsBondedRecord(const DeviceStoreRecord &record)
+{
+    return record.hasBond || record.paired;
+}
+
+bool IsPreferredRecord(
+    const DeviceStoreRecord &a, const DeviceStoreRecord &b, const std::map<std::string, uint64_t> &newSeqs)
+{
+    bool aNameOnly = IsNameOnly(a);
+    bool bNameOnly = IsNameOnly(b);
+    if (aNameOnly != bNameOnly) {
+        return !aNameOnly;
+    }
+    bool aBonded = IsBondedRecord(a);
+    bool bBonded = IsBondedRecord(b);
+    if (aBonded != bBonded) {
+        return aBonded;
+    }
+    if (aBonded && a.bondedSeq != b.bondedSeq) {
+        return a.bondedSeq > b.bondedSeq;
+    }
+    uint64_t aSeq = newSeqs.at(AddressKey(a.address));
+    uint64_t bSeq = newSeqs.at(AddressKey(b.address));
+    if (aSeq != bSeq) {
+        return aSeq > bSeq;
+    }
+    return AddressKey(a.address) < AddressKey(b.address);
+}
+
+void AssignRecordSeqs(const std::vector<DeviceStoreRecord> &records, StoreState &store,
+    std::map<std::string, uint64_t> &newSeqs)
+{
+    for (const auto &record : records) {
+        std::string key = AddressKey(record.address);
+        auto existing = store.records.find(key);
+        auto oldSeq = store.recordSeqs.find(key);
+        bool unchanged = existing != store.records.end() && SameRecord(record, existing->second);
+        uint64_t seq = (unchanged && oldSeq != store.recordSeqs.end())
+            ? oldSeq->second
+            : ++store.nextRecordSeq;
+        newSeqs[key] = seq;
+    }
+}
+
 void ReplaceLocked(std::vector<DeviceStoreRecord> records, NameUpdatePolicy namePolicy)
 {
+    auto &store = ::CoreDeviceStore::GetInstance().GetState().store;
     for (auto &record : records) {
-        auto existing = ::CoreDeviceStore::GetInstance().GetState().store.records.find(AddressKey(record.address));
-        if (existing == ::CoreDeviceStore::GetInstance().GetState().store.records.end()) {
+        auto existing = store.records.find(AddressKey(record.address));
+        if (existing == store.records.end()) {
             continue;
         }
         if (namePolicy == NameUpdatePolicy::kPreserve || record.name.empty()) {
@@ -567,17 +632,22 @@ void ReplaceLocked(std::vector<DeviceStoreRecord> records, NameUpdatePolicy name
         }
     }
 
-    std::stable_sort(records.begin(), records.end(),
-        [](const DeviceStoreRecord &left, const DeviceStoreRecord &right) {
-            return IsNameOnly(right) && !IsNameOnly(left);
-        });
+    std::map<std::string, uint64_t> newSeqs;
+    AssignRecordSeqs(records, store, newSeqs);
+    if (records.size() > BTIF_DEVICE_MAX_RECORDS) {
+        std::stable_sort(records.begin(), records.end(),
+            [&newSeqs](const DeviceStoreRecord &a, const DeviceStoreRecord &b) {
+                return IsPreferredRecord(a, b, newSeqs);
+            });
+        records.resize(BTIF_DEVICE_MAX_RECORDS);
+    }
 
-    ::CoreDeviceStore::GetInstance().GetState().store.records.clear();
+    store.records.clear();
+    store.recordSeqs.clear();
     for (const auto &record : records) {
-        if (::CoreDeviceStore::GetInstance().GetState().store.records.size() >= BTIF_DEVICE_MAX_RECORDS) {
-            break;
-        }
-        ::CoreDeviceStore::GetInstance().GetState().store.records[AddressKey(record.address)] = record;
+        std::string key = AddressKey(record.address);
+        store.records[key] = record;
+        store.recordSeqs[key] = newSeqs[key];
     }
 }
 
@@ -597,7 +667,9 @@ void LoadLocked()
         }
         HILOGD("device store file decoded size=%{public}d", static_cast<int>(data.size()));
         for (const auto &record : records) {
-            ::CoreDeviceStore::GetInstance().GetState().store.records[AddressKey(record.address)] = record;
+            std::string key = AddressKey(record.address);
+            ::CoreDeviceStore::GetInstance().GetState().store.records[key] = record;
+            ::CoreDeviceStore::GetInstance().GetState().store.recordSeqs[key] = 0;
         }
         HILOGI("device store loaded count=%{public}d", static_cast<int>(records.size()));
         return;
@@ -647,7 +719,9 @@ static void CoreDeviceStoreRemove(const std::array<uint8_t, BTIF_DEVICE_ADDRESS_
     std::lock_guard<std::mutex> lock(::CoreDeviceStore::GetInstance().GetState().store.mutex);
     HILOGD("remove device store record, current=%{public}zu",
         ::CoreDeviceStore::GetInstance().GetState().store.records.size());
-    if (::CoreDeviceStore::GetInstance().GetState().store.records.erase(AddressKey(address)) > 0) {
+    std::string key = AddressKey(address);
+    if (::CoreDeviceStore::GetInstance().GetState().store.records.erase(key) > 0) {
+        ::CoreDeviceStore::GetInstance().GetState().store.recordSeqs.erase(key);
         (void)SaveLocked();
     }
 }

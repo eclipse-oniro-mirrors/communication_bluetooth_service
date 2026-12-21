@@ -20,10 +20,12 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "btstack.h"
 #include "dispatcher.h"
+#include "hid_host_ble.h"
 #include "hid_host_device.h"
 #include "l2cap_if.h"
 #include "packet.h"
@@ -47,6 +49,9 @@ public:
 
     int Connect(const BtAddr &addr);
     int Disconnect(const BtAddr &addr);
+    /* BLE HOGP (HID over GATT). addr.type carries the LE address type (public/random). */
+    int ConnectBle(const BtAddr &addr);
+    int DisconnectBle(const BtAddr &addr);
 
     /* Returns false when the task was dropped (dispatcher gone or queue full). */
     bool PostTask(const std::function<void()> &task);
@@ -61,6 +66,15 @@ public:
     /* Queue the removal behind the current task: the device must not be freed from
      * inside its own callback. No-op once the profile is no longer ready. */
     void RemoveDeviceAsync(const std::string &addrStr, const HidHostDevice *expected);
+
+    /* BLE sessions keyed by address bytes only; address type lives on the session. */
+    HidHostBleDevice *GetOrCreateBleDevice(const BtAddr &addr);
+    HidHostBleDevice *FindBleByAddrString(const std::string &addrStr);
+    /* Thread-safe check for callbacks arriving from non-dispatcher threads. */
+    bool HasBleSession(const std::string &addrStr);
+    HidHostBleDevice *FindBleByConnId(int connId);
+    bool IsLiveBleDevice(const HidHostBleDevice *device) const;
+    void RemoveBleDeviceIfIdle(const std::string &addrStr);
 
     bool IsReady() const
     {
@@ -106,9 +120,11 @@ private:
     /* Never re-created: callbacks read it from foreign threads. */
     utility::Dispatcher dispatcher_ { "hid_host-dispatcher" };
     std::map<std::string, std::unique_ptr<HidHostDevice>> devices_;
-    /* Report each state once; the map is guarded by this mutex. */
+    std::map<std::string, std::unique_ptr<HidHostBleDevice>> bleDevices_;
+    /* Guards bleSessionAddrs_ and lastConnState_; report each state once. */
     std::mutex connStateLock_;
     std::map<std::string, HidHostConnState> lastConnState_;
+    std::set<std::string> bleSessionAddrs_;
 
     HidHostProfile(const HidHostProfile &) = delete;
     HidHostProfile &operator=(const HidHostProfile &) = delete;

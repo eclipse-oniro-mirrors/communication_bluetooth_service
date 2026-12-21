@@ -979,6 +979,7 @@ void GapLeDisconnectionComplete(uint8_t status, uint16_t connectionHandle, uint8
         deviceInfo =
             ListForEachData(leConnectionInfoBlock->deviceList, GapFindLeConnectionDeviceByHandle, &connectionHandle);
         if (deviceInfo != NULL) {
+            GapLeSecurityDisconnectCleanup(deviceInfo);
             ListRemoveNode(leConnectionInfoBlock->deviceList, deviceInfo);
         }
     }

@@ -107,6 +107,7 @@ private:
     struct ConnDiscoveryContext {
         std::deque<DiscoveryTask> tasks;
         bool searching = false;
+        bool skipIncludedServices = false;
         uint16_t currentServiceStart = 0;
         uint16_t currentServiceEnd = 0;
         /* [start..end] of the DISCOVER_DESC (ATT_FindInformationRequest)

@@ -245,10 +245,14 @@ StackSmpSrc = [
 # bluedroid-shaped frontend consumed by the open bluetooth service layer.
 # It exports get_bt_interface()/get_profile_interface() and the dlsym contract
 # symbols required by bluetooth/services/bluetooth/stack_interface.
-# HID BR/EDR profile: BrHidDevice = HID Device, hid_host_* = HID Host session/profile/UHID.
+# HID profile: BrHidDevice = BR/EDR HID Device, BleHidDevice = BLE HID Device (GATT Server),
+# hid_host_* = HID Host session/profile/UHID (hid_host_ble = BLE HOGP).
 # Infrastructure (dispatcher/fixed_queue/semaphore/timer/log) comes from src/btif/profiles/util.
 StackProfileHidSrc = [
+  "src/btif/profiles/hid/hid_common.cpp",
+  "src/btif/profiles/hid/hid_device/BleHidDevice.cpp",
   "src/btif/profiles/hid/hid_device/BrHidDevice.cpp",
+  "src/btif/profiles/hid/hid_host/hid_host_ble.cpp",
   "src/btif/profiles/hid/hid_host/hid_host_device.cpp",
   "src/btif/profiles/hid/hid_host/hid_host_profile.cpp",
   "src/btif/profiles/hid/hid_host/hid_host_uhid.cpp",
@@ -407,7 +411,11 @@ config("btstack_config") {
     "src/btif/profiles/hfp/util",
     "src/btif/profiles/hfp/hfp_ag",
     "src/btif/profiles/hfp/hfp_hf",
-    # Shared profile infrastructure (dispatcher/queue/timer/message/log)
+    # Shared profile infrastructure (dispatcher/queue/timer/message/log).
+    # NOTE: src/btif/profiles/util and src/profile/util both provide message.h
+    # with the same Message layout. The btif copy is intentionally listed first
+    # and shadows the profile copy; keep the two definitions compatible (or move
+    # callers to qualified include paths) before changing either one.
     "src/btif/profiles/util",
     # HID BR/EDR profile (ported open stack profile layer), sibling of hfp
     "src/btif/profiles/hid",
@@ -437,6 +445,11 @@ config("btstack_config") {
     "OPENSSL_SUPPRESS_DEPRECATED",
     "BLUETOOTH_EXPORT",
   ]
+
+  # HID Device transport is picked at build time (see bluetooth.gni).
+  if (bluetooth_hid_device_transport_ble) {
+    defines += [ "BT_HID_DEVICE_TRANSPORT_BLE" ]
+  }
 
   ldflags = []
   cflags_cc = []

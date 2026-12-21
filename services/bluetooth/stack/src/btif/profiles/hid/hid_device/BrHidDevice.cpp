@@ -27,6 +27,7 @@
 
 #include "btm.h"
 #include "gap_if.h"
+#include "hid_common.h"
 #include "l2cap_if.h"
 #include "log.h"
 #include "log_util.h"
@@ -36,10 +37,6 @@
 namespace OHOS {
 namespace bluetooth {
 namespace {
-
-/* HID profile PSM values (Bluetooth Assigned Numbers). */
-constexpr uint16_t HID_DEV_CONTROL_PSM = 0x0011;     /* HID Control channel */
-constexpr uint16_t HID_DEV_INTERRUPT_PSM = 0x0013;   /* HID Interrupt channel */
 
 /* L2CAP parameters: the default MTU 672 fits any HID report. */
 constexpr uint16_t HID_DEV_L2CAP_MTU = 672;
@@ -76,16 +73,11 @@ constexpr uint8_t HID_DEV_HS_PAYLOAD_LEN = 1;
 constexpr uint8_t HID_DEV_PROTOCOL_BOOT = 0x00;
 constexpr uint8_t HID_DEV_PROTOCOL_REPORT = 0x01;
 
-/* HID device subclass (SDP attribute 0x0202, top two bits). */
-constexpr uint8_t HID_DEV_SUBCLASS_KEYBOARD = 0x40;
-constexpr uint8_t HID_DEV_SUBCLASS_POINTING = 0x80;
-constexpr uint8_t HID_DEV_SUBCLASS_COMBO = 0xC0;
-
-/* Report type nibble of the PDU header (lower 4 bits). */
-constexpr uint8_t HID_DEV_REPORT_TYPE_OTHER = 0x00;
-constexpr uint8_t HID_DEV_REPORT_TYPE_INPUT = 0x01;
-constexpr uint8_t HID_DEV_REPORT_TYPE_OUTPUT = 0x02;
-constexpr uint8_t HID_DEV_REPORT_TYPE_FEATURE = 0x03;
+/* Report type nibble of the PDU header (lower 4 bits), derived from bthd_report_type_t. */
+constexpr uint8_t HID_DEV_REPORT_TYPE_OTHER = static_cast<uint8_t>(BTHD_REPORT_TYPE_OTHER);
+constexpr uint8_t HID_DEV_REPORT_TYPE_INPUT = static_cast<uint8_t>(BTHD_REPORT_TYPE_INPUT);
+constexpr uint8_t HID_DEV_REPORT_TYPE_OUTPUT = static_cast<uint8_t>(BTHD_REPORT_TYPE_OUTPUT);
+constexpr uint8_t HID_DEV_REPORT_TYPE_FEATURE = static_cast<uint8_t>(BTHD_REPORT_TYPE_FEATURE);
 
 /* Class of device presented to the remote host. */
 constexpr uint32_t HID_DEV_COD_KEYBOARD = 0x0540;
@@ -253,15 +245,6 @@ void BrHidDevice::NotifyConnectionState(RawAddress *bdAddr, bthd_connection_stat
     if (callbacks_ != nullptr && callbacks_->connection_state_cb != nullptr) {
         callbacks_->connection_state_cb(bdAddr, state);
     }
-}
-
-void BrHidDevice::RawToBtAddr(const RawAddress &raw, BtAddr *addr)
-{
-    int ret = memcpy_s(addr->addr, sizeof(addr->addr), raw.address, RawAddress::kLength);
-    if (ret != EOK) {
-        HILOGE("HID Dev RawToBtAddr copy failed, ret=%{public}d", ret);
-    }
-    addr->type = 0; /* public */
 }
 
 void BrHidDevice::OnHdSendData(uint16_t lcid, int result)
@@ -1117,7 +1100,7 @@ bt_status_t BrHidDevice::ConnectTask(const RawAddress &bdAddr)
 
     /* The Host opens both channels once the ACL link is up. */
     BtAddr addr = {};
-    RawToBtAddr(bdAddr, &addr);
+    ::OHOS::bluetooth::RawToBtAddr(bdAddr, &addr);
     if (BTM_AclConnect(&addr) != 0) {
         HILOGE("BRHdConnect BTM_AclConnect failed");
         /* Report the terminal state. */

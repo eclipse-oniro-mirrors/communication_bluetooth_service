@@ -41,6 +41,7 @@
 #include "btif/common/btif_task_scheduler.h"
 #include "btif/common/btif_util.h"
 #include "btif/common/bt_log_addr.h"
+#include "btif/core/core_ble_discovery.h"
 #include "btif/core/core_callbacks.h"
 #include "btif/core/core_device_store.h"
 #include "btif/core/core_discovery_manager.h"
@@ -774,13 +775,18 @@ void CorePairingManager::PublishBonded(const RawAddress &address)
     if (!::CoreDeviceStore::GetName(address, name) || name.empty()) {
         ::CoreDiscoveryManager::RequestRemoteName(address);
     }
+    bool isLeAddress = IsLeAddress(CoreUtil::AddressKey(address));
+    if (isLeAddress) {
+        /* Publish HOGP UUIDs before BONDED so Settings sees the HID profile. */
+        ::CoreBleDiscovery::PublishBondedHidUuids(address);
+    }
     if (!NotifyBondState(BT_STATUS_SUCCESS, address, BT_BOND_STATE_BONDED)) {
         return;
     }
     // SDP_ServiceSearchAttribute blocks waiting for the SDP task. Keep it off
     // the GAP task, and only run it once when BONDED is published. LE devices
     // do not publish BR/EDR SDP profiles.
-    if (IsLeAddress(CoreUtil::AddressKey(address))) {
+    if (isLeAddress) {
         return;
     }
     RawAddress sdpAddress = address;
@@ -1044,9 +1050,7 @@ void CorePairingManager::OnLePairComplete(const BtAddr *addr, uint8_t result, ui
      * must still commit; MATCH uses its real generation for the two-phase gate. */
     if (result == BT_SUCCESS) {
         {
-            /* The pair-complete keyType carries the SMP authentication verdict;
-             * persist it with the bond so encryption-key answers can report the
-             * real key type instead of a hard-coded unauthenticated one (W7). */
+            /* Persist authentication verdict for encryption-key answers. */
             auto &state = ::CorePairingManager::GetInstance().GetState();
             std::lock_guard<std::mutex> lock(state.bondMutex);
             auto iter = state.pendingBondKeys.find(key);
@@ -2221,6 +2225,43 @@ void CorePairingManager::SetLePairFeaturePolicy(const LePairFeaturePolicy &polic
     state.pairInitKeyDis = policy.initKeyDis;
     state.pairRespKeyDis = policy.respKeyDis;
     state.localIoCapabilityValid = true;
+    state.localIoPolicyGeneration++;
     HILOGI("set LE pair-feature policy io=%{public}d authReq=0x%{public}x",
         policy.ioCapability, policy.authReq);
+}
+
+CorePairingManager::LeIoCapabilityState CorePairingManager::SetLeIoCapability(uint8_t ioCapability)
+{
+    auto &state = GetInstance().GetState();
+    std::lock_guard<std::mutex> lock(state.bondMutex);
+    state.localIoCapability = ioCapability;
+    state.localIoCapabilityValid = true;
+    state.localIoPolicyGeneration++;
+    LeIoCapabilityState out {};
+    out.ioCapability = state.localIoCapability;
+    out.valid = state.localIoCapabilityValid;
+    out.generation = state.localIoPolicyGeneration;
+    HILOGI("set LE io capability=%{public}u", ioCapability);
+    return out;
+}
+
+CorePairingManager::LeIoCapabilityState CorePairingManager::GetLeIoCapabilityState()
+{
+    auto &state = GetInstance().GetState();
+    std::lock_guard<std::mutex> lock(state.bondMutex);
+    LeIoCapabilityState out {};
+    out.ioCapability = state.localIoCapability;
+    out.valid = state.localIoCapabilityValid;
+    out.generation = state.localIoPolicyGeneration;
+    return out;
+}
+
+void CorePairingManager::RestoreLeIoCapability(const LeIoCapabilityState &state)
+{
+    auto &localState = GetInstance().GetState();
+    std::lock_guard<std::mutex> lock(localState.bondMutex);
+    localState.localIoCapability = state.ioCapability;
+    localState.localIoCapabilityValid = state.valid;
+    localState.localIoPolicyGeneration++;
+    HILOGI("restore LE io capability valid=%{public}d", state.valid ? 1 : 0);
 }

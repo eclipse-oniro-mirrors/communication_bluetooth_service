@@ -56,7 +56,6 @@ private:
     BrHidDevice &operator=(const BrHidDevice &) = delete;
 
     void NotifyConnectionState(RawAddress *bdAddr, bthd_connection_state_t state);
-    void RawToBtAddr(const RawAddress &raw, BtAddr *addr);
     void SendControlPdu(uint8_t header, const uint8_t *payload, uint8_t payloadLen);
     /* Returns nullptr when allocation fails. Dispatcher thread only. */
     Packet *BuildReportPdu(uint8_t reportTypeNibble, uint8_t id, const uint8_t *payload, uint16_t len) const;

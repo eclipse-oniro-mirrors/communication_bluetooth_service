@@ -61,6 +61,9 @@ struct HidInformation {
  * The poll thread only reads events and sets flags; DESTROY+CREATE always runs on
  * the profile dispatcher. deviceStarted_ (UHID_START) keeps input flowing after a
  * transient UHID_CLOSE, e.g. when a sibling HID device is registered.
+ *
+ * BLE HOGP supports UHID input reports only; OUTPUT/FEATURE/SET_REPORT
+ * downlink is not implemented in this release.
  */
 class HidHostUhid {
 public:
