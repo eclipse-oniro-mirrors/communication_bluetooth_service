@@ -21,6 +21,8 @@
 
 #include "log.h"
 
+#include "hci/hci.h"
+
 #include "l2cap_cmn.h"
 #include "l2cap_core.h"
 #include "l2cap_inst.h"
@@ -202,7 +204,8 @@ int L2CAP_ConfigRsp(uint16_t lcid, uint8_t id, const L2capConfigInfo *cfg, uint1
     L2capConnection *conn = NULL;
     L2capChannel *chan = NULL;
 
-    LOG_INFO("%{public}s:%{public}d enter, lcid = 0x%04X, id = %{public}d, result = %{public}d", __FUNCTION__, __LINE__, lcid, id, result);
+    LOG_INFO("%{public}s:%{public}d enter, lcid = 0x%04X, id = %{public}d, result = %{public}d", __FUNCTION__,
+        __LINE__, lcid, id, result);
 
     if (L2capInitialized() != BT_SUCCESS) {
         return BT_BAD_STATUS;
@@ -349,17 +352,63 @@ int L2CAP_LocalBusy(uint16_t lcid, uint8_t isBusy)
     return BT_SUCCESS;
 }
 
+int L2CAP_SetChannelFlushable(uint16_t lcid, uint8_t isFlushable)
+{
+    L2capConnection *conn = NULL;
+    L2capChannel *chan = NULL;
+
+    if (L2capInitialized() != BT_SUCCESS) {
+        return BT_BAD_STATUS;
+    }
+
+    L2capGetChannel2(lcid, &conn, &chan);
+    if (chan == NULL) {
+        return BT_BAD_PARAM;
+    }
+
+    chan->isFlushable = (isFlushable != 0);
+    LOG_INFO("%{public}s:%{public}d lcid = 0x%04X, isFlushable = %{public}d", __FUNCTION__, __LINE__, lcid,
+        chan->isFlushable);
+    return BT_SUCCESS;
+}
+
+int L2CAP_FlushChannel(uint16_t lcid)
+{
+    L2capConnection *conn = NULL;
+    L2capChannel *chan = NULL;
+
+    if (L2capInitialized() != BT_SUCCESS) {
+        return BT_BAD_STATUS;
+    }
+
+    L2capGetChannel2(lcid, &conn, &chan);
+    if (chan == NULL) {
+        return BT_BAD_PARAM;
+    }
+
+    /* HCI Enhanced Flush is ACL-handle scoped: everything auto-flushable on this handle is flushed. */
+    HciEnhancedFlushParam param = {0};
+    param.handle = conn->aclHandle;
+    param.packetType = HCI_ENHANCED_FLUSH_TYPE_AUTO_FLUSHABLE_ONLY;
+    int result = HCI_EnhancedFlush(&param);
+    LOG_INFO("%{public}s:%{public}d lcid = 0x%04X, aclHandle = 0x%04X, flushable = %{public}d, result = %{public}d",
+        __FUNCTION__, __LINE__, lcid, conn->aclHandle, chan->isFlushable, result);
+    return result;
+}
+
 int L2CAP_SendData(uint16_t lcid, Packet *pkt)
 {
     L2capConnection *conn = NULL;
     L2capChannel *chan = NULL;
-    uint16_t length;
+    uint32_t length;
+    uint32_t peerMtu;
 
     if (pkt == NULL) {
         return BT_BAD_PARAM;
     }
 
-    LOG_INFO("%{public}s:%{public}d enter, lcid = 0x%04X, pktLength = %{public}d", __FUNCTION__, __LINE__, lcid, PacketSize(pkt));
+    LOG_DEBUG("%{public}s:%{public}d enter, lcid = 0x%04X, pktLength = %{public}d", __FUNCTION__, __LINE__, lcid,
+        PacketSize(pkt));
 
     if (L2capInitialized() != BT_SUCCESS) {
         return BT_BAD_STATUS;
@@ -371,11 +420,24 @@ int L2CAP_SendData(uint16_t lcid, Packet *pkt)
     }
 
     length = PacketSize(pkt);
-    if (length > chan->rcfg.mtu) {
+
+    if (chan->rcfg.mtu == 0) {
+        LOG_WARN("[L2CAP]SendData drop BAD_STATUS: remote mtu not configured, len(%{public}u) lcid(%{public}u)",
+            length, chan->lcid);
+        return BT_BAD_STATUS;
+    }
+
+    peerMtu = (uint32_t)chan->rcfg.mtu;
+    if (length > peerMtu || length > UINT16_MAX) {
+        LOG_WARN("[L2CAP]SendData drop BAD_PARAM: len(%{public}u) mtu(%{public}u) lcid(%{public}u)",
+            length, peerMtu, chan->lcid);
         return BT_BAD_PARAM;
     }
 
     if (chan->state != L2CAP_CHANNEL_CONNECTED) {
+        LOG_WARN("[L2CAP]SendData drop BAD_STATUS: state(%{public}d) connected(%{public}d) "
+            "len(%{public}u) lcid(%{public}u)",
+            chan->state, L2CAP_CHANNEL_CONNECTED, length, chan->lcid);
         return BT_BAD_STATUS;
     }
 
@@ -386,15 +448,13 @@ int L2CAP_SendData(uint16_t lcid, Packet *pkt)
         tpkt = PacketInheritMalloc(pkt, L2CAP_HEADER_LENGTH, 0);
         header = BufferPtr(PacketHead(tpkt));
 
-        L2capCpuToLe16(header + 0, length);
+        L2capCpuToLe16(header + 0, (uint16_t)length);
         L2capCpuToLe16(header + L2CAP_OFFSET_2, chan->rcid);
 
-        L2capSendPacket(conn->aclHandle, chan->lcfg.flushTimeout, tpkt);
-    } else {
-        L2capSendIFrame(conn, chan, pkt);
+        L2capSendPacket(conn->aclHandle, L2capChanTxFlushTimeout(chan), tpkt);
+        return BT_SUCCESS;
     }
-
-    return BT_SUCCESS;
+    return L2capSendIFrame(conn, chan, pkt);
 }
 
 int L2CAP_RegisterEcho(const L2capEcho *echoCallback, void *context)
@@ -413,7 +473,9 @@ int L2CAP_RegisterEcho(const L2capEcho *echoCallback, void *context)
 
     inst = L2capGetInstance();
     inst->echo.ctx = context;
-    (void)memcpy_s(&(inst->echo.cb), sizeof(L2capEcho), echoCallback, sizeof(L2capEcho));
+    if (memcpy_s(&(inst->echo.cb), sizeof(L2capEcho), echoCallback, sizeof(L2capEcho)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
 
     return BT_SUCCESS;
 }
@@ -429,7 +491,9 @@ int L2CAP_DeregisterEcho()
     }
 
     inst = L2capGetInstance();
-    (void)memset_s(&(inst->echo), sizeof(L2capEcho), 0, sizeof(L2capEcho));
+    if (memset_s(&(inst->echo), sizeof(L2capEchoContext), 0, sizeof(L2capEchoContext)) != EOK) {
+        LOG_ERROR("[L2CAP] memset_s failed");
+    }
     return BT_SUCCESS;
 }
 
@@ -437,7 +501,8 @@ int L2CAP_EchoReq(uint16_t aclHandle, const uint8_t *data, uint16_t dataLen)
 {
     L2capConnection *conn = NULL;
 
-    LOG_INFO("%{public}s:%{public}d enter, aclHandle = %{public}d, dataLen = %{public}d", __FUNCTION__, __LINE__, aclHandle, dataLen);
+    LOG_INFO("%{public}s:%{public}d enter, aclHandle = %{public}d, dataLen = %{public}d", __FUNCTION__, __LINE__,
+        aclHandle, dataLen);
 
     if (L2capInitialized() != BT_SUCCESS) {
         return BT_BAD_STATUS;
@@ -460,7 +525,8 @@ int L2CAP_EchoRsp(uint16_t aclHandle, uint8_t id, const uint8_t *data, uint16_t 
 {
     L2capConnection *conn = NULL;
 
-    LOG_INFO("%{public}s:%{public}d enter, aclHandle = %{public}d, id = %{public}d, dataLen = %{public}d", __FUNCTION__, __LINE__, aclHandle, id, dataLen);
+    LOG_INFO("%{public}s:%{public}d enter, aclHandle = %{public}d, id = %{public}d, dataLen = %{public}d",
+        __FUNCTION__, __LINE__, aclHandle, id, dataLen);
 
     if (L2capInitialized() != BT_SUCCESS) {
         return BT_BAD_STATUS;
@@ -513,7 +579,9 @@ int L2CAP_RegisterService(uint16_t lpsm, const L2capService *svc, void *context)
 
     psm->lpsm = lpsm;
     psm->ctx = context;
-    (void)memcpy_s(&(psm->service), sizeof(L2capService), svc, sizeof(L2capService));
+    if (memcpy_s(&(psm->service), sizeof(L2capService), svc, sizeof(L2capService)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
     ListAddFirst(inst->psmList, psm);
 
     return BT_SUCCESS;
@@ -578,7 +646,9 @@ void L2CAP_Initialize(int traceLevel)
     inst->psmList = ListCreate(NULL);
     inst->connList = ListCreate(NULL);
     inst->nextLcid = L2CAP_MIN_CID;
-    (void)memset_s(&(inst->echo), sizeof(L2capEcho), 0, sizeof(L2capEcho));
+    if (memset_s(&(inst->echo), sizeof(L2capEchoContext), 0, sizeof(L2capEchoContext)) != EOK) {
+        LOG_ERROR("[L2CAP] memset_s failed");
+    }
 
     L2CAP_LeInitialize(traceLevel);
 
@@ -621,7 +691,9 @@ void L2CAP_Finalize()
     ListDelete(inst->psmList);
     inst->psmList = NULL;
 
-    (void)memset_s(&(inst->echo), sizeof(L2capEcho), 0, sizeof(L2capEcho));
+    if (memset_s(&(inst->echo), sizeof(L2capEchoContext), 0, sizeof(L2capEchoContext)) != EOK) {
+        LOG_ERROR("[L2CAP] memset_s failed");
+    }
 
     L2CAP_LeFinalize();
     return;

@@ -37,9 +37,6 @@ namespace {
 constexpr uint16_t HID_CONTROL_PSM = 0x0011;
 constexpr uint16_t HID_INTERRUPT_PSM = 0x0013;
 
-/* "AA:BB:CC:DD:EE:FF" plus the terminator. */
-constexpr uint16_t BT_ADDR_STR_BUF_LEN = 18;
-
 constexpr uint16_t HID_HOST_MTU = 640;
 
 constexpr int HID_HOST_SUCCESS = 0;
@@ -126,17 +123,6 @@ constexpr uint16_t HID_HOST_SNIFF_INTERVAL = 48;
 constexpr uint16_t HID_HOST_SNIFF_ATTEMPT = 4;
 constexpr uint16_t HID_HOST_SNIFF_TIMEOUT = 1;
 
-/* Format a BT address as "AA:BB:CC:DD:EE:FF"; empty string on conversion failure. */
-std::string BtAddrToString(const BtAddr &addr)
-{
-    char buf[BT_ADDR_STR_BUF_LEN] = {0};
-    int ret = snprintf_s(buf, sizeof(buf), sizeof(buf) - 1, "%02X:%02X:%02X:%02X:%02X:%02X", addr.addr[0],
-        addr.addr[1], addr.addr[2], addr.addr[3], addr.addr[4], addr.addr[5]);
-    if (ret < 0) {
-        return std::string();
-    }
-    return std::string(buf);
-}
 
 /* Read an SDP attribute value as a host-order number; false when unsupported. */
 bool ReadSdpUint16Value(const SdpAttribute &attribute, uint16_t &number)

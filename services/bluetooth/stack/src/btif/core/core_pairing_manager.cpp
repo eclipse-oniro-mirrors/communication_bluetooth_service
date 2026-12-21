@@ -91,6 +91,22 @@ bool BuildBtmLePairedDevice(const uint8_t *addr, uint8_t addrType, const uint8_t
     return true;
 }
 
+void FillDeviceName(const RawAddress &address, bt_bdname_t &bdName)
+{
+    std::string deviceName;
+    if (!::CoreDeviceStore::GetName(address, deviceName) || deviceName.empty()) {
+        return;
+    }
+    size_t length = deviceName.size();
+    if (length >= sizeof(bdName.name)) {
+        length = sizeof(bdName.name) - 1;
+    }
+    if (memcpy_s(bdName.name, sizeof(bdName.name), deviceName.data(), length) != EOK) {
+        return;
+    }
+    bdName.name[length] = '\0';
+}
+
 }  // namespace
 
 // Keeps a GAP callback alive until Cleanup() has observed it. Cleanup first
@@ -197,21 +213,28 @@ BtAddr CorePairingManager::ToLeBtAddr(const RawAddress &address, const std::stri
 
 void CorePairingManager::LoadPairedStore()
 {
-    if (::CorePairingManager::GetInstance().GetState().pairedStoreLoaded) {
+    auto &state = ::CorePairingManager::GetInstance().GetState();
+    if (state.pairedStoreLoaded.load(std::memory_order_acquire)) {
         return;
     }
-    ::CorePairingManager::GetInstance().GetState().pairedStoreLoaded = true;
+    std::lock_guard<std::mutex> loadLock(state.storeLoadMutex);
+    if (state.pairedStoreLoaded.load(std::memory_order_relaxed)) {
+        return;
+    }
 
     auto records = ::CoreDeviceStore::Snapshot();
-    std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
     int count = 0;
-    for (const auto &record : records) {
-        if (record.paired) {
-            ::CorePairingManager::GetInstance().GetState().pairedAddresses.insert(
-                std::string(reinterpret_cast<const char *>(record.address.data()), RawAddress::kLength));
-            count++;
+    {
+        std::lock_guard<std::mutex> lock(state.bondMutex);
+        for (const auto &record : records) {
+            if (record.paired) {
+                state.pairedAddresses.insert(
+                    std::string(reinterpret_cast<const char *>(record.address.data()), RawAddress::kLength));
+                count++;
+            }
         }
     }
+    state.pairedStoreLoaded.store(true, std::memory_order_release);
     HILOGI("paired address store loaded count=%{public}d", count);
 }
 
@@ -318,28 +341,36 @@ static bool BuildBondKeyInfoFromRecord(const bluetooth::btif::DeviceStoreRecord 
 
 void CorePairingManager::LoadBondStore()
 {
-    if (::CorePairingManager::GetInstance().GetState().bondStoreLoaded) {
+    auto &state = ::CorePairingManager::GetInstance().GetState();
+    if (state.bondStoreLoaded.load(std::memory_order_acquire)) {
         return;
     }
-    ::CorePairingManager::GetInstance().GetState().bondStoreLoaded = true;
-    auto records = ::CoreDeviceStore::Snapshot();
-    std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
-    int count = 0;
-    for (const auto &record : records) {
-        if (!record.hasBond) {
-            continue;
-        }
-        std::string key(reinterpret_cast<const char *>(record.address.data()), RawAddress::kLength);
-        BondKeyInfo info;
-        if (!BuildBondKeyInfoFromRecord(record, info)) {
-            continue;
-        }
-        ::CorePairingManager::GetInstance().GetState().bondKeys[key] = info;
-        if (record.bondedSeq >= ::CorePairingManager::GetInstance().GetState().nextBondedSeq) {
-            ::CorePairingManager::GetInstance().GetState().nextBondedSeq = record.bondedSeq + 1;
-        }
-        count++;
+    std::lock_guard<std::mutex> loadLock(state.storeLoadMutex);
+    if (state.bondStoreLoaded.load(std::memory_order_relaxed)) {
+        return;
     }
+
+    auto records = ::CoreDeviceStore::Snapshot();
+    int count = 0;
+    {
+        std::lock_guard<std::mutex> lock(state.bondMutex);
+        for (const auto &record : records) {
+            if (!record.hasBond) {
+                continue;
+            }
+            std::string key(reinterpret_cast<const char *>(record.address.data()), RawAddress::kLength);
+            BondKeyInfo info;
+            if (!BuildBondKeyInfoFromRecord(record, info)) {
+                continue;
+            }
+            state.bondKeys[key] = info;
+            if (record.bondedSeq >= state.nextBondedSeq) {
+                state.nextBondedSeq = record.bondedSeq + 1;
+            }
+            count++;
+        }
+    }
+    state.bondStoreLoaded.store(true, std::memory_order_release);
     HILOGI("bond store loaded count=%{public}d source=unified", count);
 }
 
@@ -516,6 +547,7 @@ void CorePairingManager::SaveBondStore()
         std::lock_guard<std::mutex> lock(::CorePairingManager::GetInstance().GetState().bondMutex);
         bonds = ::CorePairingManager::GetInstance().GetState().bondKeys;
     }
+    HILOGD("save bond store, bond keys=%{public}zu", bonds.size());
     (void)::CoreDeviceStore::Update([bonds](std::vector<bluetooth::btif::DeviceStoreRecord> &records) {
         UpdateExistingBondRecords(records, bonds);
         AppendMissingBondRecords(records, bonds);
@@ -1211,6 +1243,7 @@ void CorePairingManager::OnLePairScUserConfirmReq(const BtAddr *addr, uint32_t n
         uint8_t variant = BT_SSP_VARIANT_PASSKEY_CONFIRMATION;
         uint32_t reportNumber = number;
         bt_bdname_t name = {};
+        FillDeviceName(address, name);
         if (!bluetooth::btif::TaskScheduler::Post(
             bluetooth::btif::BtifTaskLane::CALLBACK, [address, name, variant, reportNumber]() {
                 RawAddress reportAddress = address;
@@ -1224,7 +1257,9 @@ void CorePairingManager::OnLePairScUserConfirmReq(const BtAddr *addr, uint32_t n
         }
         return;
     }
-    (void)GAPIF_LePairScUserConfirmRsp(addr, 1);
+    HILOGW("reject LE numeric comparison: no SSP request handler registered addr=%{public}s",
+        bluetooth::btif::GetEncryptAddrCStr(address.ToString()));
+    (void)GAPIF_LePairScUserConfirmRsp(addr, 0);
 }
 
 // Merge the notified LTK/IRK material into the pending bond record. Returns
@@ -1441,6 +1476,7 @@ void CorePairingManager::OnUserConfirmRequest(
         uint8_t variant = showNumber ? BT_SSP_VARIANT_PASSKEY_CONFIRMATION : BT_SSP_VARIANT_CONSENT;
         uint32_t reportNumber = showNumber ? number : 0;
         bt_bdname_t name = {};
+        FillDeviceName(address, name);
         if (!bluetooth::btif::TaskScheduler::Post(
             bluetooth::btif::BtifTaskLane::CALLBACK, [address, name, variant, reportNumber]() {
                 RawAddress reportAddress = address;
@@ -1472,6 +1508,7 @@ void CorePairingManager::OnUserPasskeyRequest(const BtAddr *addr, void *context)
     if (CoreCallbackRegistry::HasSspRequest()) {
         RawAddress address = CoreUtil::ToRawAddress(*addr);
         bt_bdname_t name = {};
+        FillDeviceName(address, name);
         if (!bluetooth::btif::TaskScheduler::Post(bluetooth::btif::BtifTaskLane::CALLBACK, [address, name]() {
                 RawAddress reportAddress = address;
                 bt_bdname_t reportName = name;
@@ -1499,6 +1536,7 @@ void CorePairingManager::OnUserPasskeyNotification(const BtAddr *addr, uint32_t 
     if (CoreCallbackRegistry::HasSspRequest()) {
         RawAddress address = CoreUtil::ToRawAddress(*addr);
         bt_bdname_t name = {};
+        FillDeviceName(address, name);
         if (!bluetooth::btif::TaskScheduler::Post(bluetooth::btif::BtifTaskLane::CALLBACK, [address, name, number]() {
                 RawAddress reportAddress = address;
                 bt_bdname_t reportName = name;
@@ -1525,6 +1563,7 @@ void CorePairingManager::OnPinCodeRequest(const BtAddr *addr, void *context)
     if (CoreCallbackRegistry::HasPinRequest()) {
         RawAddress address = CoreUtil::ToRawAddress(*addr);
         bt_bdname_t name = {};
+        FillDeviceName(address, name);
         if (!bluetooth::btif::TaskScheduler::Post(bluetooth::btif::BtifTaskLane::CALLBACK, [address, name]() {
                 RawAddress reportAddress = address;
                 bt_bdname_t reportName = name;

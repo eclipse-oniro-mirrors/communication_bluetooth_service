@@ -26,6 +26,40 @@
  * Stream  action implement functions
  */
 
+static void AvdtStreamBoundaryAdjust(AvdtStreamCtrl *streamCtrl, bool streaming)
+{
+    if (streamCtrl == NULL) {
+        return;
+    }
+
+    AvdtTransChannel *transTbl = AvdtGetTransChTabByHandle(AVDT_CH_TYPE_STREAM, streamCtrl->handle);
+    if (transTbl == NULL) {
+        LOG_WARN("[AVDT]%{public}s: no stream channel for handle(%hu)", __func__, streamCtrl->handle);
+        return;
+    }
+
+    AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
+    if (sigCtrl == NULL) {
+        LOG_WARN("[AVDT]%{public}s: no signal channel for handle(%hu)", __func__, streamCtrl->sigHandle);
+        return;
+    }
+
+    L2CIF_FlushChannel(transTbl->lcid);
+
+    int sniffResult = BT_SUCCESS;
+    int policyResult = BT_SUCCESS;
+    if (streaming) {
+        sniffResult = BTM_ExitSniffMode(&sigCtrl->peerAddress);
+        policyResult = BTM_SetLinkPolicySettings(&sigCtrl->peerAddress, BTM_LINK_POLICY_ENABLE_HOLD_MODE);
+    } else {
+        policyResult = BTM_SetLinkPolicySettings(&sigCtrl->peerAddress, BTM_LINK_POLICY_ENABLE_ROLE_SWITCH |
+            BTM_LINK_POLICY_ENABLE_HOLD_MODE | BTM_LINK_POLICY_ENABLE_SNIFF_MODE);
+    }
+
+    LOG_INFO("[AVDT]%{public}s: lcid(0x%04x) streaming(%{public}d) exitSniff(%{public}d) linkPolicy(%{public}d)",
+        __func__, transTbl->lcid, streaming, sniffResult, policyResult);
+}
+
 /**
  *
  * @brief         AvdtActDiscoverReq
@@ -385,7 +419,9 @@ uint16_t AvdtActGetAllCapCfm(AvdtSigCtrl *sigCtrl, const AvdtEventData *data)
  */
 uint16_t AvdtActSetConfigReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
 {
-    LOG_DEBUG("[AVDT]%{public}s:", __func__);
+    LOG_INFO("[AVDT]%{public}s: seid(%{public}d) streamHandle(%{public}d)", __func__,
+        (data != NULL) ? (int)data->msg.single.seid : 0,
+        (streamCtrl != NULL) ? (int)streamCtrl->handle : 0);
     if (streamCtrl == NULL || data == NULL) {
         return AVDT_SUCCESS;
     }
@@ -424,8 +460,14 @@ uint16_t AvdtActSetConfigRsp(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     uint16_t Ret = AVDT_SUCCESS;
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
     if (data->msg.configureCmd.hdr.errCode == AVDT_SUCCESS) {
+        if (memcpy_s(&streamCtrl->currCfg, sizeof(AvdtSepConfig), &streamCtrl->reqCfg, sizeof(AvdtSepConfig)) != EOK) {
+            LOG_ERROR("[AVDT] memcpy_s failed");
+            data->msg.configureCmd.hdr.errCode = AVDT_ERR_BAD_STATE;
+            data->msg.configureCmd.hdr.errParam = 0;
+            AvdtMsgSendRej(sigCtrl, AVDT_SIG_SETCONFIG, &data->msg);
+            return AVDT_FAILED;
+        }
         AvdtMsgSendRsp(sigCtrl, NULL, AVDT_SIG_SETCONFIG, NULL);
-        (void)memcpy_s(&streamCtrl->currCfg, sizeof(AvdtSepConfig), &streamCtrl->reqCfg, sizeof(AvdtSepConfig));
         streamCtrl->isUsed = true;
     } else {
         AvdtMsgSendRej(sigCtrl, AVDT_SIG_SETCONFIG, &data->msg);
@@ -473,7 +515,14 @@ uint16_t AvdtActSetConfigInd(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
         confirmData.configInd.acpSeid = data->msg.configureCmd.acpSeid;
         confirmData.configInd.intSeid = data->msg.configureCmd.intSeid;
         confirmData.configInd.hdr.mtu = transTbl->peerMtu;
-        (void)memcpy_s(&confirmData.configInd.cfg, sizeof(AvdtSepConfig), &(streamCtrl->reqCfg), sizeof(AvdtSepConfig));
+        if (memcpy_s(&confirmData.configInd.cfg, sizeof(AvdtSepConfig), &(streamCtrl->reqCfg),
+            sizeof(AvdtSepConfig)) != EOK) {
+            LOG_ERROR("[AVDT] memcpy_s failed");
+            /* The peer is waiting for the SET_CONFIG response: reject the
+             * command instead of leaving the transaction pending (S125). */
+            AvdtIndReject(sigCtrl, AVDT_SIG_SETCONFIG, AVDT_ERR_BAD_STATE, 0);
+            return AVDT_FAILED;
+        }
         AvdtCtrlEvtCallback(
             sigCtrl, streamCtrl->handle, &(sigCtrl->peerAddress), AVDT_CONFIG_IND_EVT, &confirmData, sigCtrl->role);
     } else {
@@ -498,8 +547,11 @@ uint16_t AvdtActSetConfigCfm(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
         return AVDT_SUCCESS;
     }
     uint16_t Ret = AVDT_SUCCESS;
+    if (memcpy_s(&streamCtrl->currCfg, sizeof(AvdtSepConfig), &streamCtrl->reqCfg, sizeof(AvdtSepConfig)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+        return AVDT_FAILED;
+    }
     streamCtrl->isUsed = true;
-    (void)memcpy_s(&streamCtrl->currCfg, sizeof(AvdtSepConfig), &streamCtrl->reqCfg, sizeof(AvdtSepConfig));
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
     AvdtCtrlEvtCallback(
         sigCtrl, streamCtrl->handle, &(sigCtrl->peerAddress), AVDT_CONFIG_CFM_EVT, &data->ctrlData, sigCtrl->role);
@@ -659,7 +711,11 @@ uint16_t AvdtActReconfigReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
         return AVDT_SUCCESS;
     }
     /* disable call discover seps API continually */
-    (void)memcpy_s(&streamCtrl->currCfg, sizeof(AvdtSepConfig), &data->msg.reconfigureCmd.cfg, sizeof(AvdtSepConfig));
+    if (memcpy_s(&streamCtrl->currCfg, sizeof(AvdtSepConfig), &data->msg.reconfigureCmd.cfg,
+        sizeof(AvdtSepConfig)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+        return AVDT_FAILED;
+    }
     AvdtMsgSendCmd(sigCtrl, streamCtrl, AVDT_SIG_RECONFIG, &data->msg);
     return Ret;
 }
@@ -709,7 +765,12 @@ uint16_t AvdtActReconfigInd(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
     AvdtCtrlData confirmData = {0};
     confirmData.reconfigInd.hdr.seid = data->msg.reconfigureCmd.hdr.seid;
-    (void)memcpy_s(&confirmData.reconfigInd.cfg, sizeof(AvdtSepConfig), &(streamCtrl->reqCfg), sizeof(AvdtSepConfig));
+    if (memcpy_s(&confirmData.reconfigInd.cfg, sizeof(AvdtSepConfig), &(streamCtrl->reqCfg),
+        sizeof(AvdtSepConfig)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+        AvdtIndReject(sigCtrl, AVDT_SIG_RECONFIG, AVDT_ERR_BAD_STATE, 0);
+        return AVDT_FAILED;
+    }
     AvdtCtrlEvtCallback(
         sigCtrl, streamCtrl->handle, &(sigCtrl->peerAddress), AVDT_RECONFIG_IND_EVT, &confirmData, sigCtrl->role);
     return Ret;
@@ -731,7 +792,10 @@ uint16_t AvdtActReconfigCfm(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
         return AVDT_SUCCESS;
     }
     uint16_t Ret = AVDT_SUCCESS;
-    (void)memcpy_s(&streamCtrl->currCfg, sizeof(AvdtSepConfig), &streamCtrl->reqCfg, sizeof(AvdtSepConfig));
+    if (memcpy_s(&streamCtrl->currCfg, sizeof(AvdtSepConfig), &streamCtrl->reqCfg, sizeof(AvdtSepConfig)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+        return AVDT_FAILED;
+    }
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
     if (sigCtrl == NULL) {
         LOG_WARN("sigCtrl is NULL");
@@ -753,7 +817,9 @@ uint16_t AvdtActReconfigCfm(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
  */
 uint16_t AvdtActOpenReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
 {
-    LOG_DEBUG("[AVDT]%{public}s:", __func__);
+    LOG_INFO("[AVDT]%{public}s: seid(%{public}d) streamHandle(%{public}d)", __func__,
+        (data != NULL) ? (int)data->msg.single.seid : 0,
+        (streamCtrl != NULL) ? (int)streamCtrl->handle : 0);
     if (streamCtrl == NULL || data == NULL) {
         return AVDT_SUCCESS;
     }
@@ -821,6 +887,9 @@ uint16_t AvdtActOpenInd(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
         data->msg.single.errCode = AVDT_SUCCESS;
         sigCtrl->streamHandle = streamCtrl->handle;
     }
+
+    LOG_DEBUG("[AVDT]%{public}s: OpenInd handle(%{public}hu) label(%{public}u) rcvLabel(%{public}u)", __func__,
+        streamCtrl->handle, sigCtrl->label, sigCtrl->rcvLabel);
     AvdtStreamProcEvent(streamCtrl, AVDT_OPEN_CMD_RSP_EVENT, data);
     return Ret;
 }
@@ -868,6 +937,8 @@ uint16_t AvdtActSuspendReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
         LOG_WARN("sigCtrl is NULL");
         return AVDT_SUCCESS;
     }
+
+    AvdtStreamBoundaryAdjust(streamCtrl, false);
     AvdtMsg message = {0};
     message.single.seid = data->msg.single.seid;
     AvdtMsgSendCmd(sigCtrl, streamCtrl, AVDT_SIG_SUSPEND, &message);
@@ -951,6 +1022,7 @@ uint16_t AvdtActSuspendCfm(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     if (streamCtrl == NULL || data == NULL) {
         return AVDT_SUCCESS;
     }
+    streamCtrl->markerSent = 0;
     uint16_t Ret = AVDT_SUCCESS;
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
     if (sigCtrl == NULL) {
@@ -973,7 +1045,10 @@ uint16_t AvdtActSuspendCfm(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
  */
 uint16_t AvdtActStartReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
 {
-    LOG_DEBUG("[AVDT]%{public}s:", __func__);
+    LOG_INFO("[AVDT]%{public}s: seid(%{public}d) sigHandle(%{public}d) streamHandle(%{public}d)", __func__,
+        (data != NULL) ? (int)data->msg.single.seid : 0,
+        (streamCtrl != NULL) ? (int)streamCtrl->sigHandle : 0,
+        (streamCtrl != NULL) ? (int)streamCtrl->handle : 0);
     if (streamCtrl == NULL || data == NULL) {
         return AVDT_SUCCESS;
     }
@@ -983,6 +1058,8 @@ uint16_t AvdtActStartReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
         LOG_WARN("sigCtrl is NULL");
         return AVDT_SUCCESS;
     }
+
+    AvdtStreamBoundaryAdjust(streamCtrl, true);
     AvdtMsg message = {0};
     message.single.seid = data->msg.single.seid;
     AvdtMsgSendCmd(sigCtrl, streamCtrl, AVDT_SIG_START, &message);
@@ -1036,6 +1113,7 @@ uint16_t AvdtActStartInd(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     }
     uint16_t Ret = AVDT_SUCCESS;
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
+    streamCtrl->markerSent = 0;
     AvdtCtrlData confirmData = {0};
     confirmData.startInd.seid = (uint16_t)data->msg.single.seid;
     confirmData.startInd.label = data->msg.single.label;
@@ -1060,6 +1138,9 @@ uint16_t AvdtActStartCfm(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     if (streamCtrl == NULL || data == NULL) {
         return AVDT_SUCCESS;
     }
+
+    streamCtrl->lastStartReqMs = 0;
+    streamCtrl->markerSent = 0;
     uint16_t Ret = AVDT_SUCCESS;
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
     if (sigCtrl == NULL) {
@@ -1093,6 +1174,8 @@ uint16_t AvdtActCloseReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
         LOG_WARN("sigCtrl is NULL");
         return AVDT_SUCCESS;
     }
+
+    AvdtStreamBoundaryAdjust(streamCtrl, false);
     AvdtMsg message = {0};
     message.single.seid = data->msg.single.seid;
     AvdtMsgSendCmd(sigCtrl, streamCtrl, AVDT_SIG_CLOSE, &message);
@@ -1300,6 +1383,8 @@ uint16_t AvdtActAbortReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
         LOG_WARN("sigCtrl is NULL");
         return AVDT_SUCCESS;
     }
+
+    AvdtStreamBoundaryAdjust(streamCtrl, false);
     AvdtMsg message = {0};
     message.single.seid = data->msg.single.seid;
     AvdtMsgSendCmd(sigCtrl, streamCtrl, AVDT_SIG_ABORT, &message);
@@ -1324,6 +1409,7 @@ uint16_t AvdtActAbortRsp(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     uint16_t Ret = AVDT_SUCCESS;
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
     AvdtMsgSendRsp(sigCtrl, NULL, AVDT_SIG_ABORT, NULL);
+    AvdtSsrcReleaseByStreamHandle(streamCtrl->handle);
     return Ret;
 }
 
@@ -1348,6 +1434,7 @@ uint16_t AvdtActAbortInd(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     /* notify the application indication */
     AvdtCtrlEvtCallback(sigCtrl, streamCtrl->handle, &(sigCtrl->peerAddress), AVDT_ABORT_IND_EVT, NULL, sigCtrl->role);
     AvdtStreamProcEvent(streamCtrl, AVDT_ABORT_CMD_RSP_EVENT, NULL);
+    AvdtSsrcReleaseByStreamHandle(streamCtrl->handle);
     return Ret;
 }
 
@@ -1374,6 +1461,7 @@ uint16_t AvdtActAbortCfm(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     }
     AvdtCtrlEvtCallback(
         sigCtrl, streamCtrl->handle, &(sigCtrl->peerAddress), AVDT_ABORT_CFM_EVT, &data->ctrlData, sigCtrl->role);
+    AvdtSsrcReleaseByStreamHandle(streamCtrl->handle);
     return Ret;
 }
 
@@ -1386,18 +1474,190 @@ uint16_t AvdtActAbortCfm(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
  * @return       uint16_t
  *
  */
-uint16_t AvdtActWriteReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
+#define AVDT_SSRC_HASH_CODEC_SHIFT 8
+#define AVDT_SSRC_TABLE_SIZE AVDT_MAX_NUM_SEP
+#define AVDT_SSRC_REHASH_MAX 8
+
+typedef struct {
+    uint16_t streamHandle;
+    uint32_t ssrc;
+} AvdtSsrcEntry;
+
+static AvdtSsrcEntry g_avdtSsrcTable[AVDT_SSRC_TABLE_SIZE];
+
+static uint32_t AvdtHashSsrc(const BtAddr *peerAddr, uint16_t streamHandle, uint8_t mediaType, uint8_t codecType,
+    uint32_t salt)
 {
-    LOG_DEBUG("[AVDT]%{public}s:", __func__);
-    if (streamCtrl == NULL || data == NULL) {
-        return AVDT_SUCCESS;
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < sizeof(peerAddr->addr); i++) {
+        hash = (hash ^ peerAddr->addr[i]) * 16777619u;
     }
-    uint16_t Ret = AVDT_SUCCESS;
+    hash = (hash ^ (uint32_t)streamHandle) * 16777619u;
+    hash = (hash ^ (uint32_t)(((uint32_t)mediaType << AVDT_SSRC_HASH_CODEC_SHIFT) | codecType)) * 16777619u;
+    hash = (hash ^ salt) * 16777619u;
+    return 0x10000000u | (hash & 0x0FFFFFFFu);
+}
+
+static bool AvdtSsrcLookup(uint16_t streamHandle, uint32_t *ssrc)
+{
+    for (int i = 0; i < AVDT_SSRC_TABLE_SIZE; i++) {
+        if (g_avdtSsrcTable[i].streamHandle == streamHandle && streamHandle != 0) {
+            *ssrc = g_avdtSsrcTable[i].ssrc;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool AvdtSsrcTakenByOther(uint32_t ssrc, uint16_t streamHandle)
+{
+    for (int i = 0; i < AVDT_SSRC_TABLE_SIZE; i++) {
+        if (g_avdtSsrcTable[i].streamHandle == 0 || g_avdtSsrcTable[i].streamHandle == streamHandle) {
+            continue;
+        }
+        if (AvdtGetStreamCtrlByHandle(g_avdtSsrcTable[i].streamHandle) == NULL) {
+            g_avdtSsrcTable[i].streamHandle = 0;
+            g_avdtSsrcTable[i].ssrc = 0;
+            continue;
+        }
+        if (g_avdtSsrcTable[i].ssrc == ssrc) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AvdtSsrcReleaseByStreamHandle(uint16_t streamHandle)
+{
+    if (streamHandle == 0) {
+        return;
+    }
+    for (int i = 0; i < AVDT_SSRC_TABLE_SIZE; i++) {
+        if (g_avdtSsrcTable[i].streamHandle == streamHandle) {
+            LOG_DEBUG("[AVDT]%{public}s: release ssrc(%{public}u) of handle(%{public}hu)", __func__,
+                g_avdtSsrcTable[i].ssrc, streamHandle);
+            g_avdtSsrcTable[i].streamHandle = 0;
+            g_avdtSsrcTable[i].ssrc = 0;
+        }
+    }
+}
+
+void AvdtSsrcTableReset(void)
+{
+    for (int i = 0; i < AVDT_SSRC_TABLE_SIZE; i++) {
+        g_avdtSsrcTable[i].streamHandle = 0;
+        g_avdtSsrcTable[i].ssrc = 0;
+    }
+}
+
+static void AvdtSsrcPurgeStale(void)
+{
+    for (int i = 0; i < AVDT_SSRC_TABLE_SIZE; i++) {
+        if (g_avdtSsrcTable[i].streamHandle == 0) {
+            continue;
+        }
+        if (AvdtGetStreamCtrlByHandle(g_avdtSsrcTable[i].streamHandle) == NULL) {
+            LOG_INFO("[AVDT]%{public}s: drop stale ssrc(%{public}u) of handle(%{public}hu)", __func__,
+                g_avdtSsrcTable[i].ssrc, g_avdtSsrcTable[i].streamHandle);
+            g_avdtSsrcTable[i].streamHandle = 0;
+            g_avdtSsrcTable[i].ssrc = 0;
+        }
+    }
+}
+
+static int AvdtSsrcFindFreeIndex(void)
+{
+    for (int i = 0; i < AVDT_SSRC_TABLE_SIZE; i++) {
+        if (g_avdtSsrcTable[i].streamHandle == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool AvdtSsrcStore(uint16_t streamHandle, uint32_t ssrc)
+{
+    if (AvdtSsrcTakenByOther(ssrc, streamHandle)) {
+        LOG_ERROR("[AVDT]%{public}s: ssrc(%{public}u) already used by another stream, handle(%{public}hu) "
+            "not registered", __func__, ssrc, streamHandle);
+        return false;
+    }
+    for (int i = 0; i < AVDT_SSRC_TABLE_SIZE; i++) {
+        if (g_avdtSsrcTable[i].streamHandle == streamHandle) {
+            g_avdtSsrcTable[i].ssrc = ssrc;
+            return true;
+        }
+    }
+    int freeIdx = AvdtSsrcFindFreeIndex();
+    if (freeIdx < 0) {
+        AvdtSsrcPurgeStale();
+        freeIdx = AvdtSsrcFindFreeIndex();
+    }
+    if (freeIdx < 0) {
+        LOG_ERROR("[AVDT]%{public}s: ssrc table full(%{public}d), handle(%{public}hu) not registered", __func__,
+            AVDT_SSRC_TABLE_SIZE, streamHandle);
+        return false;
+    }
+    g_avdtSsrcTable[freeIdx].streamHandle = streamHandle;
+    g_avdtSsrcTable[freeIdx].ssrc = ssrc;
+    return true;
+}
+
+static bool AvdtMakeSessionSsrc(
+    AvdtStreamCtrl *streamCtrl, uint8_t mediaType, uint8_t codecType, uint32_t *ssrc)
+{
+    AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
+    if (sigCtrl == NULL) {
+        LOG_ERROR("[AVDT]%{public}s: sigCtrl missing, handle(%{public}hu)", __func__, streamCtrl->handle);
+        return false;
+    }
+    if (AvdtSsrcLookup(streamCtrl->handle, ssrc)) {
+        return true;
+    }
+
+    uint32_t candidate = 0;
+    bool found = false;
+    for (uint32_t salt = 0; salt < AVDT_SSRC_REHASH_MAX; salt++) {
+        candidate = AvdtHashSsrc(&sigCtrl->peerAddress, streamCtrl->handle, mediaType, codecType, salt);
+        if (!AvdtSsrcTakenByOther(candidate, streamCtrl->handle)) {
+            found = true;
+            break;
+        }
+        LOG_WARN("[AVDT]%{public}s: ssrc(%{public}u) collides, redraw with salt(%{public}u)",
+            __func__, candidate, salt + 1);
+    }
+    if (!found) {
+        LOG_ERROR("[AVDT]%{public}s: ssrc rehash exhausted(%{public}u), handle(%{public}hu), refuse to send",
+            __func__, AVDT_SSRC_REHASH_MAX, streamCtrl->handle);
+        return false;
+    }
+    if (!AvdtSsrcStore(streamCtrl->handle, candidate)) {
+        return false;
+    }
+    *ssrc = candidate;
+    return true;
+}
+
+static uint8_t AvdtTakeMarker(AvdtStreamCtrl *streamCtrl)
+{
+    if (streamCtrl->markerSent) {
+        return 0;
+    }
+    streamCtrl->markerSent = 1;
+    LOG_DEBUG("[AVDT]%{public}s: rtp marker set on first packet, handle(%{public}hu)", __func__, streamCtrl->handle);
+    return 1;
+}
+
+static Packet *AvdtBuildMediaPacket(AvdtStreamCtrl *streamCtrl, AvdtEventData *data, uint16_t *sequence)
+{
     uint32_t ssrc = 0;
     AvdtStreamConfig *streamConfig = AvdtGetSepConfigByCodecIndex(streamCtrl->codecIndex);
     if (streamConfig != NULL) {
-        ssrc = (uint32_t)(streamConfig->cfg.codecInfo[AVDT_CODEC_OFFSET_MEDIA_TYPE] |
-                          streamConfig->cfg.codecInfo[AVDT_CODEC_OFFSET_CODEC_TYPE]);
+        if (!AvdtMakeSessionSsrc(streamCtrl,
+            streamConfig->cfg.codecInfo[AVDT_CODEC_OFFSET_MEDIA_TYPE],
+            streamConfig->cfg.codecInfo[AVDT_CODEC_OFFSET_CODEC_TYPE], &ssrc)) {
+            return NULL;
+        }
         LOG_DEBUG("[AVDT]%{public}s: ssrc(%u), mediatype(%hhu), codectype(%hhu)",
             __func__,
             ssrc,
@@ -1408,23 +1668,61 @@ uint16_t AvdtActWriteReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     Buffer *header = PacketHead(mediaPacket);
     uint8_t *p = BufferPtr(header);
     *p++ = AVDT_MEDIA_OCTET1;
-    *p++ = data->apiWrite.payloadType;
-    uint16_t Sequence = AvdtCreateSequenceNo(streamCtrl);
-    AVDT_MAKE_SEQUENCE_NO(p, Sequence);
+    uint8_t marker = data->apiWrite.marker;
+    if (marker == 0) {
+        marker = AvdtTakeMarker(streamCtrl);
+    }
+    *p++ = (uint8_t)(((marker != 0) ? 0x80 : 0x00) | (data->apiWrite.payloadType & 0x7F));
+    *sequence = AvdtCreateSequenceNo(streamCtrl);
+    AVDT_MAKE_SEQUENCE_NO(p, *sequence);
     AVDT_MAKE_TIME_STAMP(p, data->apiWrite.timeStamp);
     /* ssrc */
     AVDT_MAKE_SSRC(p, ssrc);
+    return mediaPacket;
+}
 
+static uint16_t AvdtSendMediaPacket(AvdtTransChannel *transTbl, Packet *mediaPacket, uint16_t Sequence)
+{
+    uint16_t sendLcid = transTbl->lcid;
+
+    if (transTbl->state != AVDT_TRANS_ST_COMPLETE) {
+        LOG_DEBUG("[AVDT]%{public}s: media channel not open(state=%{public}u), drop packet, lcid(%{public}hu)",
+            __func__, transTbl->state, transTbl->lcid);
+        return AVDT_FAILED;
+    }
+    int16_t sendRet = L2CIF_SendData(sendLcid, mediaPacket, AvdtStreamSendDataCallback);
+    if (sendRet != 0) {
+        LOG_ERROR("[AVDT]%{public}s: L2CIF_SendData failed ret(%{public}d) lcid(%{public}hu)", __func__,
+            sendRet, sendLcid);
+    }
+    return AVDT_SUCCESS;
+}
+
+uint16_t AvdtActWriteReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
+{
+    LOG_DEBUG("[AVDT]%{public}s:", __func__);
+    if (streamCtrl == NULL || data == NULL) {
+        return AVDT_SUCCESS;
+    }
+    uint16_t Sequence = 0;
+    Packet *mediaPacket = AvdtBuildMediaPacket(streamCtrl, data, &Sequence);
+    if (mediaPacket == NULL) {
+        LOG_ERROR("[AVDT]%{public}s: build media packet failed, handle(%{public}hu), drop", __func__,
+            streamCtrl->handle);
+        return AVDT_BAD_PARAMS;
+    }
     AvdtTransChannel *transTbl = AvdtGetTransChTabByHandle(AVDT_CH_TYPE_STREAM, streamCtrl->handle);
     if (transTbl == NULL) {
-        LOG_ERROR("[AVDT]%{public}s: Not fine the transTbl", __func__);
-        return Ret;
+        LOG_ERROR("[AVDT]%{public}s: media channel not ready, drop", __func__);
+        PacketFree(mediaPacket);
+        return AVDT_FAILED;
     }
     /* pkt data debug print */
     AvdtPktDataPrint(mediaPacket);
-    L2CIF_SendData(transTbl->lcid, mediaPacket, AvdtStreamSendDataCallback);
+
+    uint16_t ret = AvdtSendMediaPacket(transTbl, mediaPacket, Sequence);
     PacketFree(mediaPacket);
-    return Ret;
+    return ret;
 }
 
 /**
@@ -1476,15 +1774,41 @@ uint16_t AvdtActStreamOpenReq(AvdtStreamCtrl *streamCtrl, AvdtEventData *data)
     }
     uint16_t Ret = AVDT_SUCCESS;
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(streamCtrl->sigHandle);
+    if (sigCtrl == NULL) {
+        LOG_ERROR("[AVDT]%{public}s: sigCtrl missing, handle(%{public}hu)", __func__, streamCtrl->handle);
+        return AVDT_BAD_PARAMS;
+    }
+
+    if (sigCtrl->ia != AVDT_ACP) {
+        if (AvdtGetTransChTabByHandle(AVDT_CH_TYPE_STREAM, streamCtrl->handle) != NULL) {
+            LOG_DEBUG("[AVDT]%{public}s: peer established transport channel, skip local connect", __func__);
+            return Ret;
+        }
+        LOG_DEBUG("[AVDT]%{public}s: peer has no transport channel yet, do local connect", __func__);
+    }
     AvdtTransChannel *transTbl = AvdtTransChTabAllocate(AVDT_CH_TYPE_STREAM, sigCtrl, streamCtrl);
     if (transTbl == NULL) {
-        /* Trace no resources parameter */
-        LOG_ERROR("[AVDT]%{public}s: AvdtTransChTabAllocate failed!", __func__);
-        return Ret;
+        LOG_ERROR("[AVDT]%{public}s: no trans channel resource, handle(%{public}hu)", __func__, streamCtrl->handle);
+        return AVDT_NO_RESOURCES;
     }
     transTbl->state = AVDT_TRANS_ST_CONNECTION;
-    /* L2CAP connect req */
-    L2CIF_ConnectReq(&sigCtrl->peerAddress, AVDT_PSM, AVDT_PSM, NULL, AvdtStreamConnectReqCallback);
+    uint16_t *streamHandleCtx = (uint16_t *)malloc(sizeof(uint16_t));
+    if (streamHandleCtx == NULL) {
+        LOG_ERROR("[AVDT]%{public}s: no memory for stream handle context, handle(%{public}hu)",
+            __func__, streamCtrl->handle);
+        AvdtTransChDeallocByStreamHandle(streamCtrl->handle);
+        return AVDT_NO_RESOURCES;
+    }
+    *streamHandleCtx = streamCtrl->handle;
+    int connRet = L2CIF_ConnectReq(&sigCtrl->peerAddress, AVDT_PSM, AVDT_PSM, streamHandleCtx,
+        AvdtStreamConnectReqCallback);
+    if (connRet != 0) {
+        LOG_ERROR("[AVDT]%{public}s: L2CIF_ConnectReq failed(%{public}d), rollback handle(%{public}hu)",
+            __func__, connRet, streamCtrl->handle);
+        free(streamHandleCtx);
+        AvdtTransChDeallocByStreamHandle(streamCtrl->handle);
+        return AVDT_FAILED;
+    }
     return Ret;
 }
 
@@ -1876,9 +2200,17 @@ void AvdtSecurityCheckCallback(uint16_t result, GapServiceSecurityInfo security,
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtSecurityCheckTskParam), 0, sizeof(AvdtSecurityCheckTskParam));
+    if (memset_s(param, sizeof(AvdtSecurityCheckTskParam), 0, sizeof(AvdtSecurityCheckTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+        free(param);
+        return;
+    }
     param->result = result;
-    (void)memcpy_s(&param->security, sizeof(GapServiceSecurityInfo), &security, sizeof(GapServiceSecurityInfo));
+    if (memcpy_s(&param->security, sizeof(GapServiceSecurityInfo), &security, sizeof(GapServiceSecurityInfo)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+        free(param);
+        return;
+    }
     param->context = context;
     if (AvdtAsyncProcess(AvdtSecurityCheckTsk, param)) {
         free(param);
@@ -1905,6 +2237,13 @@ void AvdtSecurityCheck(uint16_t result, GapServiceSecurityInfo security, void *c
     }
     if (result == AVDT_SUCCESS) {
         sigCtrl->isFailReport = false;
+        AvdtTransChannel *established = AvdtGetTransChTabByAddr(&sigCtrl->peerAddress, AVDT_CH_TYPE_SIG);
+        if (established != NULL && established->lcid != 0) {
+            /* Signalling channel already established (incoming/ACP side won the
+             * connect race); dialing again would double-bind the channel. */
+            LOG_INFO("[AvdtSigDiag] sig channel already established, skip connect req (by addr)");
+            return;
+        }
         /* open the signaling channel req */
         transTbl = AvdtTransChTabAllocate(AVDT_CH_TYPE_SIG, sigCtrl, NULL);
         if (transTbl == NULL) {
@@ -1919,8 +2258,12 @@ void AvdtSecurityCheck(uint16_t result, GapServiceSecurityInfo security, void *c
             __func__,
             AVDT_PSM,
             BT_ADDR_FMT_DSC(sigCtrl->peerAddress.addr));
-        if (L2CIF_ConnectReq(&sigCtrl->peerAddress, AVDT_PSM, AVDT_PSM, NULL, AvdtSignalConnectReqCallback)) {
-            LOG_DEBUG("[AVDT]%{public}s:L2CIF_ConnectReq failed)", __func__);
+        int connectRet = L2CIF_ConnectReq(&sigCtrl->peerAddress, AVDT_PSM, AVDT_PSM,
+            NULL, AvdtSignalConnectReqCallback);
+        if (connectRet != BT_SUCCESS) {
+            AvdtTransChDeallocByPtr(transTbl);
+            sigCtrl->lastRepairMs = 0;
+            LOG_ERROR("[AVDT]%{public}s: L2CIF_ConnectReq failed ret(%{public}d)", __func__, connectRet);
         }
     } else {
         if (!sigCtrl->isFailReport) {
@@ -1942,8 +2285,18 @@ void AvdtSignalConnectReqCallback(const BtAddr *addr, uint16_t lcid, int result,
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtSignalConnectReqTskParam), 0, sizeof(AvdtSignalConnectReqTskParam));
-    (void)memcpy_s(&param->addr, sizeof(BtAddr), addr, sizeof(BtAddr));
+    if (memset_s(param, sizeof(AvdtSignalConnectReqTskParam), 0, sizeof(AvdtSignalConnectReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+        free(context);
+        free(param);
+        return;
+    }
+    if (memcpy_s(&param->addr, sizeof(BtAddr), addr, sizeof(BtAddr)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+        free(context);
+        free(param);
+        return;
+    }
     param->lcid = lcid;
     param->result = result;
     param->context = context;
@@ -1964,10 +2317,25 @@ void AvdtSignalConnectReqTsk(void *context)
 void AvdtSignalConnectReq(const BtAddr *addr, uint16_t lcid, int result, void *context)
 {
     LOG_DEBUG("[AVDT]%{public}s:result(%{public}d), lcid(0x%x)", __func__, result, lcid);
+    if (result != BT_SUCCESS) {
+        LOG_ERROR("[AVDT]%{public}s: sig channel reconnect failed(result=%{public}d)", __func__, result);
+        AvdtTransChannel *stale = AvdtGetTransChTabByAddr(addr, AVDT_CH_TYPE_SIG);
+        if (stale != NULL && stale->lcid == 0) {
+            AvdtTransChDeallocByPtr(stale);
+        }
+        AvdtSigCtrl *sigCtrlFailed = AvdtGetSigCtrlByAddr(addr);
+        if (sigCtrlFailed != NULL) {
+            sigCtrlFailed->lastRepairMs = 0;
+        }
+        return;
+    }
     AvdtSigCtrl *sigCtrl = NULL;
     AvdtTransChannel *transTbl = AvdtGetTransChTabByAddr(addr, AVDT_CH_TYPE_SIG);
-    if (transTbl != NULL) {
+    if (transTbl != NULL && transTbl->state == AVDT_TRANS_ST_CONNECTION) {
         transTbl->lcid = lcid;
+    } else if (transTbl != NULL) {
+        LOG_ERROR("[AVDT]%{public}s: sig trans entry state(%{public}u) is not CONNECTION, skip lcid backfill",
+            __func__, transTbl->state);
     } else {
         LOG_ERROR("[AVDT]%{public}s:Can't find transport channel by bdAddr((%02x:%02x:%02x:%02x:%02x:%02x)",
             __func__,
@@ -1975,7 +2343,11 @@ void AvdtSignalConnectReq(const BtAddr *addr, uint16_t lcid, int result, void *c
     }
     sigCtrl = AvdtGetSigCtrlByAddr(addr);
     if (sigCtrl != NULL) {
-        sigCtrl->lcid = lcid;
+        if (transTbl != NULL && transTbl->state == AVDT_TRANS_ST_CONNECTION) {
+            sigCtrl->lcid = lcid;
+        } else if (transTbl == NULL) {
+            sigCtrl->lcid = lcid;
+        }
     } else {
         LOG_ERROR("[AVDT]%{public}s:Can't find control block by bdAddr((%02x:%02x:%02x:%02x:%02x:%02x)",
             __func__,
@@ -1990,14 +2362,26 @@ void AvdtStreamConnectReqCallback(const BtAddr *addr, uint16_t lcid, int result,
     AvdtStreamConnectReqTskParam *param = malloc(sizeof(AvdtStreamConnectReqTskParam));
     if (param == NULL) {
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
+        free(context);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtStreamConnectReqTskParam), 0, sizeof(AvdtStreamConnectReqTskParam));
-    (void)memcpy_s(&param->addr, sizeof(BtAddr), addr, sizeof(BtAddr));
+    if (memset_s(param, sizeof(AvdtStreamConnectReqTskParam), 0, sizeof(AvdtStreamConnectReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+        free(context);
+        free(param);
+        return;
+    }
+    if (memcpy_s(&param->addr, sizeof(BtAddr), addr, sizeof(BtAddr)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+        free(context);
+        free(param);
+        return;
+    }
     param->lcid = lcid;
     param->result = result;
     param->context = context;
     if (AvdtAsyncProcess(AvdtStreamConnectReqTsk, param)) {
+        free(param->context);
         free(param);
     }
     return;
@@ -2014,23 +2398,34 @@ void AvdtStreamConnectReqTsk(void *context)
 void AvdtStreamConnectReq(const BtAddr *addr, uint16_t lcid, int result, void *context)
 {
     LOG_DEBUG("[AVDT]%{public}s:result(%{public}d), lcid(0x%x)", __func__, result, lcid);
-    AvdtSigCtrl *sigCtrl = NULL;
-    AvdtTransChannel *transTbl = AvdtGetTransChTabByAddr(addr, AVDT_CH_TYPE_STREAM);
-    if (transTbl != NULL) {
-        transTbl->lcid = lcid;
-    } else {
-        LOG_ERROR("[AVDT]%{public}s:Can't find transport channel by bdAddr((%02x:%02x:%02x:%02x:%02x:%02x)",
-            __func__,
-            BT_ADDR_FMT_DSC(addr->addr));
+    uint16_t streamHandle = 0;
+    if (context != NULL) {
+        streamHandle = *((uint16_t *)context);
+        free(context);
     }
-    sigCtrl = AvdtGetSigCtrlByAddr(addr);
-    if (sigCtrl != NULL) {
-        sigCtrl->lcid = lcid;
-    } else {
-        LOG_ERROR("[AVDT]%{public}s:Can't find control block by bdAddr((%02x:%02x:%02x:%02x:%02x:%02x)",
-            __func__,
-            BT_ADDR_FMT_DSC(addr->addr));
+    AvdtTransChannel *transTbl = (streamHandle != 0) ?
+        AvdtGetTransChTabByHandle(AVDT_CH_TYPE_STREAM, streamHandle) :
+        AvdtGetTransChTabByAddr(addr, AVDT_CH_TYPE_STREAM);
+    if (result != 0) {
+        if (transTbl != NULL) {
+            LOG_WARN("[AVDT]%{public}s: connect failed(%{public}d), rollback stream handle(%{public}hu)",
+                __func__, result, transTbl->streamHandle);
+            AvdtTransChDeallocByStreamHandle(transTbl->streamHandle);
+        } else if (streamHandle != 0) {
+            LOG_WARN("[AVDT]%{public}s: connect failed(%{public}d), stream handle(%{public}hu) already released",
+                __func__, result, streamHandle);
+        } else {
+            LOG_WARN("[AVDT]%{public}s: connect failed(%{public}d), channel already released",
+                __func__, result);
+        }
+        return;
     }
+    if (transTbl == NULL) {
+        LOG_ERROR("[AVDT]%{public}s: success callback but transport channel already released",
+            __func__);
+        return;
+    }
+    transTbl->lcid = lcid;
     return;
 }
 
@@ -2056,7 +2451,11 @@ void AvdtStreamSendDataCallback(uint16_t lcid, int result)
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtStreamSendDataTskParam), 0, sizeof(AvdtStreamSendDataTskParam));
+    if (memset_s(param, sizeof(AvdtStreamSendDataTskParam), 0, sizeof(AvdtStreamSendDataTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+        free(param);
+        return;
+    }
     param->lcid = lcid;
     param->result = result;
     if (AvdtAsyncProcess(AvdtStreamSendDataTsk, param)) {
@@ -2067,7 +2466,7 @@ void AvdtStreamSendDataCallback(uint16_t lcid, int result)
 
 void AvdtStreamSendDataTsk(void *context)
 {
-    LOG_INFO("[AVDT]%{public}s", __func__);
+    LOG_DEBUG("[AVDT]%{public}s", __func__);
 
     AvdtStreamSendDataTskParam *param = (AvdtStreamSendDataTskParam *)context;
     AvdtStreamSendData(param->lcid, param->result);

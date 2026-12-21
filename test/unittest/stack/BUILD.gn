@@ -76,6 +76,8 @@ ohos_unittest("btfw_stack_device_test") {
   module_out_path = module_output_path
 
   sources = [
+    "stack_btm_acl_get_role_test.cpp",
+    "stack_l2cap_flushable_test.cpp",
     "stack_att_52_test.cpp",
     "stack_gap_le_5_1_interact_test.cpp",
     "stack_gap_le_5_1_test.cpp",

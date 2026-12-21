@@ -767,6 +767,8 @@ typedef struct {
     uint8_t packetType;
 } HciEnhancedFlushParam;
 
+#define HCI_ENHANCED_FLUSH_TYPE_AUTO_FLUSHABLE_ONLY 0x00
+
 // BLUETOOTH SPECIFICATION Version 5.0 | Vol 2, Part E
 // 7.3.67 Read Logical Link Accept Timeout Command
 #define HCI_READ_LOGICAL_LINK_ACCEPT_TIMEOUT MAKE_OPCODE(0x0061, HCI_COMMAND_OGF_CONTTOLLER_AND_BASEBAND)

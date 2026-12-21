@@ -113,6 +113,7 @@ enum {
 extern void AvdtSendSig(AvdtSigCtrl *sigCtrl);
 extern void AvdtMsgSendCmd(AvdtSigCtrl *sigCtrl, AvdtStreamCtrl *streamCtrl, uint8_t sigId, const AvdtMsg *avdtMsgData);
 extern void AvdtMsgSendRsp(AvdtSigCtrl *sigCtrl, AvdtStreamCtrl *streamCtrl, uint8_t sigId, const AvdtMsg *avdtMsgData);
+extern void AvdtEnsureSigChannel(AvdtSigCtrl *sigCtrl, const char *where);
 extern void AvdtMsgSendRej(AvdtSigCtrl *sigCtrl, uint8_t sigId, const AvdtMsg *avdtMsgData);
 extern void AvdtMsgSendGeneralRej(AvdtSigCtrl *sigCtrl, uint8_t sigId);
 
@@ -180,8 +181,8 @@ uint16_t AvdtParseDelayValue(uint8_t maxSB, uint8_t lowSB);
 /**
  * Parse confirm message
  */
-void AvdtParseGetCapRsp(AvdtCtrlData *data, const Packet *pkt);
-void AvdtParseGetConfigRsp(AvdtCtrlData *data, const Packet *pkt);
+uint8_t AvdtParseGetCapRsp(AvdtCtrlData *data, const Packet *pkt);
+uint8_t AvdtParseGetConfigRsp(AvdtCtrlData *data, const Packet *pkt);
 void AvdtParseDiscoverRsp(AvdtSigCtrl *sigCtrl, AvdtCtrlData *data, const Packet *pkt);
 void AvdtParseMsgAssembled(AvdtSigCtrl *sigCtrl, Packet *pkt);
 
@@ -195,6 +196,6 @@ uint8_t AvdtParseCategoryCodec(AvdtSepConfig *sepConfig, const Packet *pkt, uint
 uint8_t AvdtParseCategoryTrans(AvdtSepConfig *sepConfig, const Packet *pkt, uint16_t offset, uint8_t *data);
 uint8_t AvdtParseCategoryDelay(AvdtSepConfig *sepConfig, const Packet *pkt, uint16_t offset, uint8_t *data);
 uint8_t AvdtParseCategorySkip(const Packet *pkt, uint16_t offset);
-void AvdtParseCategory(AvdtCtrlData *data, const Packet *pkt);
+uint8_t AvdtParseCategory(AvdtCtrlData *data, const Packet *pkt);
 
 #endif /* AVDTP_MESSAGE_H */

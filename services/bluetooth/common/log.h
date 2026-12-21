@@ -89,16 +89,20 @@
 #define ASSERT(x)
 #endif
 
+#ifdef ASSERT_LOG
+#undef ASSERT_LOG
+#endif
+
 #ifdef DEBUG
 #include <assert.h>
-#define ASSERT_LOG(x, fmt, args...)                                        \
-    do {                                                                      \
-        if (!(x)) {                                                     \
-        HILOGE("assertion '" #x"' failed - " fmt, ##args); \
-        }                                                                       \
+#define ASSERT_LOG(x, fmt, ...)                                            \
+    do {                                                                   \
+        if (!(x)) {                                                        \
+            HILOGE("assertion '" #x "' failed - " fmt, ##__VA_ARGS__);     \
+        }                                                                  \
     } while (false)
 #else
-#define ASSERT_LOG(x, fmt, args...)
+#define ASSERT_LOG(x, fmt, ...)
 #endif
 
 #define LOG_VERBOSE(...) HILOG_DEBUG(LOG_CORE, __VA_ARGS__)

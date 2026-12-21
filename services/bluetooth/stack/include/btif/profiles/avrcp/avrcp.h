@@ -22,5 +22,17 @@
 #include "types/raw_address.h"
 #include "hardware/bt_rc.h"
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+const btrc_ctrl_interface_t *btif_avrcp_get_interface(void);
+
+void BtifAvrcpTgPostTask(void (*task)(void *), void *context);
+uint8_t BtifAvrcpTgGetConnId(const RawAddress *addr);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif // BTIF_PROFILES_AVRCP_AVRCP_H

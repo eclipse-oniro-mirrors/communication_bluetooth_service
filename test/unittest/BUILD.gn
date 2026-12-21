@@ -64,7 +64,7 @@ ohos_unittest("btfw_gatt_spp_unit_test") {
 group("unittest") {
   testonly = true
 
-  deps = []
+  deps = [ "//foundation/communication/bluetooth_service/test/unittest/stack:btfw_stack_unit_test" ]
 
   if (is_phone_product) {
     deps += [ ":btfw_gatt_spp_unit_test" ]

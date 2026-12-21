@@ -62,10 +62,15 @@ void AVDT_L2capConnectIndCallback(uint16_t lcid, uint8_t id, const L2capConnecti
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtL2capConnectIndCallbackTskParam), 0, sizeof(AvdtL2capConnectIndCallbackTskParam));
+    if (memset_s(param, sizeof(AvdtL2capConnectIndCallbackTskParam), 0,
+        sizeof(AvdtL2capConnectIndCallbackTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->lcid = lcid;
     param->id = id;
-    (void)memcpy_s(&param->info, sizeof(L2capConnectionInfo), info, sizeof(L2capConnectionInfo));
+    if (memcpy_s(&param->info, sizeof(L2capConnectionInfo), info, sizeof(L2capConnectionInfo)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+    }
     param->psm = psm;
     param->ctx = ctx;
     if (AvdtAsyncProcess(AvdtL2capConnectIndCallbackTsk, param)) {
@@ -89,12 +94,32 @@ void AvdtL2capConnectIndCallback(uint16_t lcid, uint8_t id, const L2capConnectio
         info->handle,
         lcid,
         BT_ADDR_FMT_DSC(info->addr.addr));
+
+    AvdtTransChannel *sigTrans = AvdtGetTransChTabByAddr((BtAddr *)&(info->addr), AVDT_CH_TYPE_SIG);
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByAddr((BtAddr *)&(info->addr));
+
     if (sigCtrl == NULL) {
+        LOG_INFO("[AvdtSigDiag] incoming psm 0x19 -> signalling (new session, lcid=%{public}u)", lcid);
         AvdtConnectSignalingIndication(lcid, id, info);
-    } else {
-        AvdtConnectStreamIndication(lcid, id, info, sigCtrl);
+        return;
     }
+    if (sigTrans == NULL || sigTrans->lcid == 0) {
+        if (sigTrans != NULL && sigTrans->state != AVDT_TRANS_ST_IDLE) {
+            LOG_WARN("[AvdtSigDiag] incoming psm 0x19 rejected, local sig connect in flight (state=%{public}u, "
+                "incoming lcid=%{public}u)", sigTrans->state, lcid);
+            L2CIF_ConnectRsp(lcid, id, L2CAP_NO_RESOURCES_AVAILABLE, 0, NULL);
+            return;
+        }
+        LOG_WARN("[AvdtSigDiag] incoming psm 0x19 -> signalling adopt (stale init-side, lcid=%{public}u)", lcid);
+        if (sigTrans != NULL) {
+            AvdtTransChDeallocByPtr(sigTrans);
+        }
+        AvdtConnectSignalingIndication(lcid, id, info);
+        return;
+    }
+    LOG_INFO("[AvdtSigDiag] incoming psm 0x19 -> stream (lcid=%{public}u sigLcid=%{public}u)",
+        lcid, sigTrans->lcid);
+    AvdtConnectStreamIndication(lcid, id, info, sigCtrl);
     return;
 }
 
@@ -115,8 +140,11 @@ void AvdtConnectSignalingIndication(uint16_t lcid, uint8_t id, const L2capConnec
 {
     LOG_INFO("[AVDT]%{public}s", __func__);
     GapSecChannel chlId = {0};
+
     /* signaling channel process */
-    AvdtCreateSEP((BtAddr *)&(info->addr));
+    if (AvdtGetSigCtrlByAddr((BtAddr *)&(info->addr)) == NULL) {
+        AvdtCreateSEP((BtAddr *)&(info->addr));
+    }
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByAddr((BtAddr *)&(info->addr));
     if (sigCtrl == NULL) {
         /* Trace: No resources */
@@ -175,6 +203,10 @@ void AvdtConnectSignalingIndication(uint16_t lcid, uint8_t id, const L2capConnec
 void AvdtConnectStreamIndication(uint16_t lcid, uint8_t id, const L2capConnectionInfo *info, AvdtSigCtrl *sigCtrl)
 {
     LOG_INFO("[AVDT]%{public}s", __func__);
+    if (sigCtrl == NULL) {
+        L2CIF_ConnectRsp(lcid, id, L2CAP_NO_RESOURCES_AVAILABLE, 0, NULL);
+        return;
+    }
     AvdtTransChannel *transTable = AvdtGetTransChTabByHandle(AVDT_CH_TYPE_SIG, sigCtrl->handle);
     if (transTable != NULL && transTable->state == AVDT_TRANS_ST_CONNECTION) {
         L2CIF_ConnectRsp(lcid, id, L2CAP_SOURCE_CID_ALREADY_ALLOCATED, 0, NULL);
@@ -186,7 +218,9 @@ void AvdtConnectStreamIndication(uint16_t lcid, uint8_t id, const L2capConnectio
     }
     AvdtStreamCtrl *streamCtrl = AvdtGetStreamCtrlByHandle(sigCtrl->streamHandle);
     if (streamCtrl == NULL) {
-        LOG_ERROR("[AVDT]%{public}s: AvdtGetStreamCtrlByHandle(%hu) Failed!", __func__, sigCtrl->streamHandle);
+        LOG_ERROR("[AVDT]%{public}s: no stream ctrl(sigHandle=%{public}hu), peer must discover/configure first",
+            __func__, sigCtrl->handle);
+        L2CIF_ConnectRsp(lcid, id, L2CAP_NO_RESOURCES_AVAILABLE, 0, NULL);
         return;
     }
     transTable = AvdtTransChTabAllocate(AVDT_CH_TYPE_STREAM, sigCtrl, streamCtrl);
@@ -231,9 +265,14 @@ void AVDT_L2capConnectCfmCallback(
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtL2capConnectCfmCallbackTskParam), 0, sizeof(AvdtL2capConnectCfmCallbackTskParam));
+    if (memset_s(param, sizeof(AvdtL2capConnectCfmCallbackTskParam), 0,
+        sizeof(AvdtL2capConnectCfmCallbackTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->lcid = lcid;
-    (void)memcpy_s(&param->info, sizeof(L2capConnectionInfo), info, sizeof(L2capConnectionInfo));
+    if (memcpy_s(&param->info, sizeof(L2capConnectionInfo), info, sizeof(L2capConnectionInfo)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+    }
     param->result = result;
     param->status = status;
     param->ctx = ctx;
@@ -350,10 +389,15 @@ void AVDT_L2capConfigIndCallback(uint16_t lcid, uint8_t id, const L2capConfigInf
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtL2capConfigIndCallbackTskParam), 0, sizeof(AvdtL2capConfigIndCallbackTskParam));
+    if (memset_s(param, sizeof(AvdtL2capConfigIndCallbackTskParam), 0,
+        sizeof(AvdtL2capConfigIndCallbackTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->lcid = lcid;
     param->id = id;
-    (void)memcpy_s(&param->cfg, sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo));
+    if (memcpy_s(&param->cfg, sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+    }
     param->ctx = ctx;
     if (AvdtAsyncProcess(AvdtL2capConfigIndCallbackTsk, param)) {
         free(param);
@@ -402,7 +446,9 @@ void AvdtConfigureIndication(uint16_t lcid, uint8_t id, const L2capConfigInfo *c
     LOG_INFO("[AVDT]%{public}s ", __func__);
     if (cfg->rfc.mode == L2CAP_BASIC_MODE) {
         L2capConfigInfo l2capCfg = {0};
-        (void)memcpy_s(&l2capCfg, sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo));
+        if (memcpy_s(&l2capCfg, sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo)) != EOK) {
+            LOG_ERROR("[AVDT] memcpy_s failed");
+        }
         if (cfg->mtu > AvdtGetMtu()) {
             transTable->peerMtu = AvdtGetMtu();
             l2capCfg.mtu = AvdtGetMtu();
@@ -439,10 +485,51 @@ void AvdtConfigureIndication(uint16_t lcid, uint8_t id, const L2capConfigInfo *c
  * @return        void
  *
  */
+
+static void AvdtConfigCompleteSigChannel(AvdtTransChannel *transTable, AvdtSigCtrl *sigCtrl, uint8_t *event)
+{
+    sigCtrl->lcid = transTable->lcid;
+    {
+        char sigDiag[96] = {0};
+        (void)snprintf_s(sigDiag, sizeof(sigDiag), sizeof(sigDiag) - 1,
+            "bind sig lcid=%u at ConfigComplete", transTable->lcid);
+        LOG_INFO("[AvdtSigDiag] %{public}s", sigDiag);
+    }
+    uint8_t stEvent;
+    if (sigCtrl->ia == AVDT_ACP) {
+        *event = AVDT_CONNECT_IND_EVT;
+        stEvent = AVDT_CONNECT_CMD_IND_EVENT;
+    } else {
+        *event = AVDT_CONNECT_CFM_EVT;
+        stEvent = AVDT_CONNECT_CMD_CFM_EVENT;
+    }
+    AvdtSigProcEvent(sigCtrl, stEvent, NULL);
+}
+
+static void AvdtConfigCompleteStreamChannel(AvdtTransChannel *transTable, AvdtSigCtrl *sigCtrl, uint8_t *event)
+{
+    *event = (sigCtrl->ia == AVDT_ACP) ? AVDT_OPEN_IND_EVT : AVDT_OPEN_CFM_EVT;
+    AvdtStreamCtrl *streamCtrl = AvdtGetStreamCtrlByHandle(transTable->streamHandle);
+    if (streamCtrl != NULL) {
+        AvdtStreamProcEvent(streamCtrl, AVDT_STREAM_OPEN_CMD_CFM_EVENT, NULL);
+    }
+}
+
+static void AvdtSetMediaChannelFlushable(const AvdtTransChannel *transTable)
+{
+    if (transTable->type != AVDT_CH_TYPE_STREAM) {
+        return;
+    }
+    LOG_DEBUG("[AVDT]%{public}s: media channel ready lcid(0x%04x) handle(%{public}hu)", __func__,
+        transTable->lcid, transTable->streamHandle);
+    int flushableResult = L2CIF_SetChannelFlushable(transTable->lcid, 1, NULL);
+    LOG_INFO("[AVDT]%{public}s: media channel lcid(0x%04x) set flushable, result(%{public}d)",
+        __func__, transTable->lcid, flushableResult);
+}
+
 void AvdtConfigComplete(AvdtTransChannel *transTable)
 {
     uint8_t event = 0;
-    uint8_t stEvent;
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(transTable->sigHandle);
     if (sigCtrl == NULL) {
         /* Trace: No resources */
@@ -451,33 +538,22 @@ void AvdtConfigComplete(AvdtTransChannel *transTable)
     }
     switch (transTable->type) {
         case AVDT_CH_TYPE_SIG:
-            if (sigCtrl->ia == AVDT_ACP) {
-                event = AVDT_CONNECT_IND_EVT;
-                stEvent = AVDT_CONNECT_CMD_IND_EVENT;
-            } else {
-                event = AVDT_CONNECT_CFM_EVT;
-                stEvent = AVDT_CONNECT_CMD_CFM_EVENT;
-            }
-            AvdtSigProcEvent(sigCtrl, stEvent, NULL);
+            AvdtConfigCompleteSigChannel(transTable, sigCtrl, &event);
             break;
         case AVDT_CH_TYPE_STREAM:
-            if (sigCtrl->ia == AVDT_ACP) {
-                event = AVDT_OPEN_IND_EVT;
-            } else {
-                event = AVDT_OPEN_CFM_EVT;
-            }
-            AvdtStreamCtrl *streamCtrl = AvdtGetStreamCtrlByHandle(transTable->streamHandle);
-            if (streamCtrl != NULL) {
-                AvdtStreamProcEvent(streamCtrl, AVDT_STREAM_OPEN_CMD_CFM_EVENT, NULL);
-            }
+            AvdtConfigCompleteStreamChannel(transTable, sigCtrl, &event);
             break;
         default:
             break;
     }
+
+    AvdtSetMediaChannelFlushable(transTable);
     transTable->state = AVDT_TRANS_ST_COMPLETE;
     AvdtCtrlData confirmData = {0};
     confirmData.connectCfm.errCode = AVDT_SUCCESS;
-    confirmData.connectCfm.mtu = transTable->peerMtu;
+
+    confirmData.connectCfm.mtu =
+        (transTable->type == AVDT_CH_TYPE_STREAM) ? transTable->peerMtu : 0;
     AvdtCtrlEvtCallback(sigCtrl, transTable->streamHandle, &sigCtrl->peerAddress, event, &confirmData, sigCtrl->role);
     return;
 }
@@ -502,9 +578,14 @@ void AVDT_L2capConfigCfmCallback(uint16_t lcid, const L2capConfigInfo *cfg, uint
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtL2capConfigCfmCallbackTskParam), 0, sizeof(AvdtL2capConfigCfmCallbackTskParam));
+    if (memset_s(param, sizeof(AvdtL2capConfigCfmCallbackTskParam), 0,
+        sizeof(AvdtL2capConfigCfmCallbackTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->lcid = lcid;
-    (void)memcpy_s(&param->cfg, sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo));
+    if (memcpy_s(&param->cfg, sizeof(L2capConfigInfo), cfg, sizeof(L2capConfigInfo)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+    }
     param->result = result;
     param->ctx = ctx;
     if (AvdtAsyncProcess(AvdtL2capConfigCfmCallbackTsk, param)) {
@@ -579,8 +660,11 @@ void AVDT_L2capDisconnectIndCallback(uint16_t lcid, uint8_t id, void *ctx)
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(
-        param, sizeof(AvdtL2capDisconnectIndCallbackTskParam), 0, sizeof(AvdtL2capDisconnectIndCallbackTskParam));
+    if (memset_s(
+        param, sizeof(AvdtL2capDisconnectIndCallbackTskParam), 0,
+            sizeof(AvdtL2capDisconnectIndCallbackTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->lcid = lcid;
     param->id = id;
     param->ctx = ctx;
@@ -607,6 +691,8 @@ void AvdtL2capDisconnectIndCallback(uint16_t lcid, uint8_t id, void *ctx)
         /* Trace no resources */
         return;
     }
+
+
     switch (transTable->type) {
         case AVDT_CH_TYPE_SIG: {
             AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(transTable->sigHandle);
@@ -652,8 +738,11 @@ void AVDT_L2capDisconnectCfmCallback(uint16_t lcid, void *ctx)
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(
-        param, sizeof(AvdtL2capDisconnectCfmCallbackTskParam), 0, sizeof(AvdtL2capDisconnectCfmCallbackTskParam));
+    if (memset_s(
+        param, sizeof(AvdtL2capDisconnectCfmCallbackTskParam), 0,
+            sizeof(AvdtL2capDisconnectCfmCallbackTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->lcid = lcid;
     param->ctx = ctx;
     if (AvdtAsyncProcess(AvdtL2capDisconnectCfmCallbackTsk, param)) {
@@ -679,6 +768,7 @@ void AvdtL2capDisconnectCfmCallback(uint16_t lcid, void *ctx)
         LOG_ERROR("[AVDT]%{public}s:AvdtGetTransChTabByLcid(0x%x) Failed!!", __func__, lcid);
         return;
     }
+
     switch (transTable->type) {
         case AVDT_CH_TYPE_SIG: {
             AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByHandle(transTable->sigHandle);
@@ -721,8 +811,10 @@ void AVDT_L2capReadDataIndCallback(uint16_t lcid, Packet *packet, void *ctx)
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(
-        param, sizeof(AvdtL2capReadDataIndCallbackTskParam), 0, sizeof(AvdtL2capReadDataIndCallbackTskParam));
+    if (memset_s(
+        param, sizeof(AvdtL2capReadDataIndCallbackTskParam), 0, sizeof(AvdtL2capReadDataIndCallbackTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->lcid = lcid;
     param->packet = PacketRefMalloc(packet);
     param->ctx = ctx;
@@ -843,9 +935,13 @@ void AvdtRevSecurityCheckCallback(uint16_t result, GapServiceSecurityInfo securi
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtRevSecurityCheckTskParam), 0, sizeof(AvdtRevSecurityCheckTskParam));
+    if (memset_s(param, sizeof(AvdtRevSecurityCheckTskParam), 0, sizeof(AvdtRevSecurityCheckTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->result = result;
-    (void)memcpy_s(&param->security, sizeof(GapServiceSecurityInfo), &security, sizeof(GapServiceSecurityInfo));
+    if (memcpy_s(&param->security, sizeof(GapServiceSecurityInfo), &security, sizeof(GapServiceSecurityInfo)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+    }
     param->context = context;
     if (AvdtAsyncProcess(AvdtRevSecurityCheckTsk, param)) {
         free(param);
@@ -896,10 +992,12 @@ void AVDT_L2capDisconnectAbnormalCallback(uint16_t lcid, uint8_t reason, void *c
         LOG_ERROR("[AVDT] %{public}s: memory malloc failed", __func__);
         return;
     }
-    (void)memset_s(param,
+    if (memset_s(param,
         sizeof(AvdtL2capDisconnectAbnormalCallbackTskParam),
         0,
-        sizeof(AvdtL2capDisconnectAbnormalCallbackTskParam));
+        sizeof(AvdtL2capDisconnectAbnormalCallbackTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->lcid = lcid;
     param->reason = reason;
     param->ctx = ctx;
@@ -925,6 +1023,7 @@ void AvdtL2capDisconnectAbnormalCallback(uint16_t lcid, uint8_t reason, void *ct
         LOG_ERROR("[AVDT]%{public}s: AvdtGetTransChTabByLcid(0x%x) Failed", __func__, lcid);
         return;
     }
+
     switch (transTable->type) {
         case AVDT_CH_TYPE_SIG: {
             AvdtL2capDisconnectAbnormalSignle(transTable, reason);

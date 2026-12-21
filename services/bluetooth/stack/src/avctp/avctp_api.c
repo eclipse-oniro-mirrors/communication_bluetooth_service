@@ -23,18 +23,18 @@
 #include "securec.h"
 
 /*****************************************************************************
- * Globle Data  Define
+ * Exported Functions Define
  ****************************************************************************/
 /*
  * Function:    AVCT_Register
  * Description: This is the system level registration function for the AVCTP
- *              protocol. This function initializes AVCTP protocal and prepares
+ *              protocol. This function initializes AVCTP protocol and prepares
  *              the protocol stack for its use.  This function must be called
  *              once by the system before the other functions of the API can be
  *              used.
- * param[in]    mtu        max transcation unit for control
- * param[in]    mtuBr      max transcation unit for browser
- * param[in]    role       CT/TG
+ * Param[in]    mtu        max transaction unit for control
+ * Param[in]    mtuBr      max transaction unit for browser
+ * Param[in]    role       CT/TG
  * Return:      void
  */
 void AVCT_Register(uint16_t mtu, uint16_t mtuBr, uint16_t role)
@@ -86,7 +86,7 @@ void AvctRegister(uint16_t mtu, uint16_t mtuBr, uint16_t role)
  * Description  This function is called to deregister AVCTP protocol.
  *              It is called when AVCTP is no longer being used by any
  *              application in the system. All connections must be
- *              disconned in advance.
+ *              disconnected in advance.
  * Param[in]    void
  * Return       void
  */
@@ -136,19 +136,23 @@ void AvctDeregister(void)
  *              AVCT.ICS #Table 2/11 3/11 Connect Request
  *              AVCT.ICS #Table 3/9 Event register for connection request.
  *              AVCT Profile #11.2.1 #11.1
- * Param[in]   *connParam  oint to the info of the connection request.
- *              Such as the Role、Profile ID、Callback func point.
+ * Param[in]   *connParam  Point to the info of the connection request.
+ *              Such as the Role, Profile ID, Callback func point.
  * Param[in]   peerAddr  The peer address to be connected.
- * Param[out]  *connId    Poit to the handle of the connected channel
+ * Param[out]  *connId    Point to the handle of the connected channel
  * Return      AVCT_SUCCESS if successful, otherwise error.
  */
 uint16_t AVCT_ConnectReq(uint8_t *connId, const AvctConnectParam *connParam, const BtAddr *peerAddr)
 {
+    uint16_t ret = AVCT_FAILED;
+    if (connId == NULL || connParam == NULL || peerAddr == NULL) {
+        LOG_ERROR("[AVCT] %{public}s: invalid parameter", __func__);
+        return ret;
+    }
     LOG_INFO("[AVCT] %{public}s: peerAddr is (%x:%x:%x:%x:%x:%x) role(%hhu)",
         __func__,
         BT_ADDR_FMT_ASC(peerAddr->addr),
         connParam->role);
-    uint16_t ret = AVCT_FAILED;
     Event *event = EventCreate(true);
     AvctConnectReqTskParam *param = malloc(sizeof(AvctConnectReqTskParam));
     if (param == NULL) {
@@ -251,12 +255,12 @@ uint16_t AvctDisconnectReq(uint8_t connId)
 /*
  * Function     AVCT_SendMsgReq
  *
- * Description  This function is called to send an  message to the channel.
+ * Description  This function is called to send a message to the channel.
  *              AVCT.ICS #Table 2/13 3/13 Send Message
  *              AVCT.ICS #Table 3/10 Event register for message  reception.
  *              AVCT Profile #11.2.3 #11.2.4 #11.1
- * Pram[in]     connId The id of the connection channel which is the message to
- *              be send.
+ * Param[in]     connId The id of the connection channel which is the message to
+ *              be sent.
  * Param[in]    label   Message label from application
  * Param[in]    cr      command/response
  * Param[in]    msg   Message data point
@@ -278,7 +282,13 @@ uint16_t AVCT_SendMsgReq(uint8_t connId, uint8_t label, uint8_t cr, const Packet
     param->connId = connId;
     param->label = label;
     param->cr = cr;
-    param->msg = PacketRefMalloc((Packet *)msg);
+    param->msg = PacketRefMalloc(msg);
+    if (param->msg == NULL) {
+        LOG_ERROR("[AVCT] %{public}s: PacketRefMalloc failed", __func__);
+        free(param);
+        EventDelete(event);
+        return AVCT_ERR_NO_RESOURCES;
+    }
     if (!AvctAsyncProcess(AvctSendMsgReqTsk, param)) {
         EventWait(event, WAIT_TIME);
         ret = param->ret;
@@ -407,9 +417,10 @@ uint16_t AvctBrConnectReq(uint8_t connId, uint8_t role)
 
 /*
  * Function     AVCT_BrDisconnectReq
- * Description  Remove an AVCTP browser connection. If this is the last
- *              connection to a peer the L2CAP channel for AVCTP will be closed.
- * param[in]    connId   The connection channel id
+ * Description  Remove an AVCTP browse-channel connection. The browse channel
+ *              uses its own L2CAP channel on AVCT_BR_PSM, independent of the
+ *              control channel; closing it never closes the control channel.
+ * Param[in]    connId   The connection channel id
  * Return       AVCT_SUCCESS if successful, otherwise error.
  */
 uint16_t AVCT_BrDisconnectReq(uint8_t connId)
@@ -452,12 +463,11 @@ uint16_t AvctBrDisconnectReq(uint8_t connId)
 
 /*
  * Function     AVCT_BrSendMsgReq
- * Description  This function is called to send an  message to the channel.
- *              AVCT.ICS #Table 2/13 3/13 Send Message
- *              AVCT.ICS #Table 3/10 Event register for message  reception.
- *              AVCT Profile #11.2.3 #11.2.4 #11.1
+ * Description  Send a message on the browse channel (its own L2CAP channel on
+ *              AVCT_BR_PSM). Browse-channel signalling has its own entries in
+ *              the AVCT ICS; the control-channel tables do not apply here.
  * Param[in]    connId The id of the connection channel which is the message to
- *              be send.
+ *              be sent.
  * Param[in]    label   Message label from application
  * Param[in]    cr      command/response
  * Param[in]    msg   Message data point
@@ -479,7 +489,13 @@ uint16_t AVCT_BrSendMsgReq(uint8_t connId, uint8_t label, uint8_t cr, const Pack
     param->connId = connId;
     param->label = label;
     param->cr = cr;
-    param->msg = PacketRefMalloc((Packet *)msg);
+    param->msg = PacketRefMalloc(msg);
+    if (param->msg == NULL) {
+        LOG_ERROR("[AVCT] %{public}s: PacketRefMalloc failed", __func__);
+        free(param);
+        EventDelete(event);
+        return AVCT_ERR_NO_RESOURCES;
+    }
     if (!AvctAsyncProcess(AvctBrSendMsgReqTsk, param)) {
         EventWait(event, WAIT_TIME);
         ret = param->ret;
@@ -531,7 +547,7 @@ uint16_t AvctBrSendMsgReq(uint8_t connId, uint8_t label, uint8_t cr, const Packe
 /*
  * Function     AVCT_BrGetPeerMtu
  * Description  This function is called to get the mtu of the browser channel.
- * Pram[in]     connId   The id of the connection channel.
+ * Param[in]     connId   The id of the connection channel.
  * Return       MTU size.
  */
 uint16_t AVCT_BrGetPeerMtu(uint8_t connId)
@@ -552,8 +568,8 @@ uint16_t AVCT_BrGetPeerMtu(uint8_t connId)
  * Function     AvctConnectInitiate
  * Description  Connect for initiate role
  * Param[out]  *cbConn    connection
- * Param[in]   *connParam  oint to the info of the connection request.
- *              Such as the Role、Profile ID、Callback func point.
+ * Param[in]   *connParam  Point to the info of the connection request.
+ *              Such as the Role, Profile ID, Callback func point.
  * Param[in]   peerAddr  The peer address to be connected.
  * Return      AVCT_SUCCESS if successful, otherwise error.
  */
@@ -582,6 +598,16 @@ uint16_t AvctConnectInitiate(AvctCbConn *cbConn, const AvctConnectParam *connPar
         if (AvctGetCbConnByPid(cbDev, connParam->pid)) {
             LOG_ERROR("[AVCT]pid is in used !");
             ret = AVCT_ERR_PID_USED;
+        } else {
+            cbCtrl = cbDev->cbCtrl;
+            if (cbCtrl == NULL) {
+                cbCtrl = AvctCbChAlloc();
+                if (cbCtrl == NULL) {
+                    LOG_ERROR("[AVCT]AvctCbChAlloc Failed!");
+                    AvctCbConnDealloc(cbConn);
+                    ret = AVCT_ERR_NO_RESOURCES;
+                }
+            }
         }
     }
     if (ret == AVCT_SUCCESS) {
@@ -597,7 +623,7 @@ uint16_t AvctConnectInitiate(AvctCbConn *cbConn, const AvctConnectParam *connPar
 }
 /*
  * Function     AvctDisconnect
- * Description  Disconnet request
+ * Description  Disconnect request
  * Param[out]   *cbConn  connection
  * Param[in]    connId   connection ID.
  * Param[in]    type     connection type.

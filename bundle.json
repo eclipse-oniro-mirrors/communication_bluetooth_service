@@ -52,10 +52,13 @@
         "openssl",
         "c_utils",
         "drivers_interface_bluetooth",
+        "ffmpeg",
         "hdf_core",
         "ipc",
         "hitrace",
-        "googletest"
+        "googletest",
+        "libxml2",
+        "resource_management"
       ],
       "third_party": []
     },

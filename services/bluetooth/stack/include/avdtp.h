@@ -178,7 +178,7 @@ extern "C" {
 typedef struct {
     uint8_t errCode;   // error code
     uint8_t category;  // category
-} AvdtCatetory;
+} AvdtCategory;
 
 /**
  * SEP information. transportred during the discovery procedure.
@@ -564,12 +564,17 @@ BTSTACK_API uint16_t AVDT_OpenReq(uint16_t handle, uint8_t *transLabel);
 /**
  *
  * @brief       Function AVDT_OpenRsp(Retain)
- * @details     Respond to an open request from ACP.
+ * @details     Acceptance bookkeeping for an open request from ACP. The actual
+ *              OPEN response is sent automatically by the stream state machine
+ *              (CONFIG state handles OPEN_CMD via AvdtActOpenInd); this API only
+ *              validates the handle and therefore cannot be used to reject an
+ *              open. A reject path would require state-machine changes.
  *              AVDTP.ICS #Table 11-1, 11b-1 Open stream response
  * @param[in]   handle        Handle of stream
- * @param[in]   transLabel    Label of this message
- * @param[in]   errCode       Error code
- * @return      AVDT_SUCCESS if successful, otherwise error.
+ * @param[in]   transLabel    Transaction label, must be non-zero.
+ * @param[in]   errCode       Unused (kept for API compatibility)
+ * @return      AVDT_SUCCESS if the handle is valid, AVDT_BAD_HANDLE if the handle is invalid,
+ *              otherwise AVDT_BAD_PARAMS if transLabel is zero.
  *
  */
 BTSTACK_API uint16_t AVDT_OpenRsp(uint16_t handle, uint8_t transLabel, uint8_t errCode);
@@ -601,7 +606,7 @@ BTSTACK_API uint16_t AVDT_SetConfigReq(uint16_t handle, uint8_t seid, AvdtSepCon
  * @return      AVDT_SUCCESS if successful, otherwise error.
  *
  */
-BTSTACK_API uint16_t AVDT_SetConfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory category);
+BTSTACK_API uint16_t AVDT_SetConfigRsp(uint16_t handle, uint8_t transLabel, AvdtCategory category);
 
 /**
  *
@@ -725,7 +730,7 @@ BTSTACK_API uint16_t AVDT_ReconfigReq(uint16_t handle, AvdtSepConfig *cfg, uint8
  * @return      AVDT_SUCCESS if successful, otherwise error.
  *
  */
-BTSTACK_API uint16_t AVDT_ReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory category);
+BTSTACK_API uint16_t AVDT_ReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCategory category);
 
 /**
  *
@@ -784,7 +789,6 @@ BTSTACK_API uint16_t AVDT_DisconnectReq(const BtAddr *bdAddr);
  *              AVDTP.ICS #Table 9-2, 9b-2 Establish signaling channel
  * @param[in]   bdAddr       Peer device address
  * @param[in]   errCode      Error code
- * @return      AVDT_SUCCESS if successful, otherwise error.
  *
  */
 BTSTACK_API uint16_t AVDT_DisconnectRsp(const BtAddr *bdAddr, uint8_t errCode);
@@ -794,7 +798,6 @@ BTSTACK_API uint16_t AVDT_DisconnectRsp(const BtAddr *bdAddr, uint8_t errCode);
  * @brief       Function AVDT_GetL2capChannel(Retain)
  * @details     Get the L2CAP CID used by the handle.
  * @param[in]   handle       Handle of stream
- * @return      return channel id if successful, otherwise 0.
  *
  */
 BTSTACK_API uint16_t AVDT_GetL2capChannel(uint16_t handle);

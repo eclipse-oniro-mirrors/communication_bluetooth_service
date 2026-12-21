@@ -111,8 +111,9 @@ struct CorePairingManager::State {
     std::map<std::string, bt_bond_state_t> bondStates;
     std::map<std::string, PeerIoInfo> peerIoCapabilities;
     bool authCallbackRegistered = false;
-    bool bondStoreLoaded = false;
-    bool pairedStoreLoaded = false;
+    std::atomic<bool> bondStoreLoaded{false};
+    std::atomic<bool> pairedStoreLoaded{false};
+    std::mutex storeLoadMutex;
     GapAuthenticationCallback authCallbacks = {};
     GapLePairCallback lePairCallbacks = {};
     GapLeSecurityCallback leSecurityCallbacks = {};

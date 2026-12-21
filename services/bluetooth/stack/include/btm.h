@@ -321,6 +321,15 @@ int BTSTACK_API BTM_ReadRssi(const BtAddr *addr);
 #define BTM_ROLE_SLAVE 0x01
 
 /**
+ * @brief Get the role of a BR/EDR connection.
+ *
+ * @param addr The address of the remote device.
+ * @param role Output role of the local device, BTM_ROLE_MASTER or BTM_ROLE_SLAVE.
+ * @return Returns <b>BT_SUCCESS</b> if the role is returned, otherwise the operation fails.
+ */
+int BTSTACK_API BTM_GetRole(const BtAddr *addr, uint8_t *role);
+
+/**
  * @brief Switch role for a BR/EDR connection.
  *
  * @param addr The address device.

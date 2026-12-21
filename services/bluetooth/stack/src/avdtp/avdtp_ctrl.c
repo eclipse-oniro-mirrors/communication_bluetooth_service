@@ -20,6 +20,11 @@
 #include "btm/btm_thread.h"
 #include "log.h"
 #include "securec.h"
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <stdbool.h>
+#include <errno.h>
 
 /**
  * Action function list
@@ -484,7 +489,7 @@ const uint8_t AVDT_STREAM_ST_OPEN[][AVDT_STREAM_NUM_COLS] = {
     /* AVDT_DELAY_CMD_CFM_EVENT */
     {AVDT_DELAY_CFM, AVDT_OPEN_ST},
     /* AVDT_WRITE_CMD_REQ_EVENT */
-    {AVDT_SSM_IGNORE, AVDT_OPEN_ST},
+    {AVDT_WRITE_REQ, AVDT_OPEN_ST},
     /* AVDT_WRITE_CMD_CFM_EVENT */
     {AVDT_SSM_IGNORE, AVDT_OPEN_ST},
     /* AVDT_READ_CMD_IND_EVENT */
@@ -925,11 +930,14 @@ const AVDT_SIG_ST_TBL AVDT_SIG_TBL[] = {AVDT_SIG_ST_IDLE, AVDT_SIG_ST_CONFIG, AV
 void AvdtControlBlockInit(void)
 {
     LOG_DEBUG("[AVDT]%{public}s:", __func__);
-    (void)memset_s(&g_avdtCb, sizeof(AvdtCB), 0, sizeof(AvdtCB));
+    if (memset_s(&g_avdtCb, sizeof(AvdtCB), 0, sizeof(AvdtCB)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     g_avdtCb.streamAction = AVDT_STREAM_ACTION;
     g_avdtCb.sigAction = AVDT_SIG_ACTION;
     g_avdtCb.avdtRegisted = false;
     g_avdtCb.sepRegisted = false;
+    AvdtSsrcTableReset();
     for (int j = 0; j < AVDT_MAX_NUM_SEP; j++) {
         g_avdtCb.streamHandles[j].handle = j + 1;
     }
@@ -1046,6 +1054,27 @@ AvdtSigCtrl *AvdtGetSigCtrlByHandle(uint16_t handle)
     return sigCtrl;
 }
 
+static uint8_t AvdtGetLocalEndpointRole(void)
+{
+    uint8_t role = AVDT_ROLE_SNK;
+    bool roleKnown = false;
+
+    for (int i = 0; i < AVDT_NUM_SEPS; i++) {
+        if (!g_avdtCb.localSEP[i].isExited) {
+            continue;
+        }
+        uint8_t sepType = g_avdtCb.localSEP[i].localConfigure.sepType;
+        if (!roleKnown) {
+            role = sepType;
+            roleKnown = true;
+        } else if (role != sepType) {
+            LOG_WARN("[AVDT]%{public}s: local endpoints cover both roles, use sink role", __func__);
+            return AVDT_ROLE_SNK;
+        }
+    }
+    return role;
+}
+
 /**
  *
  * @brief        AvdtSigCtrlAllocate
@@ -1068,12 +1097,18 @@ AvdtSigCtrl *AvdtSigCtrlAllocate(const BtAddr *bdAddr, uint8_t role)
         if (sigCtrl == NULL) {
             continue;
         }
-        (void)memset_s(sigCtrl, sizeof(AvdtSigCtrl), 0, sizeof(AvdtSigCtrl));
+        if (memset_s(sigCtrl, sizeof(AvdtSigCtrl), 0, sizeof(AvdtSigCtrl)) != EOK) {
+            LOG_ERROR("[AVDT] memset_s failed");
+        }
         sigCtrl->peerAddress = *bdAddr;
         if (role == AVDT_ROLE_SRC) {
             sigCtrl->role = AVDT_ROLE_SRC;
-        } else {
+        } else if (role == AVDT_ROLE_SNK) {
             sigCtrl->role = AVDT_ROLE_SNK;
+        } else {
+            sigCtrl->role = AvdtGetLocalEndpointRole();
+            LOG_WARN("[AVDT]%{public}s: incoming session without role, use local endpoint role(%hhu)", __func__,
+                sigCtrl->role);
         }
         sigCtrl->state = AVDT_SIG_IDLE_ST;
         sigCtrl->handle = AvdtAssignSigHandle();
@@ -1160,6 +1195,9 @@ AvdtStreamCtrl *AvdtStreamCtrlAllocate(AvdtSigCtrl *sigCtrl, uint16_t codecIndex
                 sigCtrl->streamCtrl[i].isAllocated = true;
                 sigCtrl->streamCtrl[i].codecIndex = codecIndex;
                 sigCtrl->streamCtrl[i].sigHandle = sigCtrl->handle;
+                sigCtrl->streamCtrl[i].lastStartReqMs = 0;
+                sigCtrl->streamCtrl[i].markerSent = 0;
+                sigCtrl->streamCtrl[i].peerAddress = sigCtrl->peerAddress;
                 LOG_DEBUG("[AVDT]%{public}s:create stream handle %hu [stream Index:%{public}d] [SepType:%hhu]",
                     __func__,
                     streamCtrl->handle,
@@ -1192,8 +1230,10 @@ void AvdtStreamCtrlDeallocByHandle(AvdtSigCtrl *sigCtrl, uint16_t handle)
             }
             sigCtrl->streamCtrl[i].isUsed = false;
             sigCtrl->streamCtrl[i].state = AVDT_IDLE_ST;
+            sigCtrl->streamCtrl[i].markerSent = 0;
         }
     }
+    AvdtSsrcReleaseByStreamHandle(handle);
     return;
 }
 /**
@@ -1214,6 +1254,7 @@ void AvdtStreamCtrlDeallocAll(AvdtSigCtrl *sigCtrl)
                 PacketFree(sigCtrl->streamCtrl[i].pkt);
                 sigCtrl->streamCtrl[i].pkt = NULL;
             }
+            AvdtSsrcReleaseByStreamHandle(sigCtrl->streamCtrl[i].handle);
             AvdtFreeStreamHandle(sigCtrl->streamCtrl[i].handle);
             sigCtrl->streamCtrl[i].isAllocated = false;
             sigCtrl->streamCtrl[i].isUsed = false;
@@ -1243,13 +1284,19 @@ AvdtTransChannel *AvdtTransChTabAllocate(uint8_t type, AvdtSigCtrl *sigCtrl, Avd
         if (transCh == NULL) {
             continue;
         }
+        if (memset_s(transCh, sizeof(AvdtTransChannel), 0, sizeof(AvdtTransChannel)) != EOK) {
+            LOG_ERROR("[AVDT] memset_s failed");
+            free(transCh);
+            continue;
+        }
         g_avdtCb.transTable[i] = transCh;
-        (void)memset_s(g_avdtCb.transTable[i], sizeof(AvdtTransChannel), 0, sizeof(AvdtTransChannel));
         /* set the information ralted channel ctrl and stream ctrl */
         g_avdtCb.transTable[i]->type = type;
         g_avdtCb.transTable[i]->cfgFlags = 0;
         g_avdtCb.transTable[i]->lcid = 0;
-        (void)memcpy_s(&g_avdtCb.transTable[i]->addr, sizeof(BtAddr), &sigCtrl->peerAddress, sizeof(BtAddr));
+        if (memcpy_s(&g_avdtCb.transTable[i]->addr, sizeof(BtAddr), &sigCtrl->peerAddress, sizeof(BtAddr)) != EOK) {
+            LOG_ERROR("[AVDT] memcpy_s failed");
+        }
         if (type == AVDT_CH_TYPE_SIG) {
             g_avdtCb.transTable[i]->sigHandle = sigCtrl->handle;
         } else {
@@ -1315,6 +1362,33 @@ AvdtTransChannel *AvdtGetTransChTabByAddr(const BtAddr *bdAddr, uint8_t type)
  * @return       The pointer of the transcation channel
  *
  ******************************************************************************/
+
+uint8_t AvdtIsSigAceptor(const BtAddr *bdAddr)
+{
+    AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByAddr(bdAddr);
+    if (sigCtrl != NULL && sigCtrl->ia == AVDT_ACP && sigCtrl->lcid != 0) {
+        return 1;
+    }
+
+    return (AvdtGetSigLcidByAddr(bdAddr) != 0) ? 1 : 0;
+}
+
+uint16_t AvdtGetSigLcidByAddr(const BtAddr *bdAddr)
+{
+    if (bdAddr == NULL) {
+        return 0;
+    }
+    AvdtTransChannel *transTable = AvdtGetTransChTabByAddr(bdAddr, AVDT_CH_TYPE_SIG);
+    if (transTable != NULL && transTable->lcid != 0) {
+        return transTable->lcid;
+    }
+    AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByAddr(bdAddr);
+    if (sigCtrl != NULL && sigCtrl->lcid != 0) {
+        return sigCtrl->lcid;
+    }
+    return 0;
+}
+
 AvdtTransChannel *AvdtGetTransChTabByHandle(uint8_t type, uint16_t handle)
 {
     LOG_DEBUG("[AVDT]%{public}s: handle(%hu) type(%hhu)", __func__, handle, type);
@@ -1373,6 +1447,37 @@ void AvdtTransChDeallocAll(void)
         if (g_avdtCb.transTable[i] != NULL) {
             free(g_avdtCb.transTable[i]);
             g_avdtCb.transTable[i] = NULL;
+        }
+    }
+    return;
+}
+
+void AvdtTransChDeallocByStreamHandle(uint16_t handle)
+{
+    LOG_DEBUG("[AVDT]%{public}s: streamHandle(%{public}hu)", __func__, handle);
+    for (int i = 0; i < AVDT_CH_TABLE_SIZE; i++) {
+        if ((g_avdtCb.transTable[i] != NULL) &&
+            (g_avdtCb.transTable[i]->type == AVDT_CH_TYPE_STREAM) &&
+            (g_avdtCb.transTable[i]->streamHandle == handle)) {
+            free(g_avdtCb.transTable[i]);
+            g_avdtCb.transTable[i] = NULL;
+            break;
+        }
+    }
+    return;
+}
+
+void AvdtTransChDeallocByPtr(AvdtTransChannel *transCh)
+{
+    if (transCh == NULL) {
+        return;
+    }
+    LOG_DEBUG("[AVDT]%{public}s: dealloc trans channel entry", __func__);
+    for (int i = 0; i < AVDT_CH_TABLE_SIZE; i++) {
+        if (g_avdtCb.transTable[i] == transCh) {
+            free(g_avdtCb.transTable[i]);
+            g_avdtCb.transTable[i] = NULL;
+            break;
         }
     }
     return;
@@ -1481,6 +1586,9 @@ void AvdtFreeSigCtrlByHandle(uint16_t handle)
     for (int i = 0; i < AVDT_NUM_LINKS; i++) {
         if ((g_avdtCb.sigCtrl[i] != NULL) && handle == g_avdtCb.sigCtrl[i]->handle) {
             AvdtFreeSigHandle(g_avdtCb.sigCtrl[i]->handle);
+            for (int j = 0; j < AVDT_NUM_SEPS; j++) {
+                AvdtSsrcReleaseByStreamHandle(g_avdtCb.sigCtrl[i]->streamCtrl[j].handle);
+            }
             if (g_avdtCb.sigCtrl[i]->currentMsg != NULL) {
                 PacketFree(g_avdtCb.sigCtrl[i]->currentMsg);
                 g_avdtCb.sigCtrl[i]->currentMsg = NULL;
@@ -1543,10 +1651,18 @@ uint16_t AvdtCreateSequenceNo(AvdtStreamCtrl *avdtStreamCtrl)
 NO_SANITIZE("cfi") void AvdtCtrlEvtCallback(
     AvdtSigCtrl *sigCtrl, uint16_t handle, const BtAddr *bdAddr, uint8_t event, const AvdtCtrlData *data, uint8_t role)
 {
-    if (sigCtrl->procCback != NULL) {
-        LOG_DEBUG("[AVDT]----------%{public}s: handle(%hu) EventId(%hhu), role(%hhu)", __func__, handle, event, role);
-        sigCtrl->procCback(handle, bdAddr, event, data, role);
+    if (sigCtrl == NULL) {
+        LOG_ERROR("[AVDT]%{public}s: evt(%{public}u) handle(%{public}hu) dropped, sigCtrl is null",
+            __func__, event, handle);
+        return;
     }
+    if (sigCtrl->procCback == NULL) {
+        LOG_ERROR("[AVDT]%{public}s: evt(%{public}u) handle(%{public}hu) dropped, no ctrl callback",
+            __func__, event, handle);
+        return;
+    }
+    LOG_DEBUG("[AVDT]----------%{public}s: handle(%hu) EventId(%hhu), role(%hhu)", __func__, handle, event, role);
+    sigCtrl->procCback(handle, bdAddr, event, data, role);
     return;
 }
 
@@ -1568,6 +1684,7 @@ uint16_t AvdtCreateSEP(const BtAddr *bdAddr)
         if (!g_avdtCb.localSEP[i].isExited) {
             continue;
         }
+
         sigCtrl = AvdtGetSigCtrlByAddr(bdAddr);
         if (sigCtrl == NULL) {
             sigCtrl = AvdtSigCtrlAllocate(bdAddr, AVDT_ROLE_UNKOWN);
@@ -1623,10 +1740,12 @@ uint16_t AvdtSepAlloc(AvdtStreamConfig *avdtStreamConfig)
     int sepId;
     for (sepId = 0; sepId < AVDT_NUM_SEPS; sepId++) {
         if (!g_avdtCb.localSEP[sepId].isExited) {
-            (void)memcpy_s(&g_avdtCb.localSEP[sepId].localConfigure,
+            if (memcpy_s(&g_avdtCb.localSEP[sepId].localConfigure,
                 sizeof(AvdtStreamConfig),
                 avdtStreamConfig,
-                sizeof(AvdtStreamConfig));
+                sizeof(AvdtStreamConfig)) != EOK) {
+                LOG_ERROR("[AVDT] memcpy_s failed");
+            }
             g_avdtCb.localSEP[sepId].isExited = true;
             LOG_DEBUG("[AVDT]%{public}s: localSEP(%{public}d): codecIndex(%hu) sepType(%hhu))",
                 __func__,
@@ -1696,13 +1815,39 @@ uint16_t AvdtGetMtu(void)
     return g_avdtCb.regInfo.mtu;
 }
 
+uint16_t AvdtGetPeerMediaMtu(uint16_t streamHandle)
+{
+    AvdtTransChannel *transTbl = AvdtGetTransChTabByHandle(AVDT_CH_TYPE_STREAM, streamHandle);
+    if (transTbl == NULL) {
+        return 0;
+    }
+    return transTbl->peerMtu;
+}
+
 void AvdtRegister(const AvdtRegisterParam *reg)
 {
     LOG_DEBUG("[AVDT]%{public}s:", __func__);
+    if (reg == NULL) {
+        return;
+    }
+
     if (!g_avdtCb.avdtRegisted) {
         g_avdtCb.regInfo = *reg;
+        LOG_INFO("[AVDT]%{public}s: first register role(%u) mtu(%u)", __func__, reg->role, reg->mtu);
+    } else if (reg->ctrlCallback != g_avdtCb.regInfo.ctrlCallback) {
+        LOG_ERROR("[AVDT]%{public}s: re-register with different callback ignored, keep existing role(%u)",
+            __func__, g_avdtCb.regInfo.role);
+    } else if (reg->mtu != 0 && (g_avdtCb.regInfo.mtu == 0 || reg->mtu < g_avdtCb.regInfo.mtu)) {
+        g_avdtCb.regInfo.mtu = reg->mtu;
+        LOG_INFO("[AVDT]%{public}s: keep role(%u), lower mtu to (%u)", __func__, g_avdtCb.regInfo.role,
+            g_avdtCb.regInfo.mtu);
     }
     g_avdtCb.avdtRegisted = true;
+    for (int i = 0; i < AVDT_NUM_LINKS; i++) {
+        if (g_avdtCb.sigCtrl[i] != NULL) {
+            g_avdtCb.sigCtrl[i]->procCback = g_avdtCb.regInfo.ctrlCallback;
+        }
+    }
     return;
 }
 
@@ -1710,26 +1855,26 @@ uint16_t AvdtRegisterLocalSEP(AvdtStreamConfig *avdtStreamConfig, uint8_t number
 {
     LOG_DEBUG("[AVDT]%{public}s:", __func__);
     uint16_t Ret = AVDT_SUCCESS;
-    if (g_avdtCb.sepRegisted) {
-        LOG_WARN("[AVDT]%{public}s: Stream endpoint had been registered ", __func__);
-        return Ret;
-    }
-    g_avdtCb.sepRegisted = true;
+
     /* judge avdt Ind,Cfm callback and service capabilities */
     for (int i = 0; i < number; i++) {
         if (avdtStreamConfig[i].cfg.pscMask == 0 || ((avdtStreamConfig[i].cfg.pscMask & (~AVDT_PSC_MSK)) != 0)) {
             LOG_WARN("[AVDT]%{public}s: service capabilities(0x%x) is invalid",
                 __func__, avdtStreamConfig[i].cfg.pscMask);
-            Ret = AVDT_BAD_PARAMS;
-            return Ret;
-        } else {
-            if (AvdtCheckSepExited(avdtStreamConfig[i].codecIndex) < AVDT_NUM_SEPS) {
-                LOG_INFO("[AVDT]%{public}s: The sep(%hu) had registered ", __func__, avdtStreamConfig[i].codecIndex);
-            } else if (AvdtSepAlloc(&avdtStreamConfig[i]) == AVDT_NUM_SEPS) {
-                LOG_WARN("[AVDT]%{public}s: No resources for scbHandle(%hu)", __func__, avdtStreamConfig[i].codecIndex);
-                Ret = AVDT_NO_RESOURCES;
-            }
+            return AVDT_BAD_PARAMS;
         }
+        if (AvdtCheckSepExited(avdtStreamConfig[i].codecIndex) < AVDT_NUM_SEPS) {
+            LOG_WARN("[AVDT]%{public}s: The sep(%hu) had registered, skip duplicate", __func__,
+                avdtStreamConfig[i].codecIndex);
+            continue;
+        }
+        if (AvdtSepAlloc(&avdtStreamConfig[i]) == AVDT_NUM_SEPS) {
+            LOG_WARN("[AVDT]%{public}s: No resources for scbHandle(%hu)", __func__, avdtStreamConfig[i].codecIndex);
+            Ret = AVDT_NO_RESOURCES;
+        }
+    }
+    if (Ret == AVDT_SUCCESS) {
+        g_avdtCb.sepRegisted = true;
     }
     return Ret;
 }

@@ -17,6 +17,9 @@
 #include "avdtp_ctrl.h"
 #include "log.h"
 #include "securec.h"
+#include <time.h>
+
+#define AVDT_START_MIN_INTERVAL_MS 500
 
 /**
  *
@@ -40,7 +43,9 @@ void AVDT_Register(const AvdtRegisterParam *reg)
         EventDelete(event);
         return;
     }
-    (void)memset_s(param, sizeof(AvdtRegisterTskParam), 0, sizeof(AvdtRegisterTskParam));
+    if (memset_s(param, sizeof(AvdtRegisterTskParam), 0, sizeof(AvdtRegisterTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->reg = reg;
     param->event = event;
     if (!AvdtAsyncProcess(AvdtRegisterTsk, param)) {
@@ -103,7 +108,9 @@ uint16_t AVDT_CreateStream(const BtAddr *bdAddr, uint16_t *handle, uint16_t code
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtCreateStreamTskParam), 0, sizeof(AvdtCreateStreamTskParam));
+    if (memset_s(param, sizeof(AvdtCreateStreamTskParam), 0, sizeof(AvdtCreateStreamTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->bdAddr = bdAddr;
     param->handle = handle;
     param->codecIndex = codecIndex;
@@ -136,11 +143,17 @@ uint16_t AvdtCreateStream(const BtAddr *bdAddr, uint16_t *handle, uint16_t codec
         Ret = AVDT_BAD_PARAMS;
         return Ret;
     }
+
     /* judge avdt Ind,Cfm callback and service capabilities
        Allocate channel ctrl and stream ctrl */
     AvdtSigCtrl *sigCtrl = AvdtGetSigCtrlByAddr(bdAddr);
     if (sigCtrl == NULL) {
-        sigCtrl = AvdtSigCtrlAllocate(bdAddr, AVDT_ROLE_UNKOWN);
+        uint8_t connRole = AVDT_ROLE_UNKOWN;
+        AvdtStreamConfig *streamConfig = AvdtGetSepConfigByCodecIndex(codecIndex);
+        if (streamConfig != NULL) {
+            connRole = streamConfig->sepType;
+        }
+        sigCtrl = AvdtSigCtrlAllocate(bdAddr, connRole);
         if (sigCtrl == NULL) {
             Ret = AVDT_NO_RESOURCES;
             return Ret;
@@ -183,7 +196,9 @@ uint16_t AVDT_RegisterLocalSEP(AvdtStreamConfig *avdtStreamConfig, uint8_t numbe
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtRegisterLocalSEPTskParam), 0, sizeof(AvdtRegisterLocalSEPTskParam));
+    if (memset_s(param, sizeof(AvdtRegisterLocalSEPTskParam), 0, sizeof(AvdtRegisterLocalSEPTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->avdtStreamConfig = avdtStreamConfig;
     param->number = number;
     param->event = event;
@@ -255,7 +270,9 @@ uint16_t AVDT_DiscoverReq(const BtAddr *bdAddr, uint8_t maxSeps, uint8_t *transL
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtDiscoverReqTskParam), 0, sizeof(AvdtDiscoverReqTskParam));
+    if (memset_s(param, sizeof(AvdtDiscoverReqTskParam), 0, sizeof(AvdtDiscoverReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->bdAddr = bdAddr;
     param->maxSeps = maxSeps;
     param->transLabel = transLabel;
@@ -364,7 +381,9 @@ uint16_t AVDT_GetCapReq(const BtAddr *bdAddr, uint8_t acpSeid, uint8_t *transLab
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtGetCapReqTskParam), 0, sizeof(AvdtGetCapReqTskParam));
+    if (memset_s(param, sizeof(AvdtGetCapReqTskParam), 0, sizeof(AvdtGetCapReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->bdAddr = bdAddr;
     param->acpSeid = acpSeid;
     param->transLabel = transLabel;
@@ -437,7 +456,9 @@ uint16_t AVDT_GetCapRsp(const BtAddr *bdAddr, uint8_t transLabel, uint8_t errCod
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtGetCapRspTskParam), 0, sizeof(AvdtGetCapRspTskParam));
+    if (memset_s(param, sizeof(AvdtGetCapRspTskParam), 0, sizeof(AvdtGetCapRspTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->bdAddr = bdAddr;
     param->transLabel = transLabel;
     param->errCode = errCode;
@@ -505,7 +526,9 @@ uint16_t AVDT_GetAllCapReq(const BtAddr *bdAddr, uint8_t acpSeid, uint8_t *trans
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtGetAllCapReqTskParam), 0, sizeof(AvdtGetAllCapReqTskParam));
+    if (memset_s(param, sizeof(AvdtGetAllCapReqTskParam), 0, sizeof(AvdtGetAllCapReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->bdAddr = bdAddr;
     param->acpSeid = acpSeid;
     param->transLabel = transLabel;
@@ -584,7 +607,9 @@ uint16_t AVDT_GetAllCapRsp(const BtAddr *bdAddr, uint8_t transLabel, uint8_t err
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtGetAllCapRspTskParam), 0, sizeof(AvdtGetAllCapRspTskParam));
+    if (memset_s(param, sizeof(AvdtGetAllCapRspTskParam), 0, sizeof(AvdtGetAllCapRspTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->bdAddr = bdAddr;
     param->transLabel = transLabel;
     param->errCode = errCode;
@@ -646,7 +671,9 @@ uint16_t AVDT_DelayReq(uint16_t handle, uint8_t *transLabel, uint16_t delayValue
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtDelayReqTskParam), 0, sizeof(AvdtDelayReqTskParam));
+    if (memset_s(param, sizeof(AvdtDelayReqTskParam), 0, sizeof(AvdtDelayReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->transLabel = transLabel;
     param->delayValue = delayValue;
@@ -715,7 +742,9 @@ uint16_t AVDT_DelayRsp(uint16_t handle, uint8_t transLabel, uint8_t errCode)
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtDelayRspTskParam), 0, sizeof(AvdtDelayRspTskParam));
+    if (memset_s(param, sizeof(AvdtDelayRspTskParam), 0, sizeof(AvdtDelayRspTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->transLabel = transLabel;
     param->errCode = errCode;
@@ -785,7 +814,9 @@ uint16_t AVDT_OpenReq(uint16_t handle, uint8_t *transLabel)
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtOpenReqTskParam), 0, sizeof(AvdtOpenReqTskParam));
+    if (memset_s(param, sizeof(AvdtOpenReqTskParam), 0, sizeof(AvdtOpenReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->transLabel = transLabel;
     param->event = event;
@@ -845,9 +876,17 @@ uint16_t AvdtOpenReq(uint16_t handle, uint8_t *transLabel)
  */
 uint16_t AVDT_OpenRsp(uint16_t handle, uint8_t transLabel, uint8_t errCode)
 {
-    LOG_INFO("[AVDT]%{public}s:handle(%hu)", __func__, handle);
-    uint16_t Ret = AVDT_SUCCESS;
-    return Ret;
+    AvdtStreamCtrl *streamCtrl = AvdtGetStreamCtrlByHandle(handle);
+    if (streamCtrl == NULL) {
+        LOG_ERROR("[AVDT]%{public}s: bad handle(%hu)", __func__, handle);
+        return AVDT_BAD_HANDLE;
+    }
+    if (transLabel == 0) {
+        LOG_ERROR("[AVDT]%{public}s: invalid transLabel(0), handle(%hu)", __func__, handle);
+        return AVDT_BAD_PARAMS;
+    }
+    (void)errCode;
+    return AVDT_SUCCESS;
 }
 
 /**
@@ -874,7 +913,9 @@ uint16_t AVDT_SetConfigReq(uint16_t handle, uint8_t seid, AvdtSepConfig *sepConf
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtSetConfigReqTskParam), 0, sizeof(AvdtSetConfigReqTskParam));
+    if (memset_s(param, sizeof(AvdtSetConfigReqTskParam), 0, sizeof(AvdtSetConfigReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->seid = seid;
     param->sepConfig = sepConfig;
@@ -928,7 +969,9 @@ uint16_t AvdtSetConfigReq(uint16_t handle, uint8_t seid, AvdtSepConfig *sepConfi
         evt.msg.configureCmd.acpSeid = seid;
         streamCtrl->peerSeid = seid;
         evt.msg.configureCmd.intSeid = (uint8_t)handle;
-        (void)memcpy_s(&streamCtrl->reqCfg, sizeof(AvdtSepConfig), sepConfig, sizeof(AvdtSepConfig));
+        if (memcpy_s(&streamCtrl->reqCfg, sizeof(AvdtSepConfig), sepConfig, sizeof(AvdtSepConfig)) != EOK) {
+            LOG_ERROR("[AVDT] memcpy_s failed");
+        }
         *transLabel = AvdtCreateTransLabel(sigCtrl);
         AvdtStreamProcEvent(streamCtrl, AVDT_SETCONFIGURE_CMD_REQ_EVENT, &evt);
     }
@@ -947,7 +990,7 @@ uint16_t AvdtSetConfigReq(uint16_t handle, uint8_t seid, AvdtSepConfig *sepConfi
  * @return         AVDT_SUCCESS if successful, otherwise error.
  *
  */
-uint16_t AVDT_SetConfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory category)
+uint16_t AVDT_SetConfigRsp(uint16_t handle, uint8_t transLabel, AvdtCategory category)
 {
     LOG_INFO("[AVDT]%{public}s:handle(%hu),transLabel(%hhu)", __func__, handle, transLabel);
     uint16_t Ret = AVDT_FAILED;
@@ -958,10 +1001,14 @@ uint16_t AVDT_SetConfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory cat
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtSetConfigRspTskParam), 0, sizeof(AvdtSetConfigRspTskParam));
+    if (memset_s(param, sizeof(AvdtSetConfigRspTskParam), 0, sizeof(AvdtSetConfigRspTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->transLabel = transLabel;
-    (void)memcpy_s(&param->category, sizeof(AvdtCatetory), &category, sizeof(AvdtCatetory));
+    if (memcpy_s(&param->category, sizeof(AvdtCategory), &category, sizeof(AvdtCategory)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+    }
     param->event = event;
     if (!AvdtAsyncProcess(AvdtSetConfigRspTsk, param)) {
         EventWait(event, WAIT_TIME);
@@ -980,7 +1027,7 @@ void AvdtSetConfigRspTsk(void *context)
     return;
 }
 
-uint16_t AvdtSetConfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory category)
+uint16_t AvdtSetConfigRsp(uint16_t handle, uint8_t transLabel, AvdtCategory category)
 {
     LOG_DEBUG("[AVDT]%{public}s:handle(%hu),transLabel(%hhu)", __func__, handle, transLabel);
     uint16_t Ret = AVDT_SUCCESS;
@@ -1025,7 +1072,9 @@ uint16_t AVDT_GetConfigReq(uint16_t handle, uint8_t *transLabel)
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtGetConfigReqTskParam), 0, sizeof(AvdtGetConfigReqTskParam));
+    if (memset_s(param, sizeof(AvdtGetConfigReqTskParam), 0, sizeof(AvdtGetConfigReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->transLabel = transLabel;
     param->event = event;
@@ -1095,7 +1144,12 @@ uint16_t AVDT_StartReq(const uint16_t *handles, uint8_t numHandles, uint8_t *tra
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtStartReqTskParam), 0, sizeof(AvdtStartReqTskParam));
+    if (memset_s(param, sizeof(AvdtStartReqTskParam), 0, sizeof(AvdtStartReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+        free(param);
+        EventDelete(event);
+        return Ret;
+    }
     param->handles = handles;
     param->numHandles = numHandles;
     param->transLabel = transLabel;
@@ -1132,7 +1186,31 @@ uint16_t AvdtStartReq(const uint16_t *handles, uint8_t numHandles, uint8_t *tran
         if (sigCtrl != NULL) {
             AvdtEventData evt = {0};
             evt.msg.single.seid = streamCtrl->peerSeid;
+
+            LOG_DEBUG("[AVDT]%{public}s: start req handle(%{public}hu) streamState(%{public}u)",
+                __func__, handles[0], streamCtrl->state);
+
+            if (streamCtrl->state == AVDT_STREAMING_ST) {
+                LOG_WARN("[AVDT]%{public}s: already streaming, ignore repeated START handle(%{public}hu)",
+                    __func__, handles[0]);
+                return AVDT_NO_RESOURCES;
+            }
+            struct timespec ts = {0, 0};
+            if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+                LOG_ERROR("[AVDT]%{public}s: clock_gettime failed", __func__);
+                return AVDT_FAILED;
+            }
+            uint64_t nowMs = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+            if (streamCtrl->lastStartReqMs != 0 &&
+                (nowMs - streamCtrl->lastStartReqMs) < AVDT_START_MIN_INTERVAL_MS) {
+                LOG_WARN("[AVDT]%{public}s: START suppressed (concurrent burst), handle(%{public}hu) "
+                    "gap=%{public}llums",
+                    __func__, handles[0], (unsigned long long)(nowMs - streamCtrl->lastStartReqMs));
+                return AVDT_NO_RESOURCES;
+            }
+            streamCtrl->lastStartReqMs = nowMs;
             *transLabel = AvdtCreateTransLabel(sigCtrl);
+
             AvdtStreamProcEvent(streamCtrl, AVDT_START_CMD_REQ_EVENT, &evt);
         } else {
             Ret = AVDT_FAILED;
@@ -1169,7 +1247,9 @@ uint16_t AVDT_StartRsp(uint16_t firstHandle, uint8_t transLabel, uint16_t firstF
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtStartRspTskParam), 0, sizeof(AvdtStartRspTskParam));
+    if (memset_s(param, sizeof(AvdtStartRspTskParam), 0, sizeof(AvdtStartRspTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->firstHandle = firstHandle;
     param->transLabel = transLabel;
     param->firstFailHandle = firstFailHandle;
@@ -1247,7 +1327,9 @@ uint16_t AVDT_SuspendReq(const uint16_t *handles, uint8_t numHandles, uint8_t *t
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtSuspendReqTskParam), 0, sizeof(AvdtSuspendReqTskParam));
+    if (memset_s(param, sizeof(AvdtSuspendReqTskParam), 0, sizeof(AvdtSuspendReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handles = handles;
     param->numHandles = numHandles;
     param->transLabel = transLabel;
@@ -1317,7 +1399,9 @@ uint16_t AVDT_SuspendRsp(uint16_t firstHandle, uint8_t transLabel, uint16_t firs
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtSuspendRspTskParam), 0, sizeof(AvdtSuspendRspTskParam));
+    if (memset_s(param, sizeof(AvdtSuspendRspTskParam), 0, sizeof(AvdtSuspendRspTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->firstHandle = firstHandle;
     param->transLabel = transLabel;
     param->firstFailHandle = firstFailHandle;
@@ -1390,7 +1474,9 @@ uint16_t AVDT_CloseReq(uint16_t handle)
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtCloseReqTskParam), 0, sizeof(AvdtCloseReqTskParam));
+    if (memset_s(param, sizeof(AvdtCloseReqTskParam), 0, sizeof(AvdtCloseReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->event = event;
     if (!AvdtAsyncProcess(AvdtCloseReqTsk, param)) {
@@ -1457,7 +1543,9 @@ uint16_t AVDT_CloseRsp(uint16_t handle, uint8_t transLabel, uint8_t errCode)
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtCloseRspTskParam), 0, sizeof(AvdtCloseRspTskParam));
+    if (memset_s(param, sizeof(AvdtCloseRspTskParam), 0, sizeof(AvdtCloseRspTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->transLabel = transLabel;
     param->errCode = errCode;
@@ -1525,7 +1613,9 @@ uint16_t AVDT_AbortReq(uint16_t handle, uint8_t *transLabel)
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtAbortReqTskParam), 0, sizeof(AvdtAbortReqTskParam));
+    if (memset_s(param, sizeof(AvdtAbortReqTskParam), 0, sizeof(AvdtAbortReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->transLabel = transLabel;
     param->event = event;
@@ -1592,7 +1682,9 @@ uint16_t AVDT_AbortRsp(uint16_t handle, uint8_t transLabel, uint8_t errCode)
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtAbortRspTskParam), 0, sizeof(AvdtAbortRspTskParam));
+    if (memset_s(param, sizeof(AvdtAbortRspTskParam), 0, sizeof(AvdtAbortRspTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->transLabel = transLabel;
     param->errCode = errCode;
@@ -1665,7 +1757,9 @@ uint16_t AVDT_ReconfigReq(uint16_t handle, AvdtSepConfig *cfg, uint8_t *transLab
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtReconfigReqTskParam), 0, sizeof(AvdtReconfigReqTskParam));
+    if (memset_s(param, sizeof(AvdtReconfigReqTskParam), 0, sizeof(AvdtReconfigReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->cfg = cfg;
     param->transLabel = transLabel;
@@ -1702,7 +1796,9 @@ uint16_t AvdtReconfigReq(uint16_t handle, AvdtSepConfig *cfg, uint8_t *transLabe
         if (sigCtrl != NULL) {
             AvdtEventData evt = {0};
             evt.msg.reconfigureCmd.hdr.seid = streamCtrl->peerSeid;
-            (void)memcpy_s(&evt.msg.reconfigureCmd.cfg, sizeof(AvdtSepConfig), cfg, sizeof(AvdtSepConfig));
+            if (memcpy_s(&evt.msg.reconfigureCmd.cfg, sizeof(AvdtSepConfig), cfg, sizeof(AvdtSepConfig)) != EOK) {
+                LOG_ERROR("[AVDT] memcpy_s failed");
+            }
             *transLabel = AvdtCreateTransLabel(sigCtrl);
             AvdtStreamProcEvent(streamCtrl, AVDT_RECONFIGURE_CMD_REQ_EVENT, &evt);
         } else {
@@ -1725,7 +1821,7 @@ uint16_t AvdtReconfigReq(uint16_t handle, AvdtSepConfig *cfg, uint8_t *transLabe
  * @return        AVDT_SUCCESS if successful, otherwise error.
  *
  */
-uint16_t AVDT_ReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory category)
+uint16_t AVDT_ReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCategory category)
 {
     LOG_INFO("[AVDT]%{public}s:handle(%hu)", __func__, handle);
     uint16_t Ret = AVDT_FAILED;
@@ -1736,10 +1832,14 @@ uint16_t AVDT_ReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory cate
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtReconfigRspTskParam), 0, sizeof(AvdtReconfigRspTskParam));
+    if (memset_s(param, sizeof(AvdtReconfigRspTskParam), 0, sizeof(AvdtReconfigRspTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->transLabel = transLabel;
-    (void)memcpy_s(&param->category, sizeof(AvdtCatetory), &category, sizeof(AvdtCatetory));
+    if (memcpy_s(&param->category, sizeof(AvdtCategory), &category, sizeof(AvdtCategory)) != EOK) {
+        LOG_ERROR("[AVDT] memcpy_s failed");
+    }
     param->event = event;
     if (!AvdtAsyncProcess(AvdtReconfigRspTsk, param)) {
         EventWait(event, WAIT_TIME);
@@ -1758,7 +1858,7 @@ void AvdtReconfigRspTsk(void *context)
     return;
 }
 
-uint16_t AvdtReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory category)
+uint16_t AvdtReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCategory category)
 {
     LOG_DEBUG("[AVDT]%{public}s:handle(%hu)", __func__, handle);
     uint16_t Ret = AVDT_SUCCESS;
@@ -1797,7 +1897,7 @@ uint16_t AvdtReconfigRsp(uint16_t handle, uint8_t transLabel, AvdtCatetory categ
  */
 uint16_t AVDT_WriteReq(uint16_t handle, const Packet *pkt, uint32_t timeStamp, uint8_t payloadType, uint16_t marker)
 {
-    LOG_INFO("[AVDT]%{public}s:handle(%hu),timeStamp(%u),payloadType(%hhu),marker(%hu),pktlen(%u)",
+    LOG_DEBUG("[AVDT]%{public}s:handle(%hu),timeStamp(%u),payloadType(%hhu),marker(%hu),pktlen(%u)",
         __func__,
         handle,
         timeStamp,
@@ -1812,7 +1912,9 @@ uint16_t AVDT_WriteReq(uint16_t handle, const Packet *pkt, uint32_t timeStamp, u
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtWriteReqTskParam), 0, sizeof(AvdtWriteReqTskParam));
+    if (memset_s(param, sizeof(AvdtWriteReqTskParam), 0, sizeof(AvdtWriteReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->handle = handle;
     param->pkt = PacketRefMalloc(pkt);
     param->timeStamp = timeStamp;
@@ -1862,6 +1964,7 @@ uint16_t AvdtWriteReq(uint16_t handle, Packet *pkt, uint32_t timeStamp, uint8_t 
             evt.apiWrite.pkt = pkt;
             evt.apiWrite.timeStamp = timeStamp;
             evt.apiWrite.payloadType = payloadType;
+
             AvdtStreamProcEvent(streamCtrl, AVDT_WRITE_CMD_REQ_EVENT, &evt);
         } else {
             Ret = AVDT_FAILED;
@@ -1905,7 +2008,7 @@ uint16_t AVDT_ConnectRsp(const BtAddr *bdAddr, uint8_t errCode)
  */
 uint16_t AVDT_ConnectReq(const BtAddr *bdAddr, uint8_t role)
 {
-    LOG_INFO("[AVDT]%{public}s: addr(%02x:%02x:%02x:%02x:%02x:%02x),pkrole(%hhu)",
+    LOG_DEBUG("[AVDT]%{public}s: addr(%02x:%02x:%02x:%02x:%02x:%02x),pkrole(%hhu)",
         __func__, BT_ADDR_FMT_DSC(bdAddr->addr), role);
     uint16_t Ret = AVDT_FAILED;
     Event *event = EventCreate(true);
@@ -1915,7 +2018,9 @@ uint16_t AVDT_ConnectReq(const BtAddr *bdAddr, uint8_t role)
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtConnectReqTskParam), 0, sizeof(AvdtConnectReqTskParam));
+    if (memset_s(param, sizeof(AvdtConnectReqTskParam), 0, sizeof(AvdtConnectReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->bdAddr = bdAddr;
     param->role = role;
     param->event = event;
@@ -1953,11 +2058,18 @@ uint16_t AvdtConnectReq(const BtAddr *bdAddr, uint8_t role)
         /* judge the signal channel is created or not */
         transTbl = AvdtGetTransChTabByAddr(bdAddr, 0);
         sigCtrl->role = role;
-        if (transTbl != NULL) {
+
+        LOG_INFO("[AVDT]%{public}s: transTbl(%{public}d) ia(%{public}u) handle(%{public}u)",
+            __func__, (transTbl != NULL) ? 1 : 0, sigCtrl->ia, sigCtrl->handle);
+        if (transTbl != NULL && transTbl->lcid != 0) {
             if (sigCtrl->ia != AVDT_ACP) {
                 AvdtCtrlEvtCallback(sigCtrl, sigCtrl->handle, bdAddr, AVDT_CONNECT_CFM_EVT, &confirmData, role);
             }
             return Ret;
+        }
+        if (transTbl != NULL) {
+            LOG_WARN("[AVDT]%{public}s: stale transport entry (lcid 0), re-establish signalling channel",
+                __func__);
         }
         sigCtrl->peerAddress = *bdAddr;
         AvdtSigProcEvent(sigCtrl, AVDT_CONNECT_CMD_REQ_EVENT, NULL);
@@ -1979,7 +2091,7 @@ uint16_t AvdtConnectReq(const BtAddr *bdAddr, uint8_t role)
  */
 uint16_t AVDT_DisconnectReq(const BtAddr *bdAddr)
 {
-    LOG_INFO("[AVDT]%{public}s: addr(%02x:%02x:%02x:%02x:%02x:%02x)", __func__, BT_ADDR_FMT_DSC(bdAddr->addr));
+    LOG_DEBUG("[AVDT]%{public}s: addr(%02x:%02x:%02x:%02x:%02x:%02x)", __func__, BT_ADDR_FMT_DSC(bdAddr->addr));
     uint16_t Ret = AVDT_FAILED;
     Event *event = EventCreate(true);
     AvdtDisconnectReqTskParam *param = malloc(sizeof(AvdtDisconnectReqTskParam));
@@ -1988,7 +2100,9 @@ uint16_t AVDT_DisconnectReq(const BtAddr *bdAddr)
         EventDelete(event);
         return Ret;
     }
-    (void)memset_s(param, sizeof(AvdtDisconnectReqTskParam), 0, sizeof(AvdtDisconnectReqTskParam));
+    if (memset_s(param, sizeof(AvdtDisconnectReqTskParam), 0, sizeof(AvdtDisconnectReqTskParam)) != EOK) {
+        LOG_ERROR("[AVDT] memset_s failed");
+    }
     param->bdAddr = bdAddr;
     param->event = event;
     if (!AvdtAsyncProcess(AvdtDisconnectReqTsk, param)) {
@@ -2033,14 +2147,11 @@ uint16_t AvdtDisconnectReq(const BtAddr *bdAddr)
  *                AVDT_DISCONNECT_IND_EVT through its control callback.
  *                AVDTP.ICS #Table 9-2, 9b-2 Establish signaling channel
  *
- * @return        AVDT_SUCCESS if successful, otherwise error.
- *
  */
 uint16_t AVDT_DisconnectRsp(const BtAddr *bdAddr, uint8_t errCode)
 {
-    LOG_INFO("[AVDT]%{public}s:errCode(%hhu)", __func__, errCode);
-    uint16_t Ret = AVDT_SUCCESS;
-    return Ret;
+    LOG_WARN("[AVDT]%{public}s: NOT IMPLEMENTED, errCode(%hhu)", __func__, errCode);
+    return AVDT_SUCCESS;
 }
 
 /**
@@ -2049,14 +2160,11 @@ uint16_t AVDT_DisconnectRsp(const BtAddr *bdAddr, uint8_t errCode)
  *
  * @details       Get the L2CAP CID used by the handle.
  *
- * @return        LCID if successful, otherwise 0.
- *
  */
 uint16_t AVDT_GetL2capChannelByHandle(uint16_t handle)
 {
-    LOG_INFO("[AVDT]%{public}s:handle(%hu)", __func__, handle);
-    uint16_t Ret = AVDT_SUCCESS;
-    return Ret;
+    LOG_WARN("[AVDT]%{public}s: NOT IMPLEMENTED, handle(%hu)", __func__, handle);
+    return 0;
 }
 
 /**
@@ -2067,11 +2175,11 @@ uint16_t AVDT_GetL2capChannelByHandle(uint16_t handle)
  *               AVDTP.ICS #Table 11-6,11b-6,16-3 General Reject Response
  *               Includes Signal ID,General reject message
  *
-  @return        void
+ * @return        void
  *
  */
 void AVDT_Rej(uint16_t handle, const BtAddr *bdAddr, uint8_t cmd, uint8_t transLabel, AvdtRejErrInfo errInfo)
 {
-    LOG_DEBUG("[AVDT]%{public}s:", __func__);
+    LOG_WARN("[AVDT]%{public}s: NOT IMPLEMENTED, cmd(%hhu)", __func__, cmd);
     return;
 }

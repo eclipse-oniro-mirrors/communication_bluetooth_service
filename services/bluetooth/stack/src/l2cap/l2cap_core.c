@@ -46,7 +46,8 @@ static void L2capDisconnectAbnormal(const L2capChannel *chan, uint8_t reason)
     psm = L2capGetPsm(chan->lpsm);
     if (psm != NULL) {
         LOG_DEBUG(
-            "L2capCallback disconnectAbnormal:%{public}d begin, cid = 0x%04X, reason = %hhu", __LINE__, chan->lcid, reason);
+            "L2capCallback disconnectAbnormal:%{public}d begin, cid = 0x%04X, reason = %hhu", __LINE__, chan->lcid,
+                reason);
         psm->service.disconnectAbnormal(chan->lcid, reason, psm->ctx);
         LOG_DEBUG("L2capCallback disconnectAbnormal:%{public}d end", __LINE__);
     }
@@ -89,6 +90,9 @@ static void L2capResponseTimeout(const void *parameter)
         return;
     }
     ListRemoveNode(conn->pendingList, req);
+
+    LOG_INFO("[L2CAP]pending request timeout, code(%{public}u) lcid(%{public}u) -> teardown channel",
+        req->code, req->lcid);
 
     if (req->code == L2CAP_INFORMATION_REQUEST) {
         L2capDisconnect(conn->aclHandle, 0x13);
@@ -236,7 +240,11 @@ int L2capSendConfigurationReq(L2capConnection *conn, const L2capChannel *chan)
     pkt = L2capBuildSignalPacket(L2CAP_SIGNALING_CHANNEL, &signal, buff);
     L2capCreatePendingRequest(
         conn->pendingList, chan->lcid, &signal, L2CAP_DEFAULT_RTX, L2capResponseTimeoutCallback);
-    return L2capSendPacket(conn->aclHandle, L2CAP_NONE_FLUSH_PACKET, pkt);
+    int cfgSendRet = L2capSendPacket(conn->aclHandle, L2CAP_NONE_FLUSH_PACKET, pkt);
+
+    LOG_INFO("[L2CAP]send ConfigReq lcid(%{public}u) id(%{public}u) acl(0x%{public}x) ret(%{public}d)",
+        chan->lcid, signal.identifier, conn->aclHandle, cfgSendRet);
+    return cfgSendRet;
 }
 
 static void L2capChannelConnected(L2capChannel *chan)
@@ -402,7 +410,9 @@ int L2capSendInformationRsp(const L2capConnection *conn, uint8_t ident, uint16_t
     uint8_t buff[L2CAP_OFFSET_12] = {0};
     L2capSignalHeader signal = {0};
 
-    (void)memset_s(buff, sizeof(buff), 0, sizeof(buff));
+    if (memset_s(buff, sizeof(buff), 0, sizeof(buff)) != EOK) {
+        LOG_ERROR("[L2CAP] memset_s failed");
+    }
 
     L2capCpuToLe16(buff + 0, infoType);
 
@@ -664,7 +674,8 @@ static void L2capErfcRemoteBusyProcess(L2capChannel *chan, uint8_t isBusy)
 
     psm = L2capGetPsm(chan->lpsm);
     if (psm != NULL) {
-        LOG_DEBUG("L2capCallback remoteBusy:%{public}d begin, cid = 0x%04X, busyState = %{public}d", __LINE__, chan->lcid, isBusy);
+        LOG_DEBUG("L2capCallback remoteBusy:%{public}d begin, cid = 0x%04X, busyState = %{public}d", __LINE__,
+            chan->lcid, isBusy);
         psm->service.remoteBusy(chan->lcid, isBusy, psm->ctx);
         LOG_DEBUG("L2capCallback remoteBusy:%{public}d end", __LINE__);
     }
@@ -912,7 +923,13 @@ static Packet *L2capBuildIFrame(L2capChannel *chan, const Packet *pkt, uint8_t s
     ipkt = PacketInheritMalloc(pkt, headerLength, tailLength);
     header = BufferPtr(PacketHead(ipkt));
 
-    L2capCpuToLe16(header + 0, PacketSize(ipkt) - L2CAP_HEADER_LENGTH);
+    uint32_t payloadLength = PacketSize(ipkt) - L2CAP_HEADER_LENGTH;
+    if (payloadLength > UINT16_MAX) {
+        LOG_ERROR("[L2CAP] BuildIFrame drop: payload(%{public}u) exceeds 16-bit length field", payloadLength);
+        PacketFree(ipkt);
+        return NULL;
+    }
+    L2capCpuToLe16(header + 0, (uint16_t)payloadLength);
     L2capCpuToLe16(header + L2CAP_OFFSET_2, chan->rcid);
     iCtrl = (L2capErfcIControl *)(header + L2CAP_HEADER_LENGTH);
 
@@ -929,39 +946,94 @@ static Packet *L2capBuildIFrame(L2capChannel *chan, const Packet *pkt, uint8_t s
     return ipkt;
 }
 
-static void L2capAddNewPacket(L2capChannel *chan, Packet *pkt)
+static bool L2capAddNewPacket(L2capChannel *chan, Packet *pkt)
 {
     if (chan->lcfg.rfc.mode == L2CAP_ENHANCED_RETRANSMISSION_MODE) {
         L2capErfcTxPacket *tx = NULL;
 
         tx = L2capAlloc(sizeof(L2capErfcTxPacket));
         if (tx == NULL) {
-            return;
+            LOG_ERROR("[L2CAP] alloc erfc tx packet failed");
+            PacketFree(pkt);
+            return false;
         }
         tx->pkt = pkt;
         tx->retryCount = 0;
 
-        ListAddLast(chan->erfc.txList, tx);
+        if (!ListAddLast(chan->erfc.txList, tx)) {
+            LOG_ERROR("[L2CAP] add erfc tx packet failed");
+            PacketFree(pkt);
+            L2capFree(tx);
+            return false;
+        }
+        return true;
     } else if (chan->lcfg.rfc.mode == L2CAP_STREAM_MODE) {
-        ListAddLast(chan->erfc.txList, pkt);
+        if (!ListAddLast(chan->erfc.txList, pkt)) {
+            LOG_ERROR("[L2CAP] add stream packet failed");
+            PacketFree(pkt);
+            return false;
+        }
+        return true;
     }
 
-    return;
+    PacketFree(pkt);
+    return false;
+}
+
+static void L2capRollbackIFrames(L2capChannel *chan, uint8_t savedTxSeq, uint32_t queuedCount)
+{
+    L2capErfc *erfc = &(chan->erfc);
+    uint32_t removed = 0;
+    while (removed < queuedCount && erfc->txList != NULL) {
+        ListNode *lastNode = ListGetLastNode(erfc->txList);
+        if (lastNode == NULL) {
+            break;
+        }
+        if (chan->lcfg.rfc.mode == L2CAP_ENHANCED_RETRANSMISSION_MODE) {
+            L2capErfcTxPacket *tx = (L2capErfcTxPacket *)ListGetNodeData(lastNode);
+            if (tx == NULL) {
+                break;
+            }
+            ListRemoveNode(erfc->txList, tx);
+            PacketFree(tx->pkt);
+            L2capFree(tx);
+        } else if (chan->lcfg.rfc.mode == L2CAP_STREAM_MODE) {
+            Packet *queuedPkt = (Packet *)ListGetNodeData(lastNode);
+            if (queuedPkt == NULL) {
+                break;
+            }
+            ListRemoveNode(erfc->txList, queuedPkt);
+            PacketFree(queuedPkt);
+        } else {
+            break;
+        }
+        removed++;
+    }
+    erfc->txSeq = savedTxSeq;
+    LOG_WARN("[L2CAP] SendIFrame rollback %{public}u/%{public}u queued packet(s), txSeq restored to %{public}u",
+        removed, queuedCount, savedTxSeq);
 }
 
 int L2capSendIFrame(L2capConnection *conn, L2capChannel *chan, Packet *pkt)
 {
     L2capErfc *erfc = NULL;
     Packet *ipkt = NULL;
-    uint16_t length;
+    uint32_t length;
     uint8_t sar;
+    uint8_t savedTxSeq = 0;
+    uint32_t queuedCount = 0;
 
     erfc = &(chan->erfc);
     if (erfc->txList == NULL) {
         erfc->txList = ListCreate(NULL);
     }
+    savedTxSeq = erfc->txSeq;
 
     length = PacketSize(pkt);
+    if (length > UINT16_MAX) {
+        LOG_ERROR("[L2CAP] SendIFrame drop: sdu len(%{public}u) exceeds 16-bit length field", length);
+        return BT_BAD_PARAM;
+    }
     if (length > chan->rcfg.rfc.mps) {
         Packet *frag = NULL;
         sar = L2CAP_ERFC_START_SDU;
@@ -969,11 +1041,21 @@ int L2capSendIFrame(L2capConnection *conn, L2capChannel *chan, Packet *pkt)
             frag = PacketMalloc(0, 0, 0);
             int remainLength = PacketFragment(pkt, frag, chan->rcfg.rfc.mps);
 
-            ipkt = L2capBuildIFrame(chan, frag, sar, length);
+            ipkt = L2capBuildIFrame(chan, frag, sar, (uint16_t)length);
             PacketFree(frag);
+            if (ipkt == NULL) {
+                LOG_ERROR("[L2CAP] SendIFrame drop: build iframe failed");
+                L2capRollbackIFrames(chan, savedTxSeq, queuedCount);
+                return BT_BAD_PARAM;
+            }
 
-            L2capAddNewPacket(chan, ipkt);
+            if (!L2capAddNewPacket(chan, ipkt)) {
+                LOG_ERROR("[L2CAP] SendIFrame drop: queue packet failed");
+                L2capRollbackIFrames(chan, savedTxSeq, queuedCount);
+                return BT_NO_MEMORY;
+            }
             erfc->txSeq = L2capGetNextSeq(erfc->txSeq);
+            queuedCount++;
 
             if (remainLength == 0) {
                 break;
@@ -987,8 +1069,15 @@ int L2capSendIFrame(L2capConnection *conn, L2capChannel *chan, Packet *pkt)
     } else {
         sar = L2CAP_ERFC_UNSEGMENTED_SDU;
         ipkt = L2capBuildIFrame(chan, pkt, sar, 0);
+        if (ipkt == NULL) {
+            LOG_ERROR("[L2CAP] SendIFrame drop: build iframe failed");
+            return BT_BAD_PARAM;
+        }
 
-        L2capAddNewPacket(chan, ipkt);
+        if (!L2capAddNewPacket(chan, ipkt)) {
+            LOG_ERROR("[L2CAP] SendIFrame drop: queue packet failed");
+            return BT_NO_MEMORY;
+        }
         erfc->txSeq = L2capGetNextSeq(erfc->txSeq);
     }
 
@@ -1226,6 +1315,34 @@ static int L2capCheckQosOption(const uint8_t *data, uint16_t length, uint16_t of
     return BT_SUCCESS;
 }
 
+static void L2capStoreUnknownOption(const uint8_t *data, uint16_t length, uint16_t offset,
+    uint8_t optType, uint8_t optLength, L2capOptions *unknown)
+{
+    if ((optType & L2CAP_OPTION_HINT) || (unknown == NULL)) {
+        return;
+    }
+
+    if (unknown->options == NULL) {
+        unknown->options = L2capAlloc(length);
+        if (unknown->options == NULL) {
+            LOG_ERROR("[L2CAP] L2capAlloc failed");
+            return;
+        }
+    }
+    if (unknown->length + optLength + L2CAP_SIZE_2 > length) {
+        LOG_ERROR("[L2CAP] unknown options buffer overflow, length(%u)", unknown->length);
+        return;
+    }
+    if (memcpy_s(unknown->options + unknown->length,
+        length - unknown->length,
+        data + offset,
+        optLength + L2CAP_SIZE_2) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+        return;
+    }
+    unknown->length += optLength + L2CAP_SIZE_2;
+}
+
 static int L2capParseConfiguration(const uint8_t *data, uint16_t length, L2capConfigInfo *cfg, L2capOptions *unknown)
 {
     uint16_t offset = 0;
@@ -1264,19 +1381,7 @@ static int L2capParseConfiguration(const uint8_t *data, uint16_t length, L2capCo
             case L2CAP_OPTION_EXTENDED_WINDOW_SIZE:
                 return BT_BAD_PARAM;
             default:
-                if ((optType & L2CAP_OPTION_HINT) || (unknown == NULL)) {
-                    break;
-                }
-
-                if (unknown->options == NULL) {
-                    unknown->options = L2capAlloc(length);
-                }
-
-                (void)memcpy_s(unknown->options + unknown->length,
-                    optLength + L2CAP_SIZE_2,
-                    data + offset,
-                    optLength + L2CAP_SIZE_2);
-                unknown->length += optLength + L2CAP_SIZE_2;
+                L2capStoreUnknownOption(data, length, offset, optType, optLength, unknown);
                 break;
         }
 
@@ -1420,7 +1525,9 @@ NO_SANITIZE("cfi") static void L2capProcessConfigurationReqParse(
     L2capConfigInfo cfg = {0};
     L2capPsm *psm = NULL;
 
-    (void)memcpy_s(&cfg, sizeof(L2capConfigInfo), &(chan->rcfg), sizeof(L2capConfigInfo));
+    if (memcpy_s(&cfg, sizeof(L2capConfigInfo), &(chan->rcfg), sizeof(L2capConfigInfo)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
     if (optLength > 0) {
         L2capOptions unknown = {0};
 
@@ -1441,6 +1548,13 @@ NO_SANITIZE("cfi") static void L2capProcessConfigurationReqParse(
             return;
         }
 
+        if (cfg.mtu == 0) {
+            LOG_ERROR("[L2CAP] config req with zero mtu, reject cid(0x%04X)", chan->rcid);
+            L2capConfigurationRspReject(conn, signal->identifier, chan->rcid);
+            L2capDestroyPartOption(chan);
+            return;
+        }
+
         chan->rcfg.mtu = cfg.mtu;
         chan->rcfg.fcs = cfg.fcs;
         chan->rcfg.flushTimeout = cfg.flushTimeout;
@@ -1455,7 +1569,8 @@ NO_SANITIZE("cfi") static void L2capProcessConfigurationReqParse(
     psm = L2capGetPsm(chan->lpsm);
     if (psm != NULL) {
         LOG_DEBUG(
-            "L2capCallback recvConfigReq:%{public}d begin, cid = 0x%04X, id = %hhu", __LINE__, chan->lcid, signal->identifier);
+            "L2capCallback recvConfigReq:%{public}d begin, cid = 0x%04X, id = %hhu", __LINE__, chan->lcid,
+                signal->identifier);
         psm->service.recvConfigReq(chan->lcid, signal->identifier, &cfg, psm->ctx);
         LOG_DEBUG("L2capCallback recvConfigReq:%{public}d end", __LINE__);
     }
@@ -1567,13 +1682,17 @@ static void L2capProcessConfigurationRsp(uint16_t aclHandle, L2capSignalHeader *
     cid = L2capLe16ToCpu(data + 0);
     flag = L2capLe16ToCpu(data + L2CAP_OFFSET_2);
     result = L2capLe16ToCpu(data + L2CAP_OFFSET_4);
+    LOG_INFO("[L2CAP]recv ConfigRsp id(%{public}u) cid(%{public}u) flag(0x%{public}x) result(%{public}u)",
+        signal->identifier, cid, flag, result);
 
     chan = L2capGetChannel(conn, cid);
     if (chan == NULL) {
         return;
     }
 
-    (void)memcpy_s(&cfg, sizeof(L2capConfigInfo), &(chan->lcfg), sizeof(L2capConfigInfo));
+    if (memcpy_s(&cfg, sizeof(L2capConfigInfo), &(chan->lcfg), sizeof(L2capConfigInfo)) != EOK) {
+        LOG_ERROR("[L2CAP] memcpy_s failed");
+    }
     if (signal->length > L2CAP_SIZE_6) {
         L2capParseConfiguration(data + L2CAP_OFFSET_6, signal->length - L2CAP_SIZE_6, &cfg, NULL);
 
@@ -1641,6 +1760,15 @@ static void L2capProcessConnectionReq(uint16_t aclHandle, const L2capSignalHeade
     }
 
     chan = L2capNewChannel(conn, lpsm, lpsm);
+    if (chan == NULL) {
+        LOG_ERROR("[L2CAP] no channel resource for psm(%{public}u), reject connection", lpsm);
+        L2capChannel tchan;
+        tchan.lcid = 0;
+        tchan.rcid = cid;
+        L2capSendConnectionRsp(
+            conn, &tchan, signal->identifier, L2CAP_NO_RESOURCES_AVAILABLE, L2CAP_NO_FURTHER_INFORMATION_AVAILABLE);
+        return;
+    }
     chan->rcid = cid;
     chan->state = L2CAP_CHANNEL_CONNECT_IN_REQ;
     chan->connIdentifier = signal->identifier;
@@ -1652,7 +1780,8 @@ static void L2capProcessConnectionReq(uint16_t aclHandle, const L2capSignalHeade
     } else if (conn->info.state == L2CAP_INFO_STATE_DONE) {
         L2capConnectionInfo connInfo = {0};
 
-        LOG_DEBUG("L2capCallback recvConnectionReq:%{public}d begin, aclHandle = %hu, cid = 0x%04X, id = %hhu, lpsm = %hu",
+        LOG_DEBUG("L2capCallback recvConnectionReq:%{public}d begin, aclHandle = %hu, cid = 0x%04X, "
+            "id = %hhu, lpsm = %hu",
             __LINE__,
             aclHandle,
             chan->lcid,
@@ -1660,7 +1789,9 @@ static void L2capProcessConnectionReq(uint16_t aclHandle, const L2capSignalHeade
             psm->lpsm);
 
         connInfo.handle = aclHandle;
-        (void)memcpy_s(&(connInfo.addr), sizeof(BtAddr), &(conn->addr), sizeof(BtAddr));
+        if (memcpy_s(&(connInfo.addr), sizeof(BtAddr), &(conn->addr), sizeof(BtAddr)) != EOK) {
+            LOG_ERROR("[L2CAP] memcpy_s failed");
+        }
         psm->service.recvConnectionReq(chan->lcid, signal->identifier, &connInfo, psm->lpsm, psm->ctx);
         LOG_DEBUG("L2capCallback recvConnectionReq:%{public}d end", __LINE__);
     } else {
@@ -1719,7 +1850,8 @@ static void L2capProcessConnectionRsp(uint16_t aclHandle, L2capSignalHeader *sig
     if (psm != NULL) {
         L2capConnectionInfo connInfo = {0};
 
-        LOG_DEBUG("L2capCallback recvConnectionRsp:%{public}d begin, aclHandle = %hu, cid = 0x%04X, result = %{public}d, status = %hu",
+        LOG_DEBUG("L2capCallback recvConnectionRsp:%{public}d begin, aclHandle = %hu, cid = 0x%04X, "
+            "result = %{public}d, status = %hu",
             __LINE__,
             aclHandle,
             lcid,
@@ -1727,7 +1859,9 @@ static void L2capProcessConnectionRsp(uint16_t aclHandle, L2capSignalHeader *sig
             status);
 
         connInfo.handle = aclHandle;
-        (void)memcpy_s(&(connInfo.addr), sizeof(BtAddr), &(conn->addr), sizeof(BtAddr));
+        if (memcpy_s(&(connInfo.addr), sizeof(BtAddr), &(conn->addr), sizeof(BtAddr)) != EOK) {
+            LOG_ERROR("[L2CAP] memcpy_s failed");
+        }
         psm->service.recvConnectionRsp(lcid, &connInfo, result, status, psm->ctx);
         LOG_DEBUG("L2capCallback recvConnectionRsp:%{public}d end", __LINE__);
     }
@@ -1773,7 +1907,8 @@ static void L2capProcessDisconnectionReq(uint16_t aclHandle, L2capSignalHeader *
     psm = L2capGetPsm(chan->lpsm);
     if (psm != NULL) {
         LOG_DEBUG(
-            "L2capCallback recvDisconnectionReq:%{public}d begin, cid = 0x%04X, id = %hhu", __LINE__, lcid, signal->identifier);
+            "L2capCallback recvDisconnectionReq:%{public}d begin, cid = 0x%04X, id = %hhu", __LINE__, lcid,
+                signal->identifier);
         psm->service.recvDisconnectionReq(lcid, signal->identifier, psm->ctx);
         LOG_DEBUG("L2capCallback recvDisconnectionReq:%{public}d end", __LINE__);
     }
@@ -1845,7 +1980,8 @@ static void L2capIncomingConnection(const L2capConnection *conn, const L2capChan
 
     psm = L2capGetPsm(chan->lpsm);
     if (psm != NULL) {
-        LOG_DEBUG("L2capCallback recvConnectionReq:%{public}d begin, aclHandle = %hu, cid = 0x%04X, id = %hhu, lpsm = %hu",
+        LOG_DEBUG("L2capCallback recvConnectionReq:%{public}d begin, aclHandle = %hu, cid = 0x%04X, "
+            "id = %hhu, lpsm = %hu",
             __LINE__,
             conn->aclHandle,
             chan->lcid,
@@ -1853,7 +1989,9 @@ static void L2capIncomingConnection(const L2capConnection *conn, const L2capChan
             chan->lpsm);
 
         connInfo.handle = conn->aclHandle;
-        (void)memcpy_s(&(connInfo.addr), sizeof(BtAddr), &(conn->addr), sizeof(BtAddr));
+        if (memcpy_s(&(connInfo.addr), sizeof(BtAddr), &(conn->addr), sizeof(BtAddr)) != EOK) {
+            LOG_ERROR("[L2CAP] memcpy_s failed");
+        }
         psm->service.recvConnectionReq(chan->lcid, chan->connIdentifier, &connInfo, chan->lpsm, psm->ctx);
         LOG_DEBUG("L2capCallback recvConnectionReq:%{public}d end", __LINE__);
     }
@@ -1878,7 +2016,9 @@ static void L2capProcessInformationRsp(uint16_t aclHandle, const L2capSignalHead
     result = L2capLe16ToCpu(data + L2CAP_OFFSET_2);
     if (infoType == L2CAP_INFORMATION_TYPE_EXTENDED_FEATURE) {
         if (result == 0 && signal->length >= L2CAP_SIZE_8) {
-            (void)memcpy_s(conn->info.extendedFeature, L2CAP_SIZE_4, data + L2CAP_OFFSET_4, L2CAP_SIZE_4);
+            if (memcpy_s(conn->info.extendedFeature, L2CAP_SIZE_4, data + L2CAP_OFFSET_4, L2CAP_SIZE_4) != EOK) {
+                LOG_ERROR("[L2CAP] memcpy_s failed");
+            }
         }
 
         if (conn->info.extendedFeature[0] & L2CAP_FEATURE_FIXED_CHANNELS) {
@@ -1888,7 +2028,9 @@ static void L2capProcessInformationRsp(uint16_t aclHandle, const L2capSignalHead
         }
     } else {  // L2CAP_INFORMATION_TYPE_FIXED_CHANNEL
         if (result == 0 && signal->length >= L2CAP_SIZE_12) {
-            (void)memcpy_s(conn->info.fixedChannel, L2CAP_SIZE_8, data + L2CAP_OFFSET_4, L2CAP_SIZE_8);
+            if (memcpy_s(conn->info.fixedChannel, L2CAP_SIZE_8, data + L2CAP_OFFSET_4, L2CAP_SIZE_8) != EOK) {
+                LOG_ERROR("[L2CAP] memcpy_s failed");
+            }
         }
 
         conn->info.state = L2CAP_INFO_STATE_DONE;
@@ -1973,7 +2115,8 @@ static void L2capProcessCommandReject(uint16_t aclHandle, const L2capSignalHeade
         if (chan != NULL) {
             psm = L2capGetPsm(chan->lpsm);
             if (psm != NULL) {
-                LOG_DEBUG("L2capCallback disconnectAbnormal:%{public}d begin, cid = 0x%04X, reason = 0", __LINE__, lcid);
+                LOG_DEBUG("L2capCallback disconnectAbnormal:%{public}d begin, cid = 0x%04X, reason = 0", __LINE__,
+                    lcid);
                 psm->service.disconnectAbnormal(lcid, 0, psm->ctx);
                 LOG_DEBUG("L2capCallback disconnectAbnormal:%{public}d end", __LINE__);
             }

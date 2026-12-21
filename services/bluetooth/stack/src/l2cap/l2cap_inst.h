@@ -16,6 +16,7 @@
 #ifndef L2CAP_INST_H
 #define L2CAP_INST_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "l2cap_def.h"
@@ -139,8 +140,16 @@ typedef struct {
     L2capConfigInfo lcfg;
     L2capConfigInfo rcfg;
 
+    bool isFlushable;
+
     L2capErfc erfc;
 } L2capChannel;
+
+#define L2CAP_FLUSHABLE_PACKET_FLUSH_TIMEOUT 0x0001
+static inline uint16_t L2capChanTxFlushTimeout(const L2capChannel *chan)
+{
+    return (chan->isFlushable) ? L2CAP_FLUSHABLE_PACKET_FLUSH_TIMEOUT : chan->lcfg.flushTimeout;
+}
 
 typedef struct {
     uint16_t aclHandle;

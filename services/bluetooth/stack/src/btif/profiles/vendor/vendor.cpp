@@ -405,8 +405,7 @@ static void BtifVendorHwBtifBtsnoopCapture(bool captureFlag)
 static int BtifVendorHwStartSnoopStreamCapture(int streamFd)
 {
     (void)streamFd;
-    // The default stack vendor interface has no live btsnoop stream implementation.
-    // Return unsupported so the service converges it to 2900099 instead of a fake success.
+
     return BT_STATUS_UNSUPPORTED;
 }
 

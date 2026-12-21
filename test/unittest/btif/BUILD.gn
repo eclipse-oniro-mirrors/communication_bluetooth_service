@@ -37,6 +37,8 @@ ohos_unittest("btif_unit_test") {
 
   sources = [
     "btif_hid_profile_test.cpp",
+    "btif_a2dp_audio_render_test.cpp",
+    "btif_av_interface_test.cpp",
     "core_ble_scan_policy_test.cpp",
     "btif_task_scheduler_test.cpp",
     "core_callback_registry_test.cpp",

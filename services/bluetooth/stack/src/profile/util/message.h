@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2026 Huawei Device Co., Ltd.
+ * Copyright (C) 2021 Huawei Device Co., Ltd.
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -13,22 +13,23 @@
  * limitations under the License.
  */
 
-#ifndef BT_PROFILE_PROTO_H
-#define BT_PROFILE_PROTO_H
+#ifndef MESSAGE_H
+#define MESSAGE_H
 
-#include <cstdint>
+namespace utility {
+struct Message {
+public:
 
-namespace OHOS {
-namespace bluetooth {
-/**
- * @brief Protocol type of a single headset profile connection.
- *
- * Currently only Hands-Free Profile (HFP) is supported.
- */
-enum class BtProfileProto : uint8_t {
-    /** Hands-Free Profile, service level connection based. */
-    HFP = 0,
+    Message(int what, int arg1 = 0, void *arg2 = nullptr) : what_(what), arg1_(arg1), arg2_(arg2){};
+
+    Message() = default;
+
+    ~Message() = default;
+
+    int what_ = 0;
+    int arg1_ = 0;
+    void *arg2_ = nullptr;
 };
-}  // namespace bluetooth
-}  // namespace OHOS
-#endif // BT_PROFILE_PROTO_H
+}  // namespace utility
+
+#endif // MESSAGE_H

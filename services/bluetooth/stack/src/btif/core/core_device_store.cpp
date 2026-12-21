@@ -526,6 +526,7 @@ bool SaveLocked()
 {
     std::vector<DeviceStoreRecord> records = SortedRecords(::CoreDeviceStore::GetInstance().GetState().store.records);
     if (records.empty()) {
+        HILOGD("device store empty, remove store file");
         (void)std::remove(bluetooth::btif::kDeviceStoreTmpPath);
         (void)std::remove(bluetooth::btif::kDeviceStorePath);
         return true;
@@ -548,6 +549,12 @@ bool SaveLocked()
     return true;
 }
 
+bool IsNameOnly(const DeviceStoreRecord &record)
+{
+    return !record.paired && !record.hasBond && !record.hasIdentity && !record.hasEncParams && !record.hasCod &&
+        !record.hasPnp && record.uuids.empty();
+}
+
 void ReplaceLocked(std::vector<DeviceStoreRecord> records, NameUpdatePolicy namePolicy)
 {
     for (auto &record : records) {
@@ -559,6 +566,11 @@ void ReplaceLocked(std::vector<DeviceStoreRecord> records, NameUpdatePolicy name
             record.name = existing->second.name;
         }
     }
+
+    std::stable_sort(records.begin(), records.end(),
+        [](const DeviceStoreRecord &left, const DeviceStoreRecord &right) {
+            return IsNameOnly(right) && !IsNameOnly(left);
+        });
 
     ::CoreDeviceStore::GetInstance().GetState().store.records.clear();
     for (const auto &record : records) {
@@ -583,6 +595,7 @@ void LoadLocked()
             HILOGE("decode device store failed size=%{public}d", static_cast<int>(data.size()));
             return;
         }
+        HILOGD("device store file decoded size=%{public}d", static_cast<int>(data.size()));
         for (const auto &record : records) {
             ::CoreDeviceStore::GetInstance().GetState().store.records[AddressKey(record.address)] = record;
         }
@@ -632,6 +645,8 @@ static void CoreDeviceStoreRemove(const std::array<uint8_t, BTIF_DEVICE_ADDRESS_
 {
     CoreDeviceStoreLoad();
     std::lock_guard<std::mutex> lock(::CoreDeviceStore::GetInstance().GetState().store.mutex);
+    HILOGD("remove device store record, current=%{public}zu",
+        ::CoreDeviceStore::GetInstance().GetState().store.records.size());
     if (::CoreDeviceStore::GetInstance().GetState().store.records.erase(AddressKey(address)) > 0) {
         (void)SaveLocked();
     }

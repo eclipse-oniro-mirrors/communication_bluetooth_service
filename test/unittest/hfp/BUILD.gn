@@ -43,6 +43,7 @@ config("hfp_stack_private_config") {
     "$STACK_DIR/src/btif/profiles/util",
     "$STACK_DIR/src/btif/profiles/hfp/hfp_ag",
     "$STACK_DIR/src/btif/profiles/hfp/hfp_hf",
+    "$STACK_DIR/src/profile/util",
     "$STACK_DIR/include",
     "$STACK_DIR/src",
     "$STACK_DIR/platform",

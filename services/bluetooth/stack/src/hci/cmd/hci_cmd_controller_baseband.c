@@ -154,7 +154,10 @@ int HCI_WriteCurrentIacLap(const HciWriteCurrentIacLapParam *param)
         offset += 1;
 
         for (size_t i = 0; i < param->numCurrentIAC; i++) {
-            (void)memcpy_s(data + offset, length - offset, &param->iacLAP[i], IACLAP_SIZE);
+            if (memcpy_s(data + offset, length - offset, &param->iacLAP[i], IACLAP_SIZE) != EOK) {
+                MEM_MALLOC.free(data);
+                return BT_BAD_PARAM;
+            }
             offset += IACLAP_SIZE;
         }
 
@@ -320,6 +323,19 @@ int HCI_WriteLinkSupervisionTimeout(const HciWriteLinkSupervisionTimeoutParam *p
 
     HciCmd *cmd = HciAllocCmd(HCI_WRITE_LINK_SUPERVISION_TIMEOUT, (void *)param,
         sizeof(HciWriteLinkSupervisionTimeoutParam));
+    if (cmd == NULL) {
+        return BT_NO_MEMORY;
+    }
+    return HciSendCmd(cmd);
+}
+
+int HCI_EnhancedFlush(const HciEnhancedFlushParam *param)
+{
+    if (param == NULL) {
+        return BT_BAD_PARAM;
+    }
+    /* Wire length is handle(2) + packetType(1) = 3; sizeof(struct) would add tail padding. */
+    HciCmd *cmd = HciAllocCmd(HCI_ENHANCED_FLUSH, (void *)param, sizeof(param->handle) + sizeof(param->packetType));
     if (cmd == NULL) {
         return BT_NO_MEMORY;
     }
