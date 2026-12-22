@@ -101,6 +101,8 @@ struct CorePairingManager::State {
      * features. Until configured, keep the historical NoIO default. */
     uint8_t localIoCapability = GAP_IO_NOINPUTNOOUTPUT;
     bool localIoCapabilityValid = false;
+    /* Bumped on every LE policy write to detect external changes. */
+    uint32_t localIoPolicyGeneration = 0;
     uint32_t requestedAuthReq = GAP_LE_AUTH_REQ_BONDING | GAP_LE_AUTH_REQ_BIT_SC;
     /* Key distribution pushed with the pair-feature policy (GAP_LE_KEY_DIST_*). */
     uint8_t pairInitKeyDis = GAP_LE_KEY_DIST_ENC_KEY | GAP_LE_KEY_DIST_ID_KEY;

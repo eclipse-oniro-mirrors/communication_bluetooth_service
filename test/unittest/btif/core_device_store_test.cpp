@@ -238,3 +238,30 @@ HWTEST_F(CoreDeviceStoreTest, CoreDeviceStore_LoadIsIdempotent_008, TestSize.Lev
     ASSERT_TRUE(::CoreDeviceStore::GetName(address, stored));
     EXPECT_EQ(stored, name);
 }
+
+HWTEST_F(CoreDeviceStoreTest, CoreDeviceStore_FullStoreKeepsNewestRecord_009, TestSize.Level1)
+{
+    std::vector<bluetooth::btif::DeviceStoreRecord> records;
+    records.reserve(bluetooth::btif::BTIF_DEVICE_MAX_RECORDS);
+    for (size_t i = 0; i < bluetooth::btif::BTIF_DEVICE_MAX_RECORDS; ++i) {
+        bluetooth::btif::DeviceStoreRecord record;
+        record.address = {0x10, 0x20, 0x30, 0x40, 0x50, static_cast<uint8_t>(i)};
+        records.push_back(record);
+    }
+    records[0].hasBond = true;
+    records[0].bondedSeq = 1;
+    ASSERT_TRUE(::CoreDeviceStore::Replace(records));
+
+    const std::array<uint8_t, RawAddress::kLength> newAddress = {0xDF, 0x6A, 0xAA, 0xBB, 0xCC, 0xDC};
+    const std::array<uint8_t, RawAddress::kLength> evictedAddress = records[1].address;
+    RawAddress newAddr(newAddress);
+    ::CoreDeviceStore::CacheRemoteClass(newAddr, 0x540);
+
+    uint32_t cod = 0;
+    ASSERT_TRUE(::CoreDeviceStore::GetRemoteClass(newAddr, cod));
+    EXPECT_EQ(cod, 0x540U);
+    auto snapshot = ::CoreDeviceStore::Snapshot();
+    ASSERT_EQ(snapshot.size(), bluetooth::btif::BTIF_DEVICE_MAX_RECORDS);
+    EXPECT_EQ(FindRecords(records[0].address).size(), 1U);
+    EXPECT_TRUE(FindRecords(evictedAddress).empty());
+}

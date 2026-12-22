@@ -72,6 +72,18 @@ thread_local int g_gattScannerCallbackDepth = 0;
 
 constexpr uint32_t K_SCANNER_CLEANUP_WAIT_MS = 2000;
 
+const btgatt_client_callbacks_t *&ClientCallbacksOverride()
+{
+    static const btgatt_client_callbacks_t *callbacks = nullptr;
+    return callbacks;
+}
+
+const btgatt_server_callbacks_t *&ServerCallbacksOverride()
+{
+    static const btgatt_server_callbacks_t *callbacks = nullptr;
+    return callbacks;
+}
+
 bt_status_t BtifGattInit(const btgatt_callbacks_t *callbacks)
 {
     /* Snapshot consumers copy the table under this mutex, so the wait-free
@@ -117,6 +129,8 @@ void BtifGattCleanup()
     {
         std::lock_guard<std::mutex> lock(GattCallbacksMutex());
         GattCallbacks() = nullptr;
+        ClientCallbacksOverride() = nullptr;
+        ServerCallbacksOverride() = nullptr;
         g_clientCallbacks.Set(&g_emptyClientCallbacks, false);
         g_serverCallbacks.Set(&g_emptyServerCallbacks, false);
     }
@@ -152,6 +166,18 @@ const btgatt_scanner_callbacks_t *BtifAcquireGattScannerCallbacks()
 GattClientCallbacksRef g_clientCallbacks;
 GattServerCallbacksRef g_serverCallbacks;
 
+void BtifGattOverrideClientCallbacks(const btgatt_client_callbacks_t *callbacks)
+{
+    std::lock_guard<std::mutex> lock(GattCallbacksMutex());
+    ClientCallbacksOverride() = callbacks;
+}
+
+void BtifGattOverrideServerCallbacks(const btgatt_server_callbacks_t *callbacks)
+{
+    std::lock_guard<std::mutex> lock(GattCallbacksMutex());
+    ServerCallbacksOverride() = callbacks;
+}
+
 btgatt_client_callbacks_t BtifGetGattClientCallbacksSnapshot()
 {
     /* Copy the published table under the callbacks mutex: this copy and the
@@ -160,6 +186,9 @@ btgatt_client_callbacks_t BtifGetGattClientCallbacksSnapshot()
      * stays coherent for the whole framework call regardless of concurrent
      * cleanup. Returns a zeroed table when callbacks are not registered. */
     std::lock_guard<std::mutex> lock(GattCallbacksMutex());
+    if (ClientCallbacksOverride() != nullptr) {
+        return *ClientCallbacksOverride();
+    }
     if (!static_cast<bool>(g_clientCallbacks)) {
         return {};
     }
@@ -167,6 +196,28 @@ btgatt_client_callbacks_t BtifGetGattClientCallbacksSnapshot()
 }
 
 btgatt_server_callbacks_t BtifGetGattServerCallbacksSnapshot()
+{
+    std::lock_guard<std::mutex> lock(GattCallbacksMutex());
+    if (ServerCallbacksOverride() != nullptr) {
+        return *ServerCallbacksOverride();
+    }
+    if (!static_cast<bool>(g_serverCallbacks)) {
+        return {};
+    }
+    return g_serverCallbacksStorage;
+}
+
+/* Underlying framework tables, ignoring any override table. */
+btgatt_client_callbacks_t BtifGetGattClientCallbacksRawSnapshot()
+{
+    std::lock_guard<std::mutex> lock(GattCallbacksMutex());
+    if (!static_cast<bool>(g_clientCallbacks)) {
+        return {};
+    }
+    return g_clientCallbacksStorage;
+}
+
+btgatt_server_callbacks_t BtifGetGattServerCallbacksRawSnapshot()
 {
     std::lock_guard<std::mutex> lock(GattCallbacksMutex());
     if (!static_cast<bool>(g_serverCallbacks)) {

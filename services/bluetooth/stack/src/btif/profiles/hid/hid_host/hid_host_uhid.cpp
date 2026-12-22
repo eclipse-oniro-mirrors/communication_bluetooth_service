@@ -25,6 +25,7 @@
 
 #include "hid_host_device.h"
 #include "hid_host_profile.h"
+#include "hid_common.h"
 #include "log.h"
 #include "securec.h"
 
@@ -40,11 +41,6 @@ constexpr nfds_t POLL_FD_COUNT = 1;
 
 /* UHID_STOP within this window after UHID_START is treated as noise. */
 constexpr uint32_t UHID_EARLY_STOP_WINDOW_MS = 800;
-
-/* Return code of the UHID bridge when an operation fails. */
-constexpr int HID_HOST_FAILURE = 1;
-
-constexpr int HID_HOST_SUCCESS = 0;
 
 constexpr char UHID_DEVICE_PATH[] = "/dev/uhid";
 
@@ -172,11 +168,22 @@ void HidHostUhid::ScheduleDeferredRecreate()
 {
     std::string addr = address_;
     bool posted = HidHostProfile::GetInstance().PostTask([addr]() {
-        HidHostDevice *device = HidHostProfile::GetInstance().FindByAddrString(addr);
-        if (device == nullptr || device->GetUhid() == nullptr) {
+        HidHostProfile &profile = HidHostProfile::GetInstance();
+        HidHostUhid *uhid = nullptr;
+        HidHostDevice *device = profile.FindByAddrString(addr);
+        if (device != nullptr) {
+            uhid = device->GetUhid();
+        } else {
+            /* Also look up BLE sessions for deferred UHID rebuild. */
+            HidHostBleDevice *bleDevice = profile.FindBleByAddrString(addr);
+            if (bleDevice != nullptr) {
+                uhid = bleDevice->GetUhid();
+            }
+        }
+        if (uhid == nullptr) {
             return;
         }
-        device->GetUhid()->RecreateIfPending("deferred-after-STOP");
+        uhid->RecreateIfPending("deferred-after-STOP");
     });
     if (!posted) {
         /* No rebuild will run: clear it, or injections stay stuck. */
@@ -589,22 +596,22 @@ void HidHostUhid::HandleCloseEvent()
     waitCond_.notify_all();
 }
 
+/* BLE UHID output/feature/set-report downlink is not implemented yet. */
 void HidHostUhid::ReadUhidOutPut(uhid_event ev)
 {
     (void)ev;
-    // Keyboard input demo: LED/output path not wired yet.
-    HILOGI("UHID_OUTPUT ignored (no LED path)");
+    HILOGI("UHID_OUTPUT ignored (BLE output report downlink unsupported)");
 }
 
 void HidHostUhid::ReadUhidFeature(uhid_event ev)
 {
-    HILOGI("UHID_FEATURE ignored id=%{public}d rnum=%{public}d", ev.u.feature.id,
-        ev.u.feature.rnum);
+    HILOGI("UHID_FEATURE ignored (BLE feature report downlink unsupported) id=%{public}d rnum=%{public}d",
+        ev.u.feature.id, ev.u.feature.rnum);
 }
 
 void HidHostUhid::ReadUhidSetReport(uhid_event ev)
 {
-    HILOGI("UHID_SET_REPORT ignored id=%{public}d size=%{public}u",
+    HILOGI("UHID_SET_REPORT ignored (BLE set-report downlink unsupported) id=%{public}d size=%{public}u",
         ev.u.set_report.id, ev.u.set_report.size);
 }
 

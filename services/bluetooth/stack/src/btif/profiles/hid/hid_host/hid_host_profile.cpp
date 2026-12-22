@@ -23,8 +23,11 @@
 #include <vector>
 
 #include "gap_if.h"
+#include "hid_host_ble.h"
 #include "hid_host_device.h"
+#include "hid_common.h"
 #include "log.h"
+#include "log_util.h"
 #include "packet.h"
 #include "securec.h"
 
@@ -32,27 +35,8 @@ namespace OHOS {
 namespace bluetooth {
 
 namespace {
-/* HID profile PSM values (Bluetooth Assigned Numbers). */
-constexpr uint16_t HID_CONTROL_PSM = 0x0011;
-constexpr uint16_t HID_INTERRUPT_PSM = 0x0013;
-
-/* "AA:BB:CC:DD:EE:FF" plus the terminator. */
-constexpr uint16_t BT_ADDR_STR_BUF_LEN = 18;
-
 /* Upper bound on live sessions: inbound requests must not grow the map without limit. */
 constexpr size_t HID_HOST_MAX_DEVICES = 32;
-
-/* Format a BT address as "AA:BB:CC:DD:EE:FF"; empty string on conversion failure. */
-static std::string BtAddrToString(const BtAddr &addr)
-{
-    char buf[BT_ADDR_STR_BUF_LEN] = {0};
-    int ret = snprintf_s(buf, sizeof(buf), sizeof(buf) - 1, "%02X:%02X:%02X:%02X:%02X:%02X", addr.addr[0],
-        addr.addr[1], addr.addr[2], addr.addr[3], addr.addr[4], addr.addr[5]);
-    if (ret < 0) {
-        return std::string();
-    }
-    return std::string(buf);
-}
 
 static const char *BthhConnStateName(HidHostConnState state)
 {
@@ -101,6 +85,17 @@ int HidHostProfile::Init(HidHostConnCb cb)
         }
         return ret;
     }
+    ret = HidHostBleRegisterPairCallback();
+    if (ret != BT_SUCCESS) {
+        HILOGE("HidHostBleRegisterPairCallback failed ret=%{public}d", ret);
+        DeregisterSecurityAndL2cap();
+        dispatcher_.Uninitialize();
+        {
+            std::lock_guard<std::mutex> lock(connStateLock_);
+            connCb_ = nullptr;
+        }
+        return ret;
+    }
     ready_ = true;
     return BT_SUCCESS;
 }
@@ -128,6 +123,19 @@ void HidHostProfile::Cleanup()
     }
     devices_.clear();
 
+    for (auto &pair : bleDevices_) {
+        if (pair.second != nullptr) {
+            (void)pair.second->Disconnect();
+        }
+    }
+    bleDevices_.clear();
+    {
+        std::lock_guard<std::mutex> lock(connStateLock_);
+        bleSessionAddrs_.clear();
+    }
+    HidHostBleReleaseGattInterpose();
+
+    HidHostBleDeregisterPairCallback();
     DeregisterSecurityAndL2cap();
     {
         std::lock_guard<std::mutex> lock(connStateLock_);
@@ -311,6 +319,84 @@ void HidHostProfile::RemoveDeviceAsync(const std::string &addrStr, const HidHost
     }
 }
 
+HidHostBleDevice *HidHostProfile::GetOrCreateBleDevice(const BtAddr &addr)
+{
+    std::string key = BtAddrToString(addr);
+    auto it = bleDevices_.find(key);
+    if (it != bleDevices_.end()) {
+        return it->second.get();
+    }
+    if (bleDevices_.size() >= HID_HOST_MAX_DEVICES) {
+        HILOGE("ble device table full, no session for a new peer (max=%{public}zu)", HID_HOST_MAX_DEVICES);
+        return nullptr;
+    }
+    auto device = std::make_unique<HidHostBleDevice>(addr);
+    HidHostBleDevice *raw = device.get();
+    bleDevices_[key] = std::move(device);
+    {
+        std::lock_guard<std::mutex> lock(connStateLock_);
+        bleSessionAddrs_.insert(key);
+    }
+    HILOGI("create ble device session, total=%{public}zu", bleDevices_.size());
+    return raw;
+}
+
+HidHostBleDevice *HidHostProfile::FindBleByAddrString(const std::string &addrStr)
+{
+    auto it = bleDevices_.find(addrStr);
+    if (it == bleDevices_.end()) {
+        return nullptr;
+    }
+    return it->second.get();
+}
+
+bool HidHostProfile::HasBleSession(const std::string &addrStr)
+{
+    std::lock_guard<std::mutex> lock(connStateLock_);
+    return bleSessionAddrs_.find(addrStr) != bleSessionAddrs_.end();
+}
+
+HidHostBleDevice *HidHostProfile::FindBleByConnId(int connId)
+{
+    for (auto &pair : bleDevices_) {
+        if (pair.second != nullptr && pair.second->GetConnId() == connId) {
+            return pair.second.get();
+        }
+    }
+    return nullptr;
+}
+
+bool HidHostProfile::IsLiveBleDevice(const HidHostBleDevice *device) const
+{
+    if (device == nullptr) {
+        return false;
+    }
+    for (const auto &pair : bleDevices_) {
+        if (pair.second.get() == device) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void HidHostProfile::RemoveBleDeviceIfIdle(const std::string &addrStr)
+{
+    auto it = bleDevices_.find(addrStr);
+    if (it == bleDevices_.end()) {
+        return;
+    }
+    if (it->second != nullptr && !it->second->IsIdle()) {
+        return;
+    }
+    HILOGI("remove idle ble device session, total=%{public}zu", bleDevices_.size());
+    bleDevices_.erase(it);
+    {
+        std::lock_guard<std::mutex> lock(connStateLock_);
+        bleSessionAddrs_.erase(addrStr);
+    }
+    RemoveConnState(addrStr);
+}
+
 int HidHostProfile::Connect(const BtAddr &addr)
 {
     HILOGI("connect request, transport=br/edr");
@@ -350,6 +436,56 @@ int HidHostProfile::Disconnect(const BtAddr &addr)
     });
     if (!posted) {
         HILOGE("post disconnect task failed");
+        return BT_BAD_STATUS;
+    }
+    return BT_SUCCESS;
+}
+
+int HidHostProfile::ConnectBle(const BtAddr &addr)
+{
+    HILOGI("connect request, transport=le");
+    if (!ready_) {
+        HILOGE("connect request rejected: profile not ready");
+        return BT_BAD_STATUS;
+    }
+    bool posted = PostTask([this, addr]() {
+        HidHostBleDevice *device = GetOrCreateBleDevice(addr);
+        if (device == nullptr) {
+            HILOGW("no ble session for connect request, total=%{public}zu", bleDevices_.size());
+            /* BT_SUCCESS was already returned: report the terminal state. */
+            NotifyConnState(addr, HidHostConnState::DISCONNECTED);
+            return;
+        }
+        if (device->Connect() != HID_HOST_SUCCESS && device->IsIdle()) {
+            /* Keep live state when the rejected attempt left a busy session. */
+            HILOGW("ble connect rejected (unavailable), total=%{public}zu", bleDevices_.size());
+            NotifyConnState(addr, HidHostConnState::DISCONNECTED);
+        }
+        /* A failed connect leaves an idle session behind; do not keep a slot. */
+        RemoveBleDeviceIfIdle(BtAddrToString(addr));
+    });
+    if (!posted) {
+        HILOGE("post ble connect task failed");
+        return BT_BAD_STATUS;
+    }
+    return BT_SUCCESS;
+}
+
+int HidHostProfile::DisconnectBle(const BtAddr &addr)
+{
+    HILOGI("disconnect request, transport=le");
+    if (!ready_) {
+        HILOGE("disconnect request rejected: profile not ready");
+        return BT_BAD_STATUS;
+    }
+    bool posted = PostTask([this, addr]() {
+        HidHostBleDevice *device = FindBleByAddrString(BtAddrToString(addr));
+        if (device != nullptr) {
+            (void)device->Disconnect();
+        }
+    });
+    if (!posted) {
+        HILOGE("post ble disconnect task failed");
         return BT_BAD_STATUS;
     }
     return BT_SUCCESS;

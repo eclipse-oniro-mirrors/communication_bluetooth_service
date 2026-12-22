@@ -22,6 +22,7 @@
 #include "log.h"
 
 #include "smp/smp.h"
+#include "smp/smp_common.h"
 
 typedef struct {
     uint16_t handle;
@@ -188,12 +189,14 @@ static void GapRecvLePairResult(uint16_t handle, uint8_t status, const SMP_PairR
             result->localKeyDist,
             result->peerKeyDist);
     } else {
+        SMP_ClearPairSessionHandle(handle);
         return;
     }
 
     GapLePairResultParam *smParam = MEM_MALLOC.alloc(sizeof(GapLePairResultParam));
     if (smParam == NULL) {
         LOG_ERROR("%{public}s: Alloc error.", __FUNCTION__);
+        SMP_ClearPairSessionHandle(handle);
         return;
     }
 
@@ -204,6 +207,7 @@ static void GapRecvLePairResult(uint16_t handle, uint8_t status, const SMP_PairR
     int ret = GapRunTaskUnBlockProcess(GapLePairResultTask, smParam, NULL);
     if (ret != BT_SUCCESS) {
         LOG_ERROR("%{public}s: Task error:%{public}d.", __FUNCTION__, ret);
+        SMP_ClearPairSessionHandle(handle);
     }
 }
 

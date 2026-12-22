@@ -54,6 +54,8 @@ static const uint8_t SALT[SMP_ENCRYPT_KEY_LEN] = {
 };  // The key of an encryption algorithm.
 
 static SMP_PairMng g_smpPairMng = {0x00};
+/* Handle whose pairing result is pending delivery to GAP. */
+static uint16_t g_smpPairSessionHandle = SMP_INVALID_PAIR_SESSION_HANDLE;
 static SMP_Callback_t g_smpCallBack = {0x00};
 static bool g_smpSecureConnOnlyMode = false;
 
@@ -155,6 +157,7 @@ static void SMP_StartupTask(void *context)
     g_smpSecureConnOnlyMode = false;
     SMP_ClearScOobData(true);
     SMP_ClearPairState(&g_smpPairMng);
+    SMP_SetPairSessionHandle(SMP_INVALID_PAIR_SESSION_HANDLE);
     SMP_SetEncCmdList(SMP_ListCreate(SMP_FreeEncCmd));
     channel.cid = L2CAP_LE_SMP_CHANNEL;
     channel.leConnected = SMP_Connected;
@@ -193,6 +196,7 @@ static void SMP_ShutdownTask(void *context)
     g_smpSecureConnOnlyMode = false;
     SMP_ClearScOobData(true);
     SMP_ClearPairState(&g_smpPairMng);
+    SMP_SetPairSessionHandle(SMP_INVALID_PAIR_SESSION_HANDLE);
     SMP_ListDelete(SMP_GetEncCmdList());
     SMP_SetEncCmdList(NULL);
     BTM_DeleteProcessingQueue(PROCESSING_QUEUE_ID_SMP);
@@ -325,6 +329,7 @@ static void SMP_StartPairTask(void *context)
         (void)memset_s(&g_smpPairMng, sizeof(g_smpPairMng), 0x00, sizeof(g_smpPairMng));
         g_smpPairMng.state = SMP_STATE_PAIRING;
         g_smpPairMng.handle = param->handle;
+        SMP_SetPairSessionHandle(param->handle);
         g_smpPairMng.role = SMP_ROLE_MASTER;
         g_smpPairMng.alarm = AlarmCreate("", false);
         g_smpPairMng.local.addr.type = param->localAddr.type;
@@ -1879,6 +1884,24 @@ static void SMP_GenScOobDataTask(void *context)
 SMP_PairMng *SMP_GetPairMng()
 {
     return &g_smpPairMng;
+}
+
+void SMP_SetPairSessionHandle(uint16_t handle)
+{
+    (void)__atomic_store_n(&g_smpPairSessionHandle, handle, __ATOMIC_RELEASE);
+}
+
+bool SMP_IsPairSessionActive(uint16_t handle)
+{
+    return __atomic_load_n(&g_smpPairSessionHandle, __ATOMIC_ACQUIRE) == handle &&
+        handle != SMP_INVALID_PAIR_SESSION_HANDLE;
+}
+
+void SMP_ClearPairSessionHandle(uint16_t handle)
+{
+    uint16_t expected = handle;
+    (void)__atomic_compare_exchange_n(
+        &g_smpPairSessionHandle, &expected, SMP_INVALID_PAIR_SESSION_HANDLE, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
 }
 
 static int SMP_SecureZero(void *buf, size_t len)

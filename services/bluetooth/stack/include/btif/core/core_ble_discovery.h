@@ -19,6 +19,7 @@
 #include <cstdint>
 
 #include "btstack.h"
+#include "types/raw_address.h"
 
 // Stack-side BLE device discovery channel, independent of the BR inquiry
 // path owned by CoreDiscoveryManager. The session lifecycle is held by the
@@ -37,6 +38,9 @@ public:
     // the ADV+SCAN_RSP merge eligibility (ADV_IND / ADV_SCAN_IND / SCAN_RSP).
     static void HandleScanReport(
         uint8_t advType, const BtAddr *address, int8_t rssi, const uint8_t *advData, uint16_t advLen);
+
+    // Publish HOGP/HID UUIDs for a newly bonded LE HID peer.
+    static bool PublishBondedHidUuids(const RawAddress &address);
 
 private:
     CoreBleDiscovery() = delete;

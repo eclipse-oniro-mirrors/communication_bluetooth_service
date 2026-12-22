@@ -423,6 +423,14 @@ void BTM_AddLePairedDevice(const BtmLePairedDevice *device)
         return;
     }
 
+    /* Lock order: g_aclListLock before g_lePairedDevicesLock. */
+    uint16_t connectedHandle = 0;
+    bool peerConnected = BtmGetLeAclHandleByAddress(&device->addr, &connectedHandle) == BT_SUCCESS;
+    if (!peerConnected && !IsZeroAddress(device->remoteIdentityAddress.addr)) {
+        peerConnected =
+            BtmGetLeAclHandleByAddress(&device->remoteIdentityAddress, &connectedHandle) == BT_SUCCESS;
+    }
+
     MutexLock(g_lePairedDevicesLock);
 
     BtmStopAutoConnection();
@@ -436,7 +444,10 @@ void BTM_AddLePairedDevice(const BtmLePairedDevice *device)
     if (BTM_IsControllerSupportLlPrivacy()) {
         BtmEnableAddressResolution();
     }
-    BtmStartAutoConnection();
+    /* Skip only when the connected peer is the sole whitelist entry. */
+    if (!peerConnected || BtmGetDeviceCountInWhiteList() > 1) {
+        BtmStartAutoConnection();
+    }
 
     char anonAddr[BT_LOG_ADDR_STR_LEN];
     BtLogAnonAddrFormat(anonAddr, device->addr.addr);

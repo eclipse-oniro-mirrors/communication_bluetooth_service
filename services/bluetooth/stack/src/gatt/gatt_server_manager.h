@@ -71,6 +71,10 @@ struct GattServerService {
 };
 
 struct PendingAttRequest {
+    PendingAttRequest() = default;
+    PendingAttRequest(uint16_t handle, uint16_t cid, uint16_t eventId, bool longRead)
+        : connectHandle(handle), lecid(cid), event(eventId), isLongRead(longRead)
+    {}
     uint16_t connectHandle;
     /* Source bearer of the request: a non-zero cid pins the response to the
      * requesting EATT channel (Vol 3 Part F, 3.3.3), zero keeps the UATT
@@ -78,6 +82,10 @@ struct PendingAttRequest {
     uint16_t lecid;
     uint16_t event;
     bool isLongRead;
+    /* Commit stack CCCD copy only when the framework accepts (status == 0). */
+    bool commitCccdOnResponse = false;
+    uint16_t cccdHandle = 0;
+    std::vector<uint8_t> cccdValue;
 };
 
 struct PendingServerReadPhy {
@@ -247,7 +255,7 @@ private:
     /* Forward a Write / Write Command to the framework serving callback. */
     void ForwardWriteToFramework(uint16_t connectHandle, uint16_t cid, uint16_t event,
         uint16_t reqOpcode, uint16_t handle, bool isDesc, bool needResponse,
-        bool reportUnserved, const std::vector<uint8_t> &value);
+        bool reportUnserved, const std::vector<uint8_t> &value, bool deferCccdCommit = false);
     /* Answer a READ BLOB request from the local database value; true when handled. */
     bool SendReadBlobFromLocalValue(uint16_t connectHandle, uint16_t cid,
         const AttReadBlobReqPrepareWriteValue &readBlob, const std::vector<uint8_t> &localValue);

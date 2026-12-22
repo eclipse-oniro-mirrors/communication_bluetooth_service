@@ -86,6 +86,14 @@ extern GattServerCallbacksRef g_serverCallbacks;
 btgatt_client_callbacks_t BtifGetGattClientCallbacksSnapshot();
 btgatt_server_callbacks_t BtifGetGattServerCallbacksSnapshot();
 
+/* Underlying framework callback tables, ignoring any override table. */
+btgatt_client_callbacks_t BtifGetGattClientCallbacksRawSnapshot();
+btgatt_server_callbacks_t BtifGetGattServerCallbacksRawSnapshot();
+
+/* Temporarily override the GATT callback table; nullptr restores it. */
+void BtifGattOverrideClientCallbacks(const btgatt_client_callbacks_t *callbacks);
+void BtifGattOverrideServerCallbacks(const btgatt_server_callbacks_t *callbacks);
+
 /* Proactive GATT server setup, called from BtifGattInit. Registers the
  * ATT server data/connection callbacks and builds the default GAP/DIS/GATT
  * services so a phone can discover them even without the framework calling

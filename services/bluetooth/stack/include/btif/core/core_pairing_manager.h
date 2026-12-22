@@ -105,6 +105,16 @@ public:
         uint8_t respKeyDis = 0;
     };
     static void SetLePairFeaturePolicy(const LePairFeaturePolicy &policy);
+    /* Snapshot of LE IO capability fields for temporary override restore. */
+    struct LeIoCapabilityState {
+        uint8_t ioCapability = 0;
+        bool valid = false;
+        uint32_t generation = 0;
+    };
+    /* Override only the LE IO capability; returns the state after this write. */
+    static LeIoCapabilityState SetLeIoCapability(uint8_t ioCapability);
+    static LeIoCapabilityState GetLeIoCapabilityState();
+    static void RestoreLeIoCapability(const LeIoCapabilityState &state);
     /* Per-device hook deciding whether Secure Connections is disabled for a peer
      * (compat list); null means SC is always allowed. */
     static void RegisterLeScDisableHook(bool (*hook)(const RawAddress &address));

@@ -17,10 +17,14 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "btif/common/btif_constants.h"
+#include "btif/core/core_device_store.h"
+#include "types/bluetooth/uuid.h"
 
 using namespace testing::ext;
 
@@ -51,11 +55,13 @@ class CoreSdpDiscoveryTest : public testing::Test {
     {
         BackupStore();
         ::CoreSdpDiscovery::Cleanup();
+        ::CoreDeviceStore::Replace({});
     }
 
     void TearDown() override
     {
         ::CoreSdpDiscovery::Cleanup();
+        ::CoreDeviceStore::Replace({});
         RestoreStore();
     }
 };
@@ -71,5 +77,35 @@ HWTEST_F(CoreSdpDiscoveryTest, CoreSdpDiscovery_UnpairedEmptyAddress_002, TestSi
 {
     RawAddress address = {};
     ::CoreSdpDiscovery::OnUnpaired(address);
+    SUCCEED();
+}
+
+HWTEST_F(CoreSdpDiscoveryTest, CoreSdpDiscovery_CacheRemoteUuidsEmpty_003, TestSize.Level1)
+{
+    RawAddress address(std::array<uint8_t, RawAddress::kLength>{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 });
+    EXPECT_FALSE(::CoreSdpDiscovery::CacheRemoteUuids(address, {}));
+}
+
+HWTEST_F(CoreSdpDiscoveryTest, CoreSdpDiscovery_CacheRemoteUuidsDedup_004, TestSize.Level1)
+{
+    const std::array<uint8_t, RawAddress::kLength> addrBytes = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
+    RawAddress address(addrBytes);
+    std::vector<bluetooth::Uuid> uuids = {
+        bluetooth::Uuid::From16Bit(0x1812), bluetooth::Uuid::From16Bit(0x1124)
+    };
+    EXPECT_TRUE(::CoreSdpDiscovery::CacheRemoteUuids(address, uuids));
+    EXPECT_FALSE(::CoreSdpDiscovery::CacheRemoteUuids(address, uuids));
+
+    auto records = ::CoreDeviceStore::Snapshot();
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(records[0].address, addrBytes);
+    EXPECT_EQ(records[0].uuids.size(), 2U);
+}
+
+HWTEST_F(CoreSdpDiscoveryTest, CoreSdpDiscovery_ReportRemoteUuidsWithoutScheduler_005, TestSize.Level1)
+{
+    RawAddress address(std::array<uint8_t, RawAddress::kLength>{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 });
+    std::vector<bluetooth::Uuid> uuids = { bluetooth::Uuid::From16Bit(0x1812) };
+    ::CoreSdpDiscovery::ReportRemoteUuids(address, uuids);
     SUCCEED();
 }

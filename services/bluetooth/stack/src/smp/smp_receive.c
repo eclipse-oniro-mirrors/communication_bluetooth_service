@@ -210,6 +210,7 @@ static void SMP_ReceivePairingRequest(uint16_t handle, const Buffer *buffer)
     (void)memset_s(SMP_GetPairMng(), sizeof(SMP_PairMng), 0x00, sizeof(SMP_PairMng));
     SMP_GetPairMng()->state = SMP_STATE_PAIRING;
     SMP_GetPairMng()->handle = handle;
+    SMP_SetPairSessionHandle(handle);
     SMP_GetPairMng()->role = SMP_ROLE_SLAVE;
     SMP_GetPairMng()->alarm = AlarmCreate("", false);
     (void)memcpy_s(&SMP_GetPairMng()->peer.pairParam, sizeof(SMP_PairParam), &pairParamTemp, sizeof(SMP_PairParam));

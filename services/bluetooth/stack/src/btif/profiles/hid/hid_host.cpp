@@ -16,15 +16,18 @@
 #include "btif/profiles/hid/hid.h"
 #include "btif/profiles/profile_interfaces.h"
 
+#include <cstring>
 #include <mutex>
 
+#include "btif/core/core_device_store.h"
 #include "securec.h"
 #include "btstack.h"
 #include "hid_host_profile.h"
+#include "hid_common.h"
 #include "log.h"
+#include "types/bt_transport.h"
 
-/* BR/EDR part of the btif HID Host. The BLE/HOGP path (ConnectLe, address type
- * resolution) is not ported, and the callback signature is (RawAddress*, state). */
+/* btif HID Host: resolve BR/EDR or BLE transport from bond store. */
 
 namespace {
 
@@ -34,27 +37,20 @@ std::mutex g_lock;
 bthh_callbacks_t g_cbs = {};
 bool g_inited = false;
 
-void RawToBtAddr(const RawAddress &in, BtAddr *out)
+/* BLE HOGP uses the bond store for transport and LE address type. */
+bool ResolveLeTransport(const RawAddress &in, BtAddr *out)
 {
-    if (out == nullptr) {
-        return;
+    for (const auto &record : CoreDeviceStore::Snapshot()) {
+        if (memcmp(record.address.data(), in.address, BT_ADDRESS_SIZE) != 0) {
+            continue;
+        }
+        if (!record.hasIdentity && record.transport != BT_TRANSPORT_LE) {
+            return false;
+        }
+        out->type = record.addressType;
+        return true;
     }
-    if (memcpy_s(out->addr, sizeof(out->addr), in.address, BT_ADDRESS_SIZE) != EOK) {
-        HILOGE("memcpy_s failed");
-        return;
-    }
-    out->type = BT_PUBLIC_DEVICE_ADDRESS;
-}
-
-void BtAddrToRaw(const BtAddr &in, RawAddress *out)
-{
-    if (out == nullptr) {
-        return;
-    }
-    if (memcpy_s(out->address, sizeof(out->address), in.addr, BT_ADDRESS_SIZE) != EOK) {
-        HILOGE("memcpy_s failed");
-        return;
-    }
+    return false;
 }
 
 bthh_connection_state_t ToBthhState(HidHostConnState state)
@@ -122,7 +118,11 @@ bt_status_t BtifHidHostConnect(RawAddress* bd_addr)
             return BT_STATUS_NOT_READY;
         }
     }
-    int ret = HidHostProfile::GetInstance().Connect(addr);
+    const bool isLe = ResolveLeTransport(*bd_addr, &addr);
+    HILOGI("btif connect transport=%{public}s, addr.type=%{public}d", isLe ? "le" : "br/edr", addr.type);
+    HidHostProfile &profile = HidHostProfile::GetInstance();
+    int ret = isLe ? profile.ConnectBle(addr) : profile.Connect(addr);
+    HILOGI("btif connect transport=%{public}s ret=%{public}d", isLe ? "le" : "br/edr", ret);
     return (ret == BT_SUCCESS) ? BT_STATUS_SUCCESS : BT_STATUS_FAIL;
 }
 
@@ -139,7 +139,10 @@ bt_status_t BtifHidHostDisconnect(RawAddress* bd_addr)
             return BT_STATUS_NOT_READY;
         }
     }
-    int ret = HidHostProfile::GetInstance().Disconnect(addr);
+    const bool isLe = ResolveLeTransport(*bd_addr, &addr);
+    HidHostProfile &profile = HidHostProfile::GetInstance();
+    int ret = isLe ? profile.DisconnectBle(addr) : profile.Disconnect(addr);
+    HILOGI("btif disconnect transport=%{public}s ret=%{public}d", isLe ? "le" : "br/edr", ret);
     return (ret == BT_SUCCESS) ? BT_STATUS_SUCCESS : BT_STATUS_FAIL;
 }
 

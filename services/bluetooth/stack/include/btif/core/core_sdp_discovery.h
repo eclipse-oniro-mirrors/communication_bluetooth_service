@@ -42,7 +42,9 @@ public:
      * added something, so a hot advertising path does not rewrite the file on
      * every report. The boot replay in ReportCachedUuids then hands the
      * evidence to the service layer before any fresh discovery can run. */
-    static void CacheRemoteUuids(const RawAddress &address, const std::vector<bluetooth::Uuid> &uuids);
+    static bool CacheRemoteUuids(const RawAddress &address, const std::vector<bluetooth::Uuid> &uuids);
+    /* Report remote UUIDs to the service layer. */
+    static void ReportRemoteUuids(const RawAddress &address, const std::vector<bluetooth::Uuid> &uuids);
     static void Cleanup();
 
 private:
